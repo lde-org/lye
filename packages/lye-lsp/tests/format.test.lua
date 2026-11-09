@@ -247,6 +247,21 @@ test.it("groups a converted arrow when it is an operand", function()
 	test.equal(format(source, { indent_style = "tab", indent_size = 4 }), expected)
 end)
 
+test.it("breaks a table when a function field spans lines", function()
+	local source = 'return beat.plugin({ name = "lastfm", version = "1.0.0", '
+		.. 'requires = { core = "^1.0.0", playback = "^1.0.0" }, setup = function(handle)\n'
+		.. '   handle.service("lastfm", lastfm)\nend })\n'
+	local expected = 'return beat.plugin({\n'
+		.. '\tname = "lastfm",\n'
+		.. '\tversion = "1.0.0",\n'
+		.. '\trequires = { core = "^1.0.0", playback = "^1.0.0" },\n'
+		.. '\tsetup = function(handle)\n'
+		.. '\t\thandle.service("lastfm", lastfm)\n'
+		.. '\tend\n'
+		.. '})\n'
+	test.equal(format(source, { indent_style = "tab", indent_size = 4, max_line_length = 180 }), expected)
+end)
+
 test.it("keeps a call that fits within the line limit on one line", function()
 	-- A call that already fits must not be split just because it was written across lines.
 	local source = "local function f(job)\n\ttest.truthy(\n\t\tjob:isDone(), \"the worker has already said it is done\")\nend\n"

@@ -436,10 +436,6 @@ function Printer:writeTable(node, indent)
 		self:writeTableWithComments(node, indent)
 		return
 	end
-	if self.noBreak or self:shortEnough(node) then
-		self:writeTableInline(node, indent)
-		return
-	end
 	self:beginMeasure()
 	self:writeTableInline(node, indent)
 	local length, column, hadNewline = self:endMeasure()
