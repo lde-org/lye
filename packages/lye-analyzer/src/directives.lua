@@ -9,6 +9,16 @@
 
 local directives = {}
 
+-- Codes that hold code to more than the type rules do, so they say nothing unless a workspace opts
+-- in: `any` is assignable everywhere and a bare `table` is a table, TypeScript's defaults.
+-- `no-any` and `plain-table` report the written type, `unsafe-any` each use of an `any` value. A
+-- project turns one on by writing its severity in `lye.json`, or all of them with `"strict": true`.
+local DEFAULT_OFF = {
+	["no-any"] = true,
+	["plain-table"] = true,
+	["unsafe-any"] = true,
+}
+
 local ACTIONS = {
 	["disable"] = true,
 	["enable"] = true,
@@ -17,13 +27,11 @@ local ACTIONS = {
 }
 
 ---@param text string
----@return string
 local function trim(text)
 	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 ---@param source string
----@return integer[] starts
 local function lineStarts(source)
 	local starts = { 1 }
 	local at = 1
@@ -38,7 +46,6 @@ end
 
 ---@param starts integer[]
 ---@param offset integer
----@return integer
 local function lineOf(starts, offset)
 	local low, high = 1, #starts
 	while low <= high do
@@ -73,12 +80,24 @@ local function codesOf(text)
 	return codes
 end
 
+--- One finding, as a directive and a policy see it: the parser's own problems and the analysis's
+--- diagnostics both have this shape, and either may pass through unchanged.
+---@alias lye.DiagnosticEntry { message: string, start: integer, stop: integer, severity: integer?, code: string? }
+
 ---@class lye.DiagnosticPolicy
 ---@field severity table<string, integer|false>? code -> severity, false turns it off
 ---@field disable table<string, boolean>? codes a workspace turned off
+---@field strict boolean? every default-off code is on, as an error
+
+--- The diagnostics block of a `lye.json`: each code's severity and the codes a workspace turns
+--- off or back on. A workspace may carry other keys, which are kept as written.
+---@class lye.DiagnosticSettings
+---@field severity table<string, string|integer>?
+---@field disable string[]?
+---@field enable string[]?
+---@field [string] unknown
 
 ---@param severity string|integer|nil
----@return integer|false|nil
 local function severityOf(severity)
 	if severity == "error" then return 1 end
 	if severity == "warning" then return 2 end
@@ -88,11 +107,12 @@ local function severityOf(severity)
 	return nil
 end
 
----@param value table?
+---@param value lye.DiagnosticSettings?
+---@param strict boolean? the workspace's `strict`: turn every default-off code on
 ---@return lye.DiagnosticPolicy?
-function directives.policy(value)
-	if type(value) ~= "table" then return nil end
-	local policy = {}
+function directives.policy(value, strict)
+	local policy = { strict = strict or nil }
+	if type(value) ~= "table" then return strict and policy or nil end
 	local severity = value.severity
 	if type(severity) == "table" then
 		policy.severity = {}
@@ -111,47 +131,87 @@ function directives.policy(value)
 			if type(code) == "string" then policy.disable[code] = true end
 		end
 	end
-	if not policy.severity and not policy.disable then return nil end
+	if not policy.severity and not policy.disable and not policy.strict then return nil end
 	return policy
 end
 
----@param entry table an entry with a message, start, stop and optional severity/code
+---@param entry lye.DiagnosticEntry an entry with a message, start, stop and optional severity/code
 ---@param policy lye.DiagnosticPolicy?
----@return boolean keep
-local function allowed(entry, policy)
+---@param keepDefaults boolean? keep a default-off code even when no policy turns it on
+local function allowed(entry, policy, keepDefaults)
 	local code = entry.code
-	if not policy or not code then return true end
-	if policy.disable and policy.disable[code] then return false end
-	local wanted = policy.severity and policy.severity[code]
+	if not code then return true end
+	if policy and policy.disable and policy.disable[code] then return false end
+	local wanted = policy and policy.severity and policy.severity[code]
 	if wanted == false then return false end
 	if wanted then
 		---@cast wanted integer
 		entry.severity = wanted
+		return true
 	end
-	return true
+	if not DEFAULT_OFF[code] then return true end
+	-- A strict workspace asked for these to fail a check, so each is an error whatever severity
+	-- the analysis gave it; `unsafe-any` is otherwise a hint. A code the workspace named was
+	-- settled above, so `"no-any": "off"` keeps it off under `strict`.
+	if policy and policy.strict then
+		entry.severity = 1
+		return true
+	end
+	return keepDefaults == true
 end
 
 --- Filter and re-severity a diagnostic list according to the source's directives and a policy.
---- The returned list is a new array; entries that stay are the caller's own tables.
----@param list table[] entries with a message, start, stop and optional severity/code
+--- The returned list is a new array; entries that stay are the caller's own tables, so the
+--- element type a caller handed in is the one it gets back.
+---@generic T: lye.DiagnosticEntry
+---@param list T[] entries with a message, start, stop and optional severity/code
 ---@param source string
 ---@param annotations lye.doc.File?
 ---@param policy lye.DiagnosticPolicy?
----@return table[]
-function directives.apply(list, source, annotations, policy)
+---@param keepDefaults boolean? keep a default-off code, for a caller that applies the policy later
+---@return T[]
+function directives.apply(list, source, annotations, policy, keepDefaults)
 	if not list or #list == 0 then return list end
-	local starts = lineStarts(source)
 	local events = {}
 	for _, annotation in ipairs(annotations and annotations.annotations or {}) do
 		if annotation.tag == "diagnostic" and ACTIONS[annotation.name or ""] then
 			events[#events + 1] = {
-				line = lineOf(starts, annotation.start),
+				start = annotation.start,
 				action = annotation.name,
 				codes = codesOf(annotation.type),
 			}
 		end
 	end
-	if #events == 0 and not policy then return list end
+	if #events == 0 and not policy then
+		-- Without a directive or a workspace policy only a default-off code can change an entry;
+		-- a document whose findings name none of them is returned as it is, and no line index is
+		-- built for it.
+		if keepDefaults then return list end
+		local guarded = false
+		for _, entry in ipairs(list) do
+			if entry.code and DEFAULT_OFF[entry.code] then
+				guarded = true
+				break
+			end
+		end
+		if not guarded then return list end
+		local kept = {}
+		for _, entry in ipairs(list) do
+				if allowed(entry, nil, false) then kept[#kept + 1] = entry end
+		end
+		return kept
+	end
+	if #events == 0 then
+		-- A policy with no directive in the file is a filter by code alone: no line index is
+		-- built for a report whose findings name no directive.
+		local kept = {}
+		for _, entry in ipairs(list) do
+				if allowed(entry, policy, keepDefaults) then kept[#kept + 1] = entry end
+		end
+		return kept
+	end
+	local starts = lineStarts(source)
+	for _, event in ipairs(events) do event.line = lineOf(starts, event.start) end
 	if #events > 0 then
 		table.sort(events, function(left, right) return left.line < right.line end)
 	end
@@ -196,7 +256,7 @@ function directives.apply(list, source, annotations, policy)
 	local kept = {}
 	for _, entry in ipairs(list) do
 		local code = entry.code
-		if not disabled(lineOf(starts, entry.start), code) and allowed(entry, policy) then
+		if not disabled(lineOf(starts, entry.start), code) and allowed(entry, policy, keepDefaults) then
 			kept[#kept + 1] = entry
 		end
 	end

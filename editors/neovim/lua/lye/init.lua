@@ -63,7 +63,12 @@ end
 ---@class lye.Config
 ---@field server_path string? path to the executable, looked up as `lye-lsp`/`lye` when absent
 ---@field discover_extensions boolean? read plugin extensions and add their filetypes; default true
----@field [string] any any other `vim.lsp.Config` field: `cmd`, `filetypes`, `root_markers`,
+---@field filetypes string[]? the filetypes the client starts on, filled in from the plugins when
+--- not given here
+---@field cmd string[]|fun(...: unknown)? the command the client runs, when the caller names one
+--- instead of a `server_path`
+---@field root_dir string? the workspace root the client starts in, the working directory when absent
+---@field [string] unknown any other `vim.lsp.Config` field: `root_markers`,
 --- `on_attach`, `capabilities`, and the rest. These merge over `lsp/lye.lua`.
 
 --- Enable lye for Lua buffers, with anything the caller wants changed.

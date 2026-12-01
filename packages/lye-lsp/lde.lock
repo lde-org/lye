@@ -1,16 +1,30 @@
 {
 	"dependencies": {
 		"env": {
-			"commit": "0d77f4911e5538ac537cce2a436f09651c1148e1",
-			"git": "https://github.com/lde-org/env.git"
+			"branch": "master",
+			"commit": "674156b3a0f5c21f234f71b0c397cd3c7185253e",
+			"exclude": [
+				"raw/bsd",
+				"raw/macos",
+				"raw/windows"
+			],
+			"git": "https://github.com/lde-org/env.git",
+			"sha256": "4a4c056778cd371dc03f8b43d7d928d97c2fcc7741f898b6b7ef287013441e05"
 		},
 		"fs": {
-			"commit": "54160bc07dd1afedbf449843f1564bfbd6b82960",
-			"git": "https://github.com/lde-org/fs.git"
+			"branch": "master",
+			"commit": "1eb37f6c375066d84b7a308e288f07ff2cfdd906",
+			"exclude": [
+				"raw/bsd",
+				"raw/kqueue",
+				"raw/macos",
+				"raw/windows"
+			],
+			"git": "https://github.com/lde-org/fs.git",
+			"sha256": "9ee4920afc2333b8b58739f37fe691deacdd552fd01cca6aac2ac4d13dce789f"
 		},
 		"lde-test": {
-			"commit": "a479bc62a66c567d90087225aa5035ca2b29ceb8",
-			"git": "https://github.com/lde-org/lde"
+			"path": "../../../lde/packages/lde-test"
 		},
 		"lye-analyzer": {
 			"path": "../lye-analyzer"
@@ -46,14 +60,33 @@
 			"path": "../lye-rpc"
 		},
 		"path": {
+			"branch": "master",
 			"commit": "72c972d5818a2b496666e00103f4d1b582c728fa",
-			"git": "https://github.com/lde-org/path.git"
+			"git": "https://github.com/lde-org/path.git",
+			"sha256": "83bb6b5301394dca2ee1036cf56c233382859cd09b5fe06e5218e7aef6d73530"
 		},
 		"rapidhash": {
+			"branch": "master",
 			"commit": "937ef6654bd5c8afb0a3fe61593f8c2419627f89",
-			"git": "https://github.com/lde-org/rapidhash.git"
+			"git": "https://github.com/lde-org/rapidhash.git",
+			"sha256": "8407f1a2638cb455b16f803bed1c7107715e3e2bd8821edc6b3dd72303a702ff"
+		},
+		"threading": {
+			"exclude": [
+				"android"
+			],
+			"path": "../../../threading"
+		},
+		"utf8": {
+			"branch": "master",
+			"commit": "857f7dc99f3dcf970ed6f693953b02310c96f561",
+			"exclude": [
+				"raw/windows"
+			],
+			"git": "https://github.com/lde-org/utf8.git",
+			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "66718cb96604347e",
+	"manifestHash": "daed8ecdd51de4be",
 	"version": "1"
 }

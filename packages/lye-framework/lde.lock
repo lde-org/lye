@@ -1,16 +1,42 @@
 {
 	"dependencies": {
+		"fs": {
+			"branch": "master",
+			"commit": "1eb37f6c375066d84b7a308e288f07ff2cfdd906",
+			"exclude": [
+				"raw/bsd",
+				"raw/kqueue",
+				"raw/macos",
+				"raw/windows"
+			],
+			"git": "https://github.com/lde-org/fs.git",
+			"sha256": "9ee4920afc2333b8b58739f37fe691deacdd552fd01cca6aac2ac4d13dce789f"
+		},
 		"lde-test": {
-			"commit": "a479bc62a66c567d90087225aa5035ca2b29ceb8",
-			"git": "https://github.com/lde-org/lde"
+			"path": "../../../lde/packages/lde-test"
 		},
 		"lye-json": {
 			"path": "../lye-json"
 		},
 		"lye-rpc": {
 			"path": "../lye-rpc"
+		},
+		"path": {
+			"branch": "master",
+			"commit": "72c972d5818a2b496666e00103f4d1b582c728fa",
+			"git": "https://github.com/lde-org/path.git",
+			"sha256": "83bb6b5301394dca2ee1036cf56c233382859cd09b5fe06e5218e7aef6d73530"
+		},
+		"utf8": {
+			"branch": "master",
+			"commit": "857f7dc99f3dcf970ed6f693953b02310c96f561",
+			"exclude": [
+				"raw/windows"
+			],
+			"git": "https://github.com/lde-org/utf8.git",
+			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "44a39c9d12587449",
+	"manifestHash": "bf6eb53a13c89ffb",
 	"version": "1"
 }

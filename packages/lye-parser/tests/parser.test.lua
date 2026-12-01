@@ -4,20 +4,19 @@
 	Acceptance is checked against `loadstring`, since the engine is the ground truth for
 	the dialect. Rejection is checked the other way round: the parser must report a
 	diagnostic for input the engine rejects, and must not raise.
+
+	The parse result is a `lye.Tree`: nodes are integer ids into its columns, and a `lye.Node`
+	handle carries one id and answers the field methods. The assertions below name every field
+	they read, which is the API contract the consumers migrate to.
 ]]
 
 local test = require("lde-test")
 local lexer = require("lye-lexer")
+local ast = require("lye-parser.ast")
 
---- The module is published under its own name only from inside the package, so the test file
---- describes the interface it is handed: `new` builds a parser and `parse` returns its result.
----@class lye.parser.TestInstance : lye.parser.Parser
----@field parse fun(self: lye.parser.TestInstance): lye.parser.Result
+local KIND = ast.KIND
 
----@class lye.parser.TestModule
----@field new fun(source: string, resume: lye.parser.Resume?, definition: boolean?): lye.parser.TestInstance
-
-local Parser = require("lye-parser") --[[@as lye.parser.TestModule]]
+local Parser = require("lye-parser")
 
 ---@param source string
 local function engineAccepts(source)
@@ -137,8 +136,8 @@ test.it("recovers and still parses what follows an error", function()
 	local result = Parser.new("local = 1\nfunction ok(a) end\n"):parse()
 	test.truthy(#result.diagnostics > 0)
 	local found = false
-	for _, declaration in ipairs(result.declarations) do
-		if declaration.name == "ok" then found = true end
+	for index = 1, result:declarationCount() do
+		if result:declarationAt(index):name() == "ok" then found = true end
 	end
 	test.truthy(found, "the function after the error should still be found")
 end)
@@ -164,15 +163,16 @@ test.it("records the condition guarding a block", function()
 
 	local texts = {}
 	local hasElse = false
-	for _, scope in ipairs(result.scopes) do
-		if scope.conditionIdx then
-			local condition = result.nodes[scope.conditionIdx]
-			texts[#texts + 1] = source:sub(condition.start, condition.stop)
-		elseif scope.branch == "else" then
+	for index = 1, result:scopeCount() do
+		local scope = result:scopeAt(index)
+		local condition = scope:condition()
+		if condition then
+			texts[#texts + 1] = source:sub(condition:start(), condition:stop())
+		elseif scope:branch() == "else" then
 			hasElse = true
 		end
 	end
-	test.equal(#result.scopes, 5, "three clauses plus a while and a repeat")
+	test.equal(result:scopeCount(), 5, "three clauses plus a while and a repeat")
 	test.equal(hasElse, true, "the else scope carries no condition")
 	test.equal(#texts, 4, "then, elseif, while and until each keep theirs")
 	test.equal(texts[1], "x")
@@ -187,26 +187,28 @@ test.it("parents every operand, however many there are", function()
 	local source = "local a, b, c, d, e, f = 1, 2, 3, 4, 5, 6\nf(1, 2, 3, 4, 5)\n"
 	local result = Parser.new(source):parse()
 
-	--- Every node, grouped by the kind it was emitted as.
-	---@type table<string, lye.parser.Node[]>
-	local byKind = {}
-	for _, node in ipairs(result.nodes) do
-		if not node.parent and node.kind ~= "chunk" then
-			test.equal(true, false, node.kind .. " has no parent")
+	--- Every node, counted by the kind it was emitted as.
+	local counts = {}
+	local numbers = {}
+	for index = 1, result:nodeCount() do
+		local kind = result:kind(index)
+		if not result:parent(index) and kind ~= KIND.chunk then
+			test.equal(true, false, assert(result:kindName(kind)) .. " has no parent")
 		end
-		byKind[node.kind] = byKind[node.kind] or {}
-		byKind[node.kind][#byKind[node.kind] + 1] = node
+		counts[kind] = (counts[kind] or 0) + 1
+		if kind == KIND.number then numbers[#numbers + 1] = index end
 	end
-	test.equal(#byKind.number, 11, "six values and five arguments")
+	test.equal(counts[KIND.number], 11, "six values and five arguments")
 
 	local localNode, callNode
-	for _, node in ipairs(result.nodes) do
-		if node.kind == "local" then localNode = node.index end
-		if node.kind == "call" then callNode = node end
+	for index = 1, result:nodeCount() do
+		if result:kind(index) == KIND.localName then localNode = index end
+		if result:kind(index) == KIND.call then callNode = index end
 	end
-	for _, node in ipairs(byKind.number) do
-		local isArgument = node.start > callNode.start
-		test.equal(node.parent, isArgument and callNode.index or localNode, "operand at " .. node.start)
+	for _, nodeId in ipairs(numbers) do
+		local isArgument = result:start(nodeId) > result:start(assert(callNode))
+		test.equal(result:parent(nodeId), isArgument and callNode or localNode,
+			"operand at " .. result:start(nodeId))
 	end
 end)
 
@@ -216,9 +218,9 @@ test.it("parents a generated file with thousands of statements", function()
 	local source = string.rep("x = 1\n", 9000)
 	local result = Parser.new(source):parse()
 	test.equal(#result.diagnostics, 0)
-	for _, node in ipairs(result.nodes) do
-		if not node.parent and node.kind ~= "chunk" then
-			test.equal(true, false, node.kind .. " has no parent")
+	for index = 1, result:nodeCount() do
+		if not result:parent(index) and result:kind(index) ~= KIND.chunk then
+			test.equal(true, false, assert(result:kindName(result:kind(index))) .. " has no parent")
 		end
 	end
 end)
@@ -235,33 +237,35 @@ test.it("collects local declarations at the right scope depth", function()
 	}, "")):parse()
 
 	local byName = {}
-	for _, declaration in ipairs(result.declarations) do
-		byName[declaration.name] = declaration
+	for index = 1, result:declarationCount() do
+		local declaration = result:declarationAt(index)
+		byName[assert(declaration:name())] = declaration
 	end
 
-	test.equal(byName.top.depth, 0)
-	test.equal(byName.top.qualifier, "local")
-	test.equal(byName.f.depth, 0)
-	test.equal(byName.f.qualifier, "global")
-	test.equal(byName.a.depth, 1)
-	test.equal(byName.a.qualifier, "param")
-	test.equal(byName.inner.depth, 1)
-	test.equal(byName.deepest.depth, 2)
+	test.equal(byName.top:depth(), 0)
+	test.equal(byName.top:qualifier(), "local")
+	test.equal(byName.f:depth(), 0)
+	test.equal(byName.f:qualifier(), "global")
+	test.equal(byName.a:depth(), 1)
+	test.equal(byName.a:qualifier(), "param")
+	test.equal(byName.inner:depth(), 1)
+	test.equal(byName.deepest:depth(), 2)
 end)
 
 test.it("records a declaration's span on its name", function()
 	local source = "local hello = 1"
 	local result = Parser.new(source):parse()
-	local declaration = result.declarations[1]
-	test.equal(declaration.name, "hello")
-	test.equal(source:sub(declaration.start, declaration.stop), "hello")
+	local declaration = result:declarationAt(1)
+	test.equal(declaration:name(), "hello")
+	test.equal(source:sub(declaration:start(), declaration:stop()), "hello")
 end)
 
 test.it("declares method parameters and implicit self", function()
 	local result = Parser.new("function M:greet(name) return name end"):parse()
 	local names = {}
-	for _, declaration in ipairs(result.declarations) do
-		names[declaration.name] = declaration.qualifier
+	for index = 1, result:declarationCount() do
+		local declaration = result:declarationAt(index)
+		names[assert(declaration:name())] = declaration:qualifier()
 	end
 	test.equal(names["M:greet"], "field")
 	test.equal(names.self, "param")
@@ -281,13 +285,56 @@ test.it("reads const and continue as names where a name belongs", function()
 	test.equal(#Parser.new("local t = { const = true, restrict = true }"):parse().diagnostics, 0)
 	local parsed = Parser.new("local t = { const = true, restrict = true }"):parse()
 	local fields = {}
-	for index, names in pairs(parsed.tableFields) do
-		_ = index
-		for name in pairs(names) do fields[#fields + 1] = name end
+	for index = 1, parsed:kindCount(KIND.table) do
+		local tableNode = parsed:node(parsed:kindAt(KIND.table, index))
+		for at = 1, tableNode:mapCount() do
+			fields[#fields + 1] = assert(tableNode:mapNameAt(at))
+		end
 	end
 	table.sort(fields)
 	test.equal(table.concat(fields, ","), "const,restrict", "both fields belong to the table")
 	test.equal(#Parser.new("local const, continue = 1, 2"):parse().diagnostics, 0)
+end)
+
+test.it("gives const declarations the values local declarations get", function()
+	-- `const a, b = f()` must read like `local a, b = f()`: `b` takes the second value of the call,
+	-- not nothing. The checker reads the declaration's value and its position in that value, so a
+	-- nil pair types `b` as nil.
+	local function values(source)
+		local parsed = Parser.new(source):parse()
+		test.equal(#parsed.diagnostics, 0, "the source parses: " .. source)
+		local values = {}
+		for index = 1, parsed:declarationCount() do
+			local declaration = parsed:declarationAt(index)
+			local valueIdx = declaration:valueIndex()
+			local value
+			if valueIdx then
+				local node = assert(parsed:node(valueIdx))
+				value = {
+					kind = parsed:kind(valueIdx),
+					text = source:sub(node:start(), node:stop()),
+				}
+			end
+			values[#values + 1] = {
+				name = declaration:name(),
+				position = declaration:valuePosition(),
+				value = value,
+			}
+		end
+		test.equal(#values, parsed:declarationCount())
+		return values
+	end
+
+	for _, form in ipairs({
+		{ names = "a, b", init = "f()", count = 2 },
+		{ names = "a, b", init = "x, y", count = 2 },
+		{ names = "a, b, c", init = "f(), g()", count = 3 },
+	}) do
+		local asLocal = values("local " .. form.names .. " = " .. form.init)
+		local asConst = values("const " .. form.names .. " = " .. form.init)
+		test.equal(#asConst, form.count, form.names .. " = " .. form.init)
+		test.deepEqual(asConst, asLocal, "const " .. form.names .. " = " .. form.init)
+	end
 end)
 
 test.it("keeps comments available to callers", function()
@@ -304,19 +351,20 @@ test.it("emits a chunk node spanning the file and a node per construct", functio
 	local source = "local x = 1\nif x then end\n"
 	local result = Parser.new(source):parse()
 	local kinds = {}
-	for _, node in ipairs(result.nodes) do
-		kinds[node.kind] = true
-		test.truthy(node.stop >= node.start, "node span should be ordered")
+	for index = 1, result:nodeCount() do
+		local kind = result:kind(index)
+		kinds[kind] = true
+		test.truthy(result:stop(index) >= result:start(index), "node span should be ordered")
 	end
-	test.equal(kinds.chunk, true)
-	test.equal(kinds["local"], true)
-	test.equal(kinds["if"], true)
+	test.equal(kinds[KIND.chunk], true)
+	test.equal(kinds[KIND.localName], true)
+	test.equal(kinds[KIND["if"]], true)
 end)
 
 test.it("handles an empty file", function()
 	local result = Parser.new(""):parse()
 	test.equal(#result.diagnostics, 0)
-	test.equal(#result.declarations, 0)
+	test.equal(result:declarationCount(), 0)
 end)
 
 test.it("keeps an argument's index when it is written as a long string", function()
@@ -325,12 +373,14 @@ test.it("keeps an argument's index when it is written as a long string", functio
 	-- argument at all and left the call untyped.
 	for _, source in ipairs({ 'print[[hello]]\n', 'ffi.cdef[[int x;]]\n', 'print{1}\n' }) do
 		local result = Parser.new(source):parse()
-		for _, node in ipairs(result.nodes) do
-			if node.kind == "call" then
-				local first = node.args and node.args[1]
-				test.equal(type(first), "number", source)
-				local argument = result.nodes[first]
+		for index = 1, result:nodeCount() do
+			if result:kind(index) == KIND.call then
+				local call = result:node(index)
+				test.truthy(call:argCount() >= 1, source)
+				local argument = call:argAt(1)
 				test.truthy(argument, "the index names a node: " .. source)
+				test.truthy(argument:index() >= 1 and argument:index() <= result:nodeCount(),
+					"the argument is a node of the tree: " .. source)
 			end
 		end
 	end
@@ -349,14 +399,16 @@ test.it("reads a parameter list a comment is written inside", function()
 		local result = Parser.new(source):parse()
 		test.equal(#result.diagnostics, 0, "a comment between parameters is not an error: " .. source)
 		local fn
-		for _, declaration in ipairs(result.declarations) do
-			if declaration.name == "f" then fn = result.nodes[declaration.valueIdx] end
+		for index = 1, result:declarationCount() do
+			local declaration = result:declarationAt(index)
+			if declaration:name() == "f" then fn = result:node(assert(declaration:valueIndex())) end
 		end
 		test.truthy(fn, "the function was read: " .. source)
-		for _, param in ipairs(fn.params or {}) do
-			---@cast param { name: string }
-			test.truthy(param.name == "a" or param.name == "b" or param.name == "x",
-				"the parameter is the name, not the comment: " .. tostring(param.name))
+		local functionNode = assert(fn)
+		for index = 1, functionNode:parameterCount() do
+			local name = functionNode:parameterAt(index):name()
+			test.truthy(name == "a" or name == "b" or name == "x",
+				"the parameter is the name, not the comment: " .. tostring(name))
 		end
 	end
 end)
@@ -375,19 +427,22 @@ test.it("reads the types a definition file writes inline", function()
 	test.equal(#parsed.diagnostics, 0, "a definition file parses its own spelling")
 
 	local bodies = {}
-	for _, node in ipairs(parsed.nodes) do
-		---@cast node lye.parser.Node
-		if node.kind == "function" then bodies[#bodies + 1] = node end
+	for index = 1, parsed:kindCount(KIND["function"]) do
+		local id = parsed:kindAt(KIND["function"], index)
+		-- The statement's function is the one with a body block, not the arrow-less expression:
+		-- all three here are statements.
+		bodies[#bodies + 1] = parsed:node(id)
 	end
-	local firstParams = assert(bodies[1].params)
-	local secondParams = assert(bodies[2].params)
-	test.equal(firstParams[1].inlineType, "number")
-	test.equal(bodies[1].inlineReturns, nil)
-	test.equal(secondParams[1].inlineType, "T")
-	test.equal(bodies[2].inlineGenerics, "<T: number>")
-	test.equal(bodies[2].inlineReturns, "string")
-	test.equal(bodies[3].isVariadic, true)
-	test.equal(bodies[3].inlineVariadic, "string|number")
+	local firstParams = assert(bodies[1]):parameterAt(1)
+	local secondParams = assert(bodies[2]):parameterAt(1)
+	test.equal(firstParams:name(), "n")
+	test.equal(firstParams:inlineType(), "number")
+	test.equal(assert(bodies[1]):inlineReturns(), nil)
+	test.equal(secondParams:inlineType(), "T")
+	test.equal(assert(bodies[2]):inlineGenerics(), "<T: number>")
+	test.equal(assert(bodies[2]):inlineReturns(), "string")
+	test.equal(assert(bodies[3]):isVariadic(), true)
+	test.equal(assert(bodies[3]):inlineVariadic(), "string|number")
 end)
 
 test.it("does not read that spelling in a file that runs", function()
@@ -407,58 +462,107 @@ test.it("records the bodies of the statements that open a block", function()
 		"local function j() k() end\n",
 	}, "")
 	local parsed = Parser.new(source):parse()
-	---@type table<string, lye.parser.Node[]>
-	local byKind = parsed.byKind
-	test.equal(#byKind["if"][1].thenBody, 1)
-	test.equal(#byKind["if"][1].elseIfs, 1)
-	test.equal(#byKind["if"][1].elseBody, 1)
-	test.equal(#byKind["while"][1].bodyStatements, 1)
-	test.equal(#byKind["repeat"][1].bodyStatements, 1)
-	test.equal(#byKind["for"][1].controlNames, 1)
-	test.equal(byKind["for"][1].fromValue ~= nil, true)
-	test.equal(byKind["for"][2].controlNames[2], "v")
-	test.equal(#byKind["for"][2].iteratorValues, 1)
-	test.equal(byKind["do"][1].bodyStatements[1] ~= nil, true)
-	test.equal(byKind["function"][1].name, "j")
-	test.equal(#byKind["function"][1].bodyStatements, 1)
+	---@param kind integer
+	---@param index integer
+	local function at(kind, index) return parsed:node(parsed:kindAt(kind, index)) end
+	local ifNode = at(KIND["if"], 1)
+	test.equal(ifNode:thenBodyCount(), 1)
+	test.equal(ifNode:elseIfCount(), 1)
+	test.equal(ifNode:elseBodyCount(), 1)
+	test.equal(at(KIND["while"], 1):bodyCount(), 1)
+	test.equal(at(KIND["repeat"], 1):bodyCount(), 1)
+	test.equal(at(KIND.forLoop, 1):controlNameCount(), 1)
+	test.truthy(at(KIND.forLoop, 1):fromValue())
+	test.equal(at(KIND.forLoop, 2):controlNameAt(2), "v")
+	test.equal(at(KIND.forLoop, 2):iteratorCount(), 1)
+	test.truthy(at(KIND.doBlock, 1):bodyAt(1))
+	test.equal(at(KIND["function"], 1):name(), "j")
+	test.equal(at(KIND["function"], 1):bodyCount(), 1)
 end)
 
 test.it("keeps a table's members in the order they were written", function()
 	local parsed = Parser.new("local t = { z = 1, [k] = 2, 3; }"):parse()
-	local fields = parsed.byKind.table[1].fields
-	test.equal(#fields, 3)
-	test.equal(fields[1].kind, "name")
-	test.equal(fields[1].name, "z")
-	test.equal(fields[2].kind, "key")
-	test.equal(fields[3].kind, "element")
-	test.equal(fields[3].separator, ";")
+	local tableNode = parsed:node(parsed:kindAt(KIND.table, 1))
+	test.equal(tableNode:fieldCount(), 3)
+	test.equal(tableNode:fieldKindAt(1), "name")
+	test.equal(tableNode:fieldNameAt(1), "z")
+	test.equal(tableNode:fieldKindAt(2), "key")
+	test.equal(tableNode:fieldKindAt(3), "element")
+	test.equal(tableNode:fieldSeparatorAt(3), ";")
 end)
 
 test.it("keeps an assignment's values and operator as written", function()
 	local parsed = Parser.new("a, b, c = 1, f()\nx += 2\n"):parse()
-	local first, second = parsed.byKind.assignment[1], parsed.byKind.assignment[2]
-	test.equal(#first.assignedValues, 2, "the last value is not repeated for the third name")
-	test.equal(first.op, "=")
-	test.equal(second.op, "+=")
+	local first = parsed:node(parsed:kindAt(KIND.assignment, 1))
+	local second = parsed:node(parsed:kindAt(KIND.assignment, 2))
+	test.equal(first:assignedValueCount(), 2, "the last value is not repeated for the third name")
+	test.equal(first:op(), "=")
+	test.equal(second:op(), "+=")
 end)
 
 test.it("keeps a group and a call's own parentheses as trivia", function()
 	local parsed = Parser.new("local a = (f())\nlocal b = g(1)\nlocal c = g{1}\n"):parse()
 	local declarations = {}
-	for _, declaration in ipairs(parsed.declarations) do declarations[declaration.name] = declaration end
-	local group = parsed.nodes[declarations.a.valueIdx]
-	local withParens = parsed.nodes[declarations.b.valueIdx]
-	local withoutParens = parsed.nodes[declarations.c.valueIdx]
-	test.equal(group.isGrouped, true)
-	test.equal(withParens.hasParens, true)
-	test.equal(withoutParens.hasParens, false)
+	for index = 1, parsed:declarationCount() do
+		local declaration = parsed:declarationAt(index)
+		declarations[assert(declaration:name())] = declaration
+	end
+	local group = parsed:node(assert(declarations.a:valueIndex()))
+	local withParens = parsed:node(assert(declarations.b:valueIndex()))
+	local withoutParens = parsed:node(assert(declarations.c:valueIndex()))
+	test.equal(group:isGrouped(), true)
+	test.equal(withParens:hasParens(), true)
+	test.equal(withoutParens:hasParens(), false)
+end)
+
+test.it("walks the tree with stateless iterators", function()
+	local parsed = Parser.new("local t = { a = 1 }\nif x then f(1, 2) end\n"):parse()
+	local chunk = parsed:node(parsed:root())
+	local children = 0
+	for _, child in chunk:eachChild() do
+		children += 1
+		test.truthy(assert(child):index() >= 1)
+	end
+	test.equal(children, chunk:childCount())
+	local calls = 0
+	for _, id in parsed:eachOfKind(KIND.call) do
+		calls += 1
+		test.truthy(parsed:node(assert(id)))
+	end
+	test.equal(calls, parsed:kindCount(KIND.call))
+	local statements = 0
+	for _, id in parsed:eachStatement() do
+		statements += 1
+		test.equal(parsed:kind(assert(id)) ~= KIND.chunk, true)
+	end
+	test.equal(statements, parsed:statementCount())
+	local declarations = 0
+	for _, declaration in parsed:eachDeclaration() do
+		declarations += 1
+		test.truthy(assert(declaration):name())
+	end
+	test.equal(declarations, parsed:declarationCount())
+	local scopes = 0
+	for _, scope in parsed:eachScope() do
+		scopes += 1
+		local held = assert(scope)
+		test.truthy(held:start() <= held:stop())
+	end
+	test.equal(scopes, parsed:scopeCount())
+	local call = parsed:node(parsed:kindAt(KIND.call, 1))
+	local args = 0
+	for _, argument in call:eachArg() do
+		args += 1
+		test.truthy(assert(argument):index() >= 1)
+	end
+	test.equal(args, call:argCount())
 end)
 
 test.it("does not let a comment after a statement into its span", function()
 	local source = "local x = 1\n-- next\nlocal y = 2\n"
 	local parsed = Parser.new(source):parse()
-	local first = parsed.byKind["local"][1]
-	test.equal(source:sub(first.start, first.stop), "local x = 1")
+	local first = parsed:node(parsed:kindAt(KIND.localName, 1))
+	test.equal(source:sub(first:start(), first:stop()), "local x = 1")
 end)
 
 return true

@@ -4,9 +4,13 @@
 	"version": "0.1.0",
 	"description": "LuaLS annotation parsing",
 	"dependencies": {
-		"lye-lexer": {"path": "../lye-lexer"}
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		}
 	},
 	"devDependencies": {
-		"lde-test": {"git": "https://github.com/lde-org/lde"}
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
 	}
 }

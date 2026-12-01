@@ -4,6 +4,11 @@
 
 local diagnostic = {}
 
+--- The message every `unsafe-any` finding carries. `any` is assignable everywhere, so the use
+--- itself is the problem: the rule reports uses, not the written annotation (`no-any` does that).
+--- It is off unless a workspace names a severity for it in `lye.json`.
+diagnostic.UNSAFE_ANY = "uses a value of type `any`; narrow it or give it a type"
+
 ---@param self lye.analyzer.Result
 ---@param message string
 ---@param start integer
@@ -11,15 +16,6 @@ local diagnostic = {}
 ---@param severity integer? 1 error, 2 warning, 3 hint
 ---@param code string? the stable name a directive or a policy can name
 function diagnostic.add(self, message, start, stop, severity, code)
-	-- Narrowing records a contradiction through the end of its scope: no value can satisfy the
-	-- guards there, so code after it cannot run and nothing it does is worth reporting.
-	local unreachable = self.unreachable
-	if unreachable then
-		for _, range in ipairs(unreachable) do
-			---@cast range { from: integer, stop: integer }
-			if start >= range.from and start <= range.stop then return end
-		end
-	end
 	local list = self.diagnostics
 	list[#list + 1] = {
 		message = message, start = start, stop = stop, severity = severity or 1, code = code,

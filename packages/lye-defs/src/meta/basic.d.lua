@@ -7,7 +7,7 @@ arg = {}
 ---Raises an error if the value of its argument v is false (i.e., `nil` or `false`); otherwise, returns all its arguments. In case of error, `message` is the error object; when absent, it defaults to `"assertion failed!"`
 ---@return T
 ---@return any ...
----@return v is -nil
+---@return v is -false|nil
 function assert<T>(v?: T, message?: any, ...: any) end
 
 ---This function is a generic interface to the garbage collector. It performs different functions according to its first argument, opt:
@@ -146,8 +146,12 @@ function print(...: any) end
 function rawequal(v1: any, v2: any): boolean end
 
 ---Gets the real value of `table[index]`, without invoking the `__index` metamethod.
+---@generic T: table, K
+---@param table T
+---@param index K
+---@return T[K]
 ---@nodiscard
-function rawget<K, V>(table: table<K, V>, index: K): V? end
+function rawget(table, index) end
 
 
 ---Sets the real value of `table[index]` to `value`, without using the `__newindex` metavalue. `table` must be a table, `index` any value different from `nil` and `NaN`, and `value` any Lua value.
@@ -180,7 +184,7 @@ function setmetatable<T: table>(table: T, metatable?: any): T end
 ---@overload fun(e: number): number
 ---@overload fun(e: ffi.cnum*): number
 ---@nodiscard
-function tonumber(e: any): number? end
+function tonumber(e: any, base?: integer): number? end
 
 ---Receives a value of any type and converts it to a string in a human-readable format.
 ---

@@ -35,19 +35,25 @@
 
 -- The whole cache's budget, and the most analyses it holds whatever their size. A document larger
 -- than the byte budget is still kept while it is current: an answer is worth more than the number.
-local MAX_BYTES = 32 * 1024 * 1024
-local MAX_ANALYSES = 4
+local MAX_BYTES = 64 * 1024 * 1024
+local MAX_ANALYSES = 2
 
 -- A block of source compared with `==` rather than a byte at a time. LuaJIT compares a string
 -- slice in C, so four kilobytes at a time turns a whole-file comparison into a few hundred calls
 -- with a small constant, whatever the language below.
-local BLOCK = 4096
+local BLOCK = 1 << 12
 
 -- A rough cost of what an analysis keeps, per byte of its source. It is only a budget number: the
 -- tables are Lua tables and the exact figure differs by document, but the shape of the cost does
 -- not. The parse tree is counted by its nodes and tokens instead, which is closer to what it
 -- allocates.
+-- An analysis's rows are what it actually costs the session. A 53 KB document of a real project
+-- was measured at half a million live rows and about 150 MiB of arena, so the source's own bytes
+-- say almost nothing about what holding its analysis costs. The arena's row count is counted per
+-- held analysis where the analyzer reports it, and the source estimate is the floor for a result
+-- that did not come through the analyzer this session.
 local ANALYSIS_BYTES_PER_BYTE = 96
+local ARENA_ROW_BYTES = 256
 local PARSE_NODE_BYTES = 96
 local PARSE_TOKEN_BYTES = 24
 local PARSE_SOURCE_BYTES_PER_BYTE = 16
@@ -68,11 +74,12 @@ local ANNOTATION_BYTES_PER_BYTE = 64
 ---@field maxEntries integer the analysis count limit
 
 ---@class lye.AnalysisCache
----@field analysis table<string, lye.parser.Result> what each held document's analysis reads
+---@field analysis table<string, lye.Tree> what each held document's analysis reads
 ---@field names table<string, lye.analyzer.Result> the names that analysis came to
----@field parsed table<string, { source: string, parsed: lye.parser.Result }> the parse each text left, independent of its analysis
+---@field parsed table<string, { source: string, parsed: lye.Tree }> the parse each text left, independent of its analysis
 ---@field previous table<string, lye.analyzer.Result> the last analysis of each document, for the next one
 ---@field annotations table<string, { text: string, doc: lye.doc.File }> the annotations already parsed for a text
+---@field costs table<string, integer> the arena rows each held analysis was measured at
 ---@field order string[] the documents whose analyses are held, least recently used first
 ---@field spans table<string, { from: integer, prefix: integer, suffix: integer }> where the current text first differs from the parsed one
 ---@field epochs table<string, integer> the change count each held analysis was made under
@@ -90,7 +97,7 @@ AnalysisCache.__index = AnalysisCache
 ---@return lye.AnalysisCache
 function AnalysisCache.new(lye)
 	local cache = setmetatable({
-		analysis = {}, names = {}, parsed = {}, previous = {}, annotations = {},
+		analysis = {}, names = {}, parsed = {}, previous = {}, annotations = {}, costs = {},
 		order = {}, spans = {}, epochs = {}, current = nil, traceGarbage = false,
 		maxBytes = MAX_BYTES, maxEntries = MAX_ANALYSES,
 	}, AnalysisCache)
@@ -106,7 +113,6 @@ end
 --- carry on, since everything after it is re-read anyway.
 ---@param a string
 ---@param b string
----@return integer prefix
 local function commonPrefix(a, b)
 	local limit = math.min(#a, #b)
 	local at = 0
@@ -120,7 +126,6 @@ end
 ---@param a string
 ---@param b string
 ---@param limit integer the most bytes the suffix may cover, so that it never reaches into the prefix
----@return integer
 local function commonSuffix(a, b, limit)
 	local at = 0
 	while at + BLOCK <= limit
@@ -206,6 +211,7 @@ function AnalysisCache:drop(uri)
 	self.annotations[uri] = nil
 	self.spans[uri] = nil
 	self.epochs[uri] = nil
+	self.costs[uri] = nil
 end
 
 --- Record that `uri` is the most recently used entry. The budget is enforced by `evict` once an
@@ -224,8 +230,9 @@ end
 ---@param names lye.analyzer.Result
 ---@param view lye.View
 ---@param epoch integer
+---@param arenaRows integer? what the analysis measured in arena rows
 ---@param self lye.AnalysisCache
-function AnalysisCache:store(uri, names, view, epoch)
+function AnalysisCache:store(uri, names, view, epoch, arenaRows)
 	local result = names.parser
 	-- The predecessor this replaces is how the next analysis reuses items; once replaced, a trace
 	-- that read it can be the only thing still holding it.
@@ -234,6 +241,7 @@ function AnalysisCache:store(uri, names, view, epoch)
 	self.names[uri] = names
 	self.previous[uri] = names
 	self.epochs[uri] = epoch
+	self.costs[uri] = arenaRows or 0
 	self.current = uri
 	if view.map:isEmpty() then
 		self.parsed[uri] = { source = view.text, parsed = result }
@@ -252,24 +260,28 @@ end
 function AnalysisCache:stats()
 	local analyses, analysisBytes = 0, 0
 	local held = {}
-	for _, result in pairs(self.analysis) do
+	for uri, result in pairs(self.analysis) do
 		analyses = analyses + 1
 		held[result] = true
-		analysisBytes = analysisBytes + #(result.source or "") * ANALYSIS_BYTES_PER_BYTE
+		local rows = self.costs[uri] or 0
+		local bySource = #(result.source or "") * ANALYSIS_BYTES_PER_BYTE
+		analysisBytes = analysisBytes + math.max(bySource, rows * ARENA_ROW_BYTES)
 	end
 	local previous, previousBytes = 0, 0
-	for _, names in pairs(self.previous) do
+	for uri, names in pairs(self.previous) do
 		local tree = names.parser
 		if not (tree and held[tree]) then
 			previous = previous + 1
-			previousBytes = previousBytes + #((tree and tree.source) or "") * ANALYSIS_BYTES_PER_BYTE
+			local rows = self.costs[uri] or 0
+			local bySource = #((tree and tree.source) or "") * ANALYSIS_BYTES_PER_BYTE
+			previousBytes = previousBytes + math.max(bySource, rows * ARENA_ROW_BYTES)
 		end
 	end
 	local parsed, parsedBytes = 0, 0
 	for _, entry in pairs(self.parsed) do
 		parsed = parsed + 1
 		local tree = entry.parsed
-		local nodes = tree.nodes and #tree.nodes or 0
+		local nodes = tree and tree:nodeCount() or 0
 		local tokens = tree.tokens and tree.tokens.count or 0
 		parsedBytes = parsedBytes + #entry.source * PARSE_SOURCE_BYTES_PER_BYTE
 			+ nodes * PARSE_NODE_BYTES + tokens * PARSE_TOKEN_BYTES
@@ -332,7 +344,7 @@ function AnalysisCache:_evictUnheld(field)
 	for uri in pairs(self[field]) do
 		if uri ~= self.current and not self.analysis[uri] then
 			local at = self.epochs[uri] or 0
-			if not chosen or at < chosenAt then chosen, chosenAt = uri, at end
+			if not chosen or (chosenAt ~= nil and at < chosenAt) then chosen, chosenAt = uri, at end
 		end
 	end
 	if not chosen then return false end

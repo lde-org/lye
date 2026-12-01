@@ -13,8 +13,8 @@ local types = require("lye-doc.type")
 --- The analyzer with the unused-local rule dropped, taking the same arguments as `lye.analyze`.
 ---@param source string
 ---@param prepared lye.analyzer.Prelude?
----@param elsewhere table<string, boolean|lye.doc.Type>?
----@param modules (fun(name: string): lye.doc.Type?)?
+---@param elsewhere table<string, boolean|lye.Type>?
+---@param modules (fun(name: string): lye.Type?)?
 ---@param resume lye.parser.Resume?
 ---@param cachedAnnotations lye.doc.File?
 ---@param isModuleOnly boolean?
@@ -28,7 +28,12 @@ local function analyzeSource(source, prepared, elsewhere, modules, resume, cache
 	isModuleOnly, isDefinition, plugins, report, options)
 	local kept = {}
 	for _, entry in ipairs(result.diagnostics) do
-		if not entry.message:match("^unused local") then kept[#kept + 1] = entry end
+		-- `any` and a bare `table` are written here to test how the solver treats them; the rule
+		-- against writing them is tested in loose-types.test.lua.
+		if not entry.message:match("^unused local")
+			and entry.code ~= "no-any" and entry.code ~= "plain-table" then
+			kept[#kept + 1] = entry
+		end
 	end
 	result.diagnostics = kept
 	return result
@@ -63,10 +68,10 @@ test.it("gives a table the fields its own writes add", function()
 	"fn(any) -> any", "a function declared on the table")
 	test.equal(typeOf("local t = {}\nt.f = function(x) return x end\nlocal held = t.f\n", "held"),
 	"fn(any) -> any", "and one assigned to it")
-	test.equal(typeOf("local t = {}\nt.count = 2\nlocal held = t.count\n", "held"), "2",
-	"a value written to it")
+	test.equal(typeOf("local t = {}\nt.count = 2\nlocal held = t.count\n", "held"), "number",
+	"a value written to it, widened like any mutable location")
 	test.equal(typeOf("local t = {}\nt.f = 2\nt.f = \"s\"\nlocal held = t.f\n", "held"),
-	"2|string", "two writes are two possible values, as they are for a name")
+	"number|string", "two writes are two possible values, as they are for a name")
 	test.equal(typeOf("local A = { B = {} }\nfunction A.B.f() end\nlocal held = A.B.f\n", "held"),
 	"fn()", "and the name it is written on may be dotted")
 
@@ -212,7 +217,7 @@ test.it("types a callback from the C signature it was cast to", function()
 	for _, entry in ipairs(analyzer.analyze(wrong).diagnostics) do
 		if entry.message:match("the result") then messages[#messages + 1] = entry.message end
 	end
-	test.equal(messages[1], "the result is declared as ffi.size_t but is assigned string",
+	test.equal(messages[1], "the result is declared as ffi.size_t but is assigned \"nope\"",
 	table.concat(messages, "; "))
 end)
 
@@ -305,8 +310,9 @@ test.it("evolves a name that is assigned after its declaration", function()
 	local result = analyzer.analyze(source)
 	local byName = {}
 	for _, variable in ipairs(result.variables) do byName[variable.name] = variable end
-	test.equal(types.display(analyzer.typeAt(result, byName.x, #source)), "number|string")
-	test.equal(types.display(analyzer.typeAt(result, byName.y, #source)), "number|string",
+	-- The write dominates both reads: the name is the string it was last given.
+	test.equal(types.display(analyzer.typeAt(result, byName.x, #source)), "string")
+	test.equal(types.display(analyzer.typeAt(result, byName.y, #source)), "string",
 	"an initializer sees what the name became, not what it started as")
 end)
 
@@ -364,7 +370,8 @@ test.it("keeps a parameter clear of a local of the same name", function()
 	test.equal(types.display(analyzer.typeAt(result, param, at)), "number")
 	local localX = result.variables[1]
 	test.equal(localX.qualifier, "local")
-	test.equal(types.display(analyzer.typeAt(result, localX, #source)), "number|string")
+	test.equal(types.display(analyzer.typeAt(result, localX, #source)), "string",
+	"the write dominates the read at the end")
 end)
 
 ---@param source string
@@ -390,7 +397,7 @@ local function visibleNames(source, offset)
 end
 
 test.it("infers a type from what a name was assigned", function()
-	test.equal(typeOf('local s = "hi"', "s"), "string")
+	test.equal(typeOf('local s = "hi"', "s"), "\"hi\"")
 	test.equal(typeOf("local n = 42", "n"), "42")
 	test.equal(typeOf("local t = {}", "t"), "table")
 	-- A function is a signature now: its own arity, with an unannotated parameter as `any`,
@@ -431,10 +438,10 @@ end)
 test.it("pairs several names with several initializers", function()
 	local source = "local a, b = 1, \"two\""
 	test.equal(typeOf(source, "a"), "1")
-	test.equal(typeOf(source, "b"), "string", "each name gets its own initializer")
+	test.equal(typeOf(source, "b"), "\"two\"", "each name gets its own initializer")
 
 	local three = "local a, b, c = \"s\", {}, function() end"
-	test.equal(typeOf(three, "a"), "string")
+	test.equal(typeOf(three, "a"), "\"s\"")
 	test.equal(typeOf(three, "b"), "table")
 	test.equal(typeOf(three, "c"), "fn()")
 end)
@@ -606,16 +613,16 @@ end)
 test.it("infers what a function returns from its body", function()
 	test.equal(typeOf("local function f() return 1 end", "f"), "fn() -> 1")
 	test.equal(typeOf("local function f(a) if a then return 1 end return \"s\" end", "f"),
-	"fn(any) -> 1|string", "every return is unioned")
+	"fn(any) -> \"s\"|1", "every return is unioned")
 	-- Every value a statement hands back is named, and the *first* is what a caller reading one
 	-- gets: a signature that unioned them would claim `f()` may be a string, and
 	-- `local n: number = f()` would be reported against a body that is right.
-	test.equal(typeOf("local function f() return 1, \"s\" end", "f"), "fn() -> 1, string",
+	test.equal(typeOf("local function f() return 1, \"s\" end", "f"), "fn() -> 1, \"s\"",
 	"both values are named")
 	test.equal(typeOf("local function f() return 1, \"s\" end\nlocal n = f()\n", "n"), "1",
 	"and a name reading one value gets the first")
 	test.equal(typeOf("local function f(a) if a then return 1, \"s\" end return \"t\", 2 end", "f"),
-	"fn(any) -> 1|string, 2|string", "and each position is unioned on its own")
+	"fn(any) -> \"t\"|1, \"s\"|2", "and each position is unioned on its own")
 	test.equal(typeOf("local function f() return end", "f"), "fn()",
 	"a bare return hands back nothing at all")
 	test.equal(typeOf("local function f() end", "f"), "fn()",
@@ -633,7 +640,7 @@ test.it("types a call from what the callee returns", function()
 		"local fromMixed = mixed(true)\n",
 	}, "")
 	test.equal(typeOf(source, "fromOne"), "1")
-	test.equal(typeOf(source, "fromMixed"), "1|string")
+	test.equal(typeOf(source, "fromMixed"), "\"s\"|1")
 end)
 
 test.it("infers the return of a function that only names its parameters", function()
@@ -768,8 +775,8 @@ end
 
 test.it("evolves a type as later assignments widen it", function()
 	local source = "local x = 5\nx = \"foo\"\n"
-	test.equal(typeAtOffset(source, "x", #source), "number|string")
-	-- Before the second assignment it is still just a number.
+	test.equal(typeAtOffset(source, "x", #source), "string")
+	-- Before the second assignment it is still just the literal it started as.
 	test.equal(typeAtOffset(source, "x", 12), "5")
 end)
 
@@ -778,9 +785,9 @@ test.it("takes a declared type as where a name starts and narrows it at the next
 	-- checked against it — a string into a `number` is an error either way — but the name is the
 	-- written value from there on, which is what makes `x = x or default` narrow `x?` to `x`.
 	local source = "---@type number\nlocal x = 5\nx = \"foo\"\n"
-	local beforeWrite = source:find('x = "foo"', 1, true) - 1
+	local beforeWrite = assert(source:find('x = "foo"', 1, true)) - 1
 	test.equal(typeAtOffset(source, "x", beforeWrite), "number", "the annotation, until something writes")
-	test.equal(typeAtOffset(source, "x", #source), "string", "and the last write after it")
+	test.equal(typeAtOffset(source, "x", #source), "\"foo\"", "and the last write after it")
 
 	local result = analyzer.analyze(source)
 	test.equal(#result.diagnostics, 1, "assigning a string to a number is an error")
@@ -834,7 +841,7 @@ test.it("keeps a list a list when the other branch is an empty table", function(
 	}, "")
 	test.equal(typeOf(source, "list"), "string[]", "the empty branch does not widen the list")
 	test.equal(typeOf(source, "either"), "string[]", "nor does it widen an `and`/`or`")
-	test.equal(typeOf(source, "c"), "table?", "while nil is still part of what it may be")
+	test.equal(typeOf(source, "c"), "table", "the straight-line write replaces the nil it started as")
 end)
 
 test.it("accepts a table literal that fits the declared object type", function()
@@ -857,17 +864,16 @@ test.it("reads a multi-value `---@type` one type per name", function()
 	}, "")
 	test.equal(#analyzer.analyze(source).diagnostics, 0)
 	-- Read where each is written, before the assignment below replaces it.
-	test.equal(typeAtOffset(source, "depType", source:find("depType =", 1, true) - 1), '"git"|"path"',
+	test.equal(typeAtOffset(source, "depType", assert(source:find("depType =", 1, true)) - 1), '"git"|"path"',
 	"the first name takes the first type")
-	test.equal(typeAtOffset(source, "depValue", source:find("depValue =", 1, true) - 1), "string?",
+	test.equal(typeAtOffset(source, "depValue", assert(source:find("depValue =", 1, true)) - 1), "string?",
 	"and the second the second")
 end)
 
 test.it("lets a class table be built by assignment", function()
 	-- `---@class pkg.Thing` above `local Thing = {}` declares the class and the table it is built on
 	-- at once, and `Thing.Config = ...` is how that table gets its fields — the same thing a method
-	-- declaration does, written as an assignment. A value *of* the class still has only the fields
-	-- the class names.
+	-- declaration does, written as an assignment.
 	local built = table.concat({
 		"---@class pkg.Thing\n",
 		"---@field name string\n",
@@ -878,18 +884,20 @@ test.it("lets a class table be built by assignment", function()
 	}, "")
 	test.equal(#analyzer.analyze(built).diagnostics, 0, "a class table is filled in by assignment")
 
+	-- A value of the class may be given a field too: `one.extra = 1` describes the class the
+	-- value belongs to, the same way `self.extra` in one of its methods does.
 	local value = table.concat({
 		"---@class pkg.Point\n",
 		"---@field x number\n",
-		"---@return pkg.Point\n",
-		"local function make() return { x = 1 } end\n",
-		"local one = make()\n",
+		"local Point = {}\n",
+		"local one = Point\n",
 		"one.extra = 1\n",
-		"return one\n",
+		"local alias = Point\n",
+		"local held = alias.extra\n",
+		"return one, held\n",
 	}, "")
-	local diagnostics = analyzer.analyze(value).diagnostics
-	test.equal(#diagnostics, 1, "a value of the class does not")
-	test.equal(diagnostics[1].message, "`extra` is not a field of pkg.Point")
+	test.equal(#analyzer.analyze(value).diagnostics, 0, "a value of the class is given a field")
+	test.equal(typeOf(value, "held"), "number?", "and a value of the class is given a field")
 end)
 
 test.it("checks a call chained off another call against its own callee", function()
@@ -935,8 +943,8 @@ test.it("widens each literal that is written again to its base type", function()
 	---@type lye.analyzer.Variable
 	local variable = result.variables[1]
 	local held = analyzer.typeAt(result, variable, #source)
-	---@cast held lye.doc.Type
-	test.equal(types.display(held), "boolean|number|string")
+	---@cast held lye.Type
+	test.equal(types.display(held), "boolean", "the write that reaches the read is widened, not joined")
 end)
 
 ---@param source string
@@ -1071,9 +1079,9 @@ test.it("narrows every else branch of a chain by the conditions before it", func
 		"\tprint(x)\n",
 		"end\n",
 	}, "")
-	-- Both members are excluded by the chain, so nothing is left to narrow to and the
-	-- declared type stands rather than a half-applied chain.
-	test.equal(typeAtOffset(source, "x", offsetOf(source, "print(x)")), "number|string")
+	-- Both members are excluded by the chain, so nothing is left to narrow to: the branch cannot
+	-- run and reads as `never`, which is also what stops the checks from reporting inside it.
+	test.equal(typeAtOffset(source, "x", offsetOf(source, "print(x)")), "never")
 end)
 
 test.it("does not report on code a contradictory if chain proved unreachable", function()
@@ -1176,10 +1184,25 @@ test.it("narrows both sides of a disjunction in its else branch", function()
 	test.equal(typeAtOffset(source, "y", offsetOf(source, "print(y)")), "number")
 end)
 
-test.it("asserts nothing where a disjunction holds", function()
-	local source = "---@type string?\nlocal x = \"s\"\nif x == nil or x == nil then\n\tprint(x)\nend\n"
+test.it("asserts nothing a disjunction only proves on one side", function()
+	local source = table.concat({
+		"---@type string?\n",
+		"local x = \"s\"\n",
+		"---@type string?\n",
+		"local y = \"t\"\n",
+		"if x == nil or y == nil then\n",
+		"\tprint(x)\n",
+		"end\n",
+	}, "")
 	test.equal(typeAtOffset(source, "x", offsetOf(source, "print")), "string?",
-	"either side could have held, so neither is certain")
+		"the branch is reached when either side held, so the other side's test says nothing")
+end)
+
+test.it("asserts what both sides of a disjunction prove", function()
+	-- The branch holds whichever side was true, so what the sides agree on is certain: two tests
+	-- of one name prove that name, even though either of them alone would only say so on its side.
+	local source = "---@type string?\nlocal x = \"s\"\nif x == nil or x == nil then\n\tprint(x)\nend\n"
+	test.equal(typeAtOffset(source, "x", offsetOf(source, "print")), "nil")
 end)
 
 test.it("narrows an outer name before an inner one shadows it", function()
@@ -1220,15 +1243,16 @@ test.it("hard types a function from its own annotations", function()
 	local source = table.concat({
 		"---@param n number\n",
 		"---@return string\n",
-		"local function f(n) end\n",
+		"local function f(n) return \"s\" end\n",
 		"local g = f\n",
 		"f = 5\n",
+		"return f\n",
 	}, "")
 	local result = analyzer.analyze(source)
 	local byName = {}
 	for _, variable in ipairs(result.variables) do byName[variable.name] = variable end
 	local f = assert(byName.f)
-	local declared = f.declared --[[@as lye.doc.Type]]
+	local declared = f.declared --[[@as lye.Type]]
 	test.equal(types.display(declared), "fn(number) -> string")
 	test.equal(types.display(analyzer.typeAt(result, byName.g, #source)), "fn(number) -> string",
 	"the signature travels with the function")
@@ -1270,13 +1294,16 @@ test.it("reports arithmetic on a type that cannot be a number", function()
 	test.equal(#analyzer.analyze("local n = 2 * 3\n").diagnostics, 0)
 end)
 
-test.it("errors on arithmetic on an any", function()
-	-- An `any` names no operation, so an operator applied to it is a use nothing can check. The
-	-- result may have a metamethod and is left unknown, but the use itself is reported.
+test.it("allows arithmetic on an any and reports the use under unsafe-any", function()
+	-- `any` names every operation, so the operator is allowed; the optional rule still names the
+	-- use, which is why the finding is `unsafe-any` and not a type error. The result has no known
+	-- type of its own and stays unknown.
 	local source = "---@param x any\nlocal y = |x| -> x * 2\n"
 	local result = analyzer.analyze(source)
 	test.equal(#result.diagnostics, 1)
-	test.truthy(result.diagnostics[1].message:match("unknown value"), result.diagnostics[1].message)
+	test.equal(result.diagnostics[1].code, "unsafe-any")
+	test.equal(result.diagnostics[1].severity, 3)
+	test.truthy(result.diagnostics[1].message:match("type `any`"), result.diagnostics[1].message)
 	local y = result.variables[1]
 	test.equal(types.display(analyzer.typeAt(result, y, #source)), "fn(any) -> unknown")
 end)
@@ -1405,8 +1432,8 @@ test.it("evolves a class with the methods declared on it", function()
 		"local field = d.bark\n",
 		"local called = d:bark()\n",
 	}, "")
-	test.equal(typeOf(source, "field"), "fn() -> string", "the method is a field of the class")
-	test.equal(typeOf(source, "called"), "string", "and calling it yields what it returns")
+	test.equal(typeOf(source, "field"), "fn() -> \"woof\"", "the method is a field of the class")
+	test.equal(typeOf(source, "called"), "\"woof\"", "and calling it yields what it returns")
 end)
 
 test.it("types self as the class its method was declared on", function()
@@ -1604,6 +1631,39 @@ test.it("inherits a method signature and self from a class in another file", fun
 	end
 end)
 
+test.it("reads a method's result from the class another file declares", function()
+	-- The declaration index summarises an unannotated method as a callable with its written
+	-- result, because a reader in another file has no body to read. This is the analyzer's half of
+	-- that contract: a class from `elsewhere` whose method carries `table<string, boolean>` lets a
+	-- caller iterate its keys, and `self` is the receiver the colon supplies.
+	local doc = require("lye-doc")
+	local elsewhere = doc.classes.declare({
+		doc.parse("---@class pkg.Package\n---@field deps table<string, boolean>\n"),
+	})
+	local class = types.asType(elsewhere["pkg.Package"])
+	test.truthy(class, "the class is declared")
+	local method = assert(types.parse("fun(): table<string, boolean>"))
+	method:setFlag(types.FLAG.IMPLICIT_SELF, true)
+	---@cast class lye.Type
+	class:setField("getDependencies", method)
+	local source = table.concat({
+		"---@param package pkg.Package\n",
+		"local function dirs(package)\n",
+		"\tlocal deps = package:getDependencies()\n",
+		"\treturn deps\n",
+		"end\n",
+		"return dirs\n",
+	}, "")
+	local result = analyzer.analyze(source, nil, elsewhere)
+	test.equal(#result.diagnostics, 0)
+	for _, variable in ipairs(result.variables) do
+		if variable.name == "deps" then
+			test.equal(types.display(analyzer.typeAt(result, variable, #source)),
+				"table<string, boolean>")
+		end
+	end
+end)
+
 test.it("binds a class annotation to a value a constructor makes", function()
 	-- `local App = wonderland.app()` is how an app is made, and `---@class MyApp` above it is
 	-- how the app's own fields are typed: the annotation is the value's class, and the methods
@@ -1617,8 +1677,8 @@ test.it("binds a class annotation to a value a constructor makes", function()
 		"---@field update (fun(self: Base, message: any, window: string): number?)?\n",
 		"---@field draw (fun(self: Base, window: string))?\n",
 		"local Base = {}\n",
-		"---@return Base\n",
-		"local function make() return { title = \"made\" } end\n",
+		"---@return MyApp\n",
+		"local function make() return { title = \"made\", clicks = 0 } end\n",
 		"---@class MyApp: Base\n",
 		"---@field clicks number\n",
 		"local App = make()\n",
@@ -1661,7 +1721,7 @@ test.it("binds a generic from the argument it is given", function()
 		"local s = id(\"a\")\n",
 	}, "")
 	test.equal(typeOf(source, "n"), "5")
-	test.equal(typeOf(source, "s"), "string")
+	test.equal(typeOf(source, "s"), "\"a\"")
 	test.equal(#analyzer.analyze(source).diagnostics, 0, "a generic name is not something to check an argument against")
 end)
 
@@ -1754,7 +1814,7 @@ test.it("absorbs a literal into the number a call returns", function()
 	for _, variable in ipairs(result.variables) do
 		if variable.name == "SEED" then seed = variable end
 	end
-	test.truthy(seed)
+	assert(seed, "SEED has a variable")
 	test.equal(types.display(analyzer.typeAt(result, seed, #source)), "number",
 	"a number literal beside number is just number")
 	test.equal(#result.diagnostics, 0)
@@ -1781,26 +1841,34 @@ test.it("errors when a settled unknown is used", function()
 	test.truthy(reported(prefix .. "return v()\n")[1]:match("cannot call"))
 end)
 
-test.it("errors when an any value is used the same way", function()
+test.it("reports uses of an any under the optional unsafe-any rule", function()
 	local prefix = "---@return any\nlocal function anything() end\nlocal v = anything()\n"
 	---@param source string
-	---@return string[]
+	---@return lye.analyzer.Diagnostic[]
 	local function reported(source)
 		local out = {}
 		for _, entry in ipairs(analyzer.analyze(source).diagnostics) do
-			if not entry.message:match("^unused local") then out[#out + 1] = entry.message end
+			if not entry.message:match("^unused local") then out[#out + 1] = entry end
 		end
 		return out
 	end
+	---@param source string
+	local function codeOf(source)
+		local found = reported(source)
+		return found[1] and found[1].code
+	end
 	test.equal(#reported(prefix .. "return v\n"), 0, "returning it is not a use")
-	test.equal(#reported(prefix .. "return v.x\n"), 1, "indexing any is an error")
-	test.equal(#reported(prefix .. "return v + 1\n"), 1, "an operator on any is an error")
-	test.equal(#reported(prefix .. "return v()\n"), 1, "calling any is an error")
-	local passed = analyzer.analyze("---@return any\nlocal function anything() end\n"
+	test.equal(#reported(prefix .. "return v.x\n"), 1, "indexing any is a use")
+	test.equal(codeOf(prefix .. "return v.x\n"), "unsafe-any")
+	test.equal(#reported(prefix .. "return v + 1\n"), 1, "an operator on any is a use")
+	test.equal(#reported(prefix .. "return v()\n"), 1, "calling any is a use")
+	-- Handing one to a parameter is allowed by the type rules — `any` is assignable everywhere —
+	-- and the same optional rule names it as a use.
+	test.equal(codeOf(prefix .. "return v()\n"), "unsafe-any")
+	local passed = reported("---@return any\nlocal function anything() end\n"
 	.. "---@param a string\nlocal function f(a) end\nf(anything())\n")
-	local said = {}
-	for _, entry in ipairs(passed.diagnostics) do said[#said + 1] = entry.message end
-	test.truthy(table.concat(said, " / "):match("f expects string, got any"), table.concat(said, " / "))
+	test.equal(#passed, 1, "an any handed to a typed parameter is a use")
+	test.equal(passed[1] and passed[1].code, "unsafe-any")
 end)
 
 test.it("gives an empty table the shape a parameter expects", function()
@@ -1968,8 +2036,12 @@ test.it("applies the type a definition file writes on a local", function()
 	for _, variable in ipairs(result.variables) do
 		if variable.name == "held" then found = variable end
 	end
-	test.truthy(found and found.declared, "the name has a declared type")
-	test.equal(types.display(found.declared), "number", "and it is the one written inline")
+	local declared = found and found.declared
+	if not declared then
+		test.truthy(declared, "the name has a declared type")
+		return
+	end
+	test.equal(types.display(declared), "number", "and it is the one written inline")
 end)
 
 test.it("checks what a definition file writes for its varargs", function()
@@ -2086,6 +2158,7 @@ test.it("propagates a declared return type to the assignment", function()
 	for _, candidate in ipairs(result.variables) do
 		if candidate.name == "x" then variable = candidate end
 	end
+	assert(variable, "x has a variable")
 	test.equal(types.display(analyzer.typeAt(result, variable, #source)), "string")
 end)
 
@@ -2243,7 +2316,7 @@ test.it("reads what a table holds at a computed key from the writes to it", func
 		"\treturn first\n",
 		"end\n",
 	}, "")
-	test.equal(typeOf(source, "consts"), "table<string, true>",
+	test.equal(typeOf(source, "consts"), "table<string, boolean>",
 	"a `true` written at a string key is what makes a table a set")
 	test.equal(typeOf(source, "names"), "string[]",
 	"a name written one past the end of a list is what makes it a list")
@@ -2594,7 +2667,7 @@ test.it("reports a type name nothing declares", function()
 	test.equal(reported[1], "unknown type `s`")
 
 	---@param source string
-	---@param elsewhere table<string, boolean|lye.doc.Type>?
+	---@param elsewhere table<string, boolean|lye.Type>?
 	---@return string[]
 	local function unknowns(source, elsewhere)
 		local found = {}
@@ -2634,7 +2707,6 @@ local NEVER = analyzer.prelude({
 })
 
 ---@param body string what the function does between the check and the read
----@return number how many diagnostics a declared `-> string` reports
 local function narrowedField(body)
 	local source = table.concat({
 		"---@class Config\n",
@@ -2659,12 +2731,14 @@ local function narrowedField(body)
 	return count
 end
 
-test.it("narrows a field for what follows, until something could change it", function()
+test.it("narrows a field for what follows, until a write could change that path", function()
 	test.equal(narrowedField(""), 0, "the check holds, so the field reads as a string")
 	test.equal(narrowedField("\tconfig.name = nil\n"), 1, "writing the field ends the fact")
-	test.equal(narrowedField("\tconfig.other = 1\n"), 1, "and so does writing another field of it")
-	test.equal(narrowedField("\tconfig = other\n"), 1, "or the object itself")
-	test.equal(narrowedField("\ttouch(config)\n"), 1, "and any call, which may hold the same table")
+	test.equal(narrowedField("\tconfig.other = 1\n"), 0,
+		"writing another field of the same object leaves the property alone")
+	test.equal(narrowedField("\tconfig = other\n"), 1, "but writing the object ends it")
+	test.equal(narrowedField("\ttouch(config)\n"), 0,
+		"and a call does not write a property: TypeScript keeps the narrowing across it")
 end)
 
 test.it("types a method's parameters from the field it implements", function()
@@ -2710,7 +2784,7 @@ test.it("reads an annotation written after a declaration as that declaration's t
 	test.equal(typeOf(source, "pending"), "string[]", "the trailing annotation is the line's own")
 	test.equal(typeOf(source, "other"), "1", "and is not read as the next declaration's")
 	test.equal(typeOf(source, "running"), "boolean")
-	test.equal(typeOf(source, "last"), "string", "which keeps what the body infers")
+	test.equal(typeOf(source, "last"), "\"x\"", "which keeps what the body infers")
 end)
 
 test.it("casts the expression a bracketed annotation is written beside", function()
@@ -2728,6 +2802,20 @@ test.it("casts the expression a bracketed annotation is written beside", functio
 		"end\n",
 	}, "")
 	test.equal(typeOf(source, "x"), "number", "the field of the cast type is what is read")
+end)
+
+test.it("casts a name written as a call argument", function()
+	-- The argument check reads a name's declared type before asking inference, so the cast on the
+	-- name has to be looked at first: `takes(v --[[@as string]])` says this use of `v` is a string
+	-- even though `v` is declared as a number. Without that the call reported `got 1`.
+	local source = table.concat({
+		"---@param s string\n",
+		"local function takes(s) end\n",
+		"local v = 1\n",
+		"takes(v --[[@as string]])\n",
+	}, "")
+	local result = analyzer.analyze(source)
+	test.equal(#result.diagnostics, 0, "the cast is the argument's type")
 end)
 
 test.it("narrows a tagged union by its discriminant", function()
@@ -2776,7 +2864,7 @@ test.it("keeps both declarations when a name is declared twice in one scope", fu
 		"local second = x\n",
 	}, "")
 	test.equal(typeOf(source, "first"), "1", "the read above the second declaration is the first x")
-	test.equal(typeOf(source, "second"), "string", "and the read below it is the second")
+	test.equal(typeOf(source, "second"), "\"s\"", "and the read below it is the second")
 	local result = analyzer.analyze(source)
 	for _, entry in ipairs(result.diagnostics) do
 		test.truthy(not entry.message:match("undefined global"), entry.message)
@@ -2818,8 +2906,8 @@ test.it("reads the direction a `---@cast` asserts", function()
 		for _, one in ipairs(result.variables) do
 			if one.name == "q" then variable = one end
 		end
-		local at = analyzer.typeAt(result, variable, source:find("local here", 1, true) + 4)
-		---@cast at lye.doc.Type
+		assert(variable, "q has a variable")
+		local at = analyzer.typeAt(result, variable, assert(source:find("local here", 1, true)) + 4)
 		return at and types.display(at) or nil
 	end
 
@@ -2842,7 +2930,7 @@ end)
 test.it("gives a name the value at its own position in a multi-value assignment", function()
 	-- `a, b = f()` hands `b` the second value; checked against the first, every second name of a
 	-- call was reported as a value of the type that came before it.
-	local head = "---@return number, string\nlocal function pair() end\n"
+	local head = "---@return number, string\nlocal function pair() return 1, \"s\" end\n"
 	.. "---@type number\nlocal a\n---@type string\nlocal b\n"
 	test.equal(#analyzer.analyze(head .. "a, b = pair()\n").diagnostics, 0,
 	"the second name takes the second value")
@@ -2856,10 +2944,10 @@ test.it("keeps the class a name was assigned, not the placeholder it settled fro
 	-- `cache = defaults` reads as the value written even while that value's type is still being
 	-- worked out, so `cache` is a C and not the `C?` it was declared as.
 	local source = "---@class C\nlocal C = {}\n"
-	.. "---@return C\nfunction C.new() end\n"
+	.. "---@return C\nfunction C.new() return C end\n"
 	.. "---@type C?\nlocal cache = nil\nconst defaults = C.new()\n"
 	.. "---@return C\nlocal function getConfig()\n\tcache = defaults\n\treturn cache\nend\n"
-	.. "local held = cache\n"
+	.. "local held = getConfig()\n"
 	local result = analyzer.analyze(source)
 	for _, entry in ipairs(result.diagnostics) do
 		-- A hint that the `@return C` is redundant is the point: the body is read as giving one.
@@ -2988,8 +3076,9 @@ end)
 test.it("does not cast an expression of another branch from a trailing `@cast`", function()
 	-- `else ---@cast flag string` has no expression before it: the node ending just above the
 	-- annotation belongs to the branch that came before, and casting it turned that branch's
-	-- literal into a string.
-	local source = "---@param flag boolean\n---@return { a: number }\n"
+	-- literal into a string. The optional result is what the body gives when a branch returns
+	-- nothing, and keeps the annotation from also saying what the body already infers.
+	local source = "---@param flag boolean\n---@return { a: number }?\n"
 	.. "local function f(flag)\n\tif flag then\n\t\treturn { a = 1 }\n"
 	.. "\telse ---@cast flag string\n\t\treturn { a = 2 }\n\tend\nend\n"
 	test.equal(#analyzer.analyze(source).diagnostics, 0)
@@ -3065,6 +3154,37 @@ test.it("accepts a function field that gives its annotated result", function()
 		"return messages\n",
 	}, "")
 	test.equal(#analyzer.analyze(source).diagnostics, 0)
+end)
+
+test.it("reads a guarded require as unknown without loading the module", function()
+	-- `pcall(require, "name")` says the module may not be installed, so the value is an `unknown`
+	-- the writer narrows before use. It is never resolved: not even a module that is present is
+	-- read, because doing so would make the guarded import a dependency and hide the optional-ness
+	-- the `pcall` is written to state.
+	local asked = {}
+	local source = 'local ok, present = pcall(require, "present")\nreturn ok, present\n'
+	local result = analyzer.analyze(source, nil, nil, function(name)
+		asked[name] = true
+		return types.STRING
+	end)
+	test.equal(asked["present"], nil, "the module is not read")
+	local present
+	for _, variable in ipairs(result.variables) do
+		if variable.name == "present" then
+			present = types.display(analyzer.typeAt(result, variable, #source))
+		end
+	end
+	test.equal(present, "unknown", "the guarded value is unknown even when the module exists")
+
+	-- The same name inside a function literal handed to `pcall` is an ordinary require: it is
+	-- resolved when it is there, and the call is what makes a missing one silent.
+	local inClosure = {}
+	local closure = 'local ok = pcall(function() return require("present") end)\nreturn ok\n'
+	analyzer.analyze(closure, nil, nil, function(name)
+		inClosure[name] = true
+		return types.STRING
+	end)
+	test.equal(inClosure["present"], true, "a require in a protected closure is still resolved")
 end)
 
 return true

@@ -4,19 +4,22 @@
 ]]
 
 local test = require("lde-test")
+local fs = require("fs")
 local source = require("lye-plugin.source")
 local plugin = require("lye-plugin")
+local doc = require("lye-doc")
 local types = require("lye-doc.type")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local WORK = PACKAGE_DIR .. "/target/plugin-fixture"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local WORK = SCRATCH .. "/plugin-fixture"
 
 ---@param path string
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
@@ -29,8 +32,8 @@ local function collecting()
 	return said, function(message) said[#said + 1] = message end
 end
 
---- Where a plugin named rather than pathed comes from, as a package's own resolution answers: the
---- `target/` an lde dependency is linked into.
+--- Where a plugin named rather than pathed comes from, as a package's own resolution answers: a
+--- file laid out the way lde links a dependency into `target/`.
 ---@param name string
 local function resolve(name)
 	local path = WORK .. "/" .. name .. ".lua"
@@ -49,7 +52,6 @@ end
 
 ---@param said string[]
 ---@param piece string
----@return string?
 local function about(said, piece)
 	for _, message in ipairs(said) do
 		if message:find(piece, 1, true) then return message end
@@ -286,8 +288,8 @@ end)
 
 test.it("finds a plugin the package installed, and keeps what the workspace listed first", function()
 	-- A plugin named rather than pathed is a module the package installed, which is what an lde
-	-- dependency is: the resolver answers with the file in `target/` a `require` would find, which
-	-- is the whole reason a plugin needs no registry of its own.
+	-- dependency is: the resolver answers with the file a `require` would find, which is the whole
+	-- reason a plugin needs no registry of its own.
 	write(WORK .. "/moonscript.lua", "return { extensions = { \"moon\" } }\n")
 	local said, report = collecting()
 	local specs = plugin.load({ "moonscript", "./mine.lua" }, WORK, resolve, report)
@@ -326,7 +328,8 @@ test.it("asks a plugin for the types it contributes, and calls its providers", f
 	local specs = plugin.load({ "./typed.lua", "!patterns", "!formats", "!ffi" }, WORK, resolve,
 		function() end)
 	local contexts = {
-		source = "", text = "", parsed = { byKind = {} }, annotations = { annotations = {} },
+		source = "", text = "", parsed = require("lye-parser").new(""):parse(),
+		annotations = { annotations = {} },
 		callName = function() return nil end,
 	}
 	---@cast contexts lye.plugin.TypeContext
@@ -336,7 +339,7 @@ test.it("asks a plugin for the types it contributes, and calls its providers", f
 	---@cast got { name: string, types: lye.plugin.Types }[]
 	local providers = assert(got[1].types.attach(function(name) return types.parse(name) end))
 	local node = {}
-	---@cast node lye.parser.Node
+	---@cast node lye.Node
 	local provided = assert(providers.call(node))
 	test.equal(types.display(provided), "T", "the provider is built with the document's resolver")
 end)
@@ -463,13 +466,14 @@ test.it("types an ffi.typeof constructor and what calling it makes", function()
 		"local direct = ffi.typeof(\"Vec\")()\n",
 	}, "")
 	local parsed = Parser.new(written):parse()
-	---@param node lye.parser.Node
+	---@param node lye.Node
 	local function callName(node)
-		local target = node.target and parsed.nodes[node.target]
-		local field = node.field or (target and target.field)
+		local id = node:index()
+		local target = parsed:target(id)
+		local field = parsed:field(id) or (target and parsed:field(target))
 		if not field then return nil end
-		local ownerNode = target and (target.target or node.target)
-		local owner = ownerNode and parsed.nodes[ownerNode] and parsed.nodes[ownerNode].callee
+		local ownerNode = target and (parsed:target(target) or target)
+		local owner = ownerNode and parsed:callee(ownerNode)
 		return owner and (owner .. "." .. field) or field
 	end
 	local context = {
@@ -487,18 +491,18 @@ test.it("types an ffi.typeof constructor and what calling it makes", function()
 	end
 	local providers = assert(result.attach(resolve))
 	local constructor, called
-	---@type lye.parser.Node[]
-	local calls = parsed.byKind.call or {}
-	for _, node in ipairs(calls) do
-		local text = written:sub(node.start, node.stop)
-		local held = providers.call(node)
+	local ast = require("lye-parser.ast")
+	for at = 1, parsed:kindCount(ast.KIND.call) do
+		local id = parsed:kindAt(ast.KIND.call, at)
+		local text = written:sub(parsed:start(id), parsed:stop(id))
+		local held = providers.call(parsed:node(id))
 		if text == "ffi.typeof(\"Vec\")" then constructor = held
 		elseif text == "Vec()" then called = held end
 	end
 	test.truthy(constructor, "the ctype itself is typed")
 	local callable = types.metamethod(constructor, "__call")
 	test.truthy(callable, "and it is callable")
-	test.equal(callable and callable.returns, Vec, "calling it makes a Vec")
+	test.equal(callable and callable:returns(), Vec, "calling it makes a Vec")
 	test.equal(called, Vec, "a constructor cached in a local keeps that call type")
 end)
 
@@ -522,6 +526,81 @@ test.it("keeps a type an earlier pcall cdef declared", function()
 	test.equal(#(result.diagnostics or {}), 0, "the second block's type is known from the first")
 end)
 
+test.it("keeps only the last few cdef texts in its cache", function()
+	-- An editor sends a new text on every keystroke and never asks about the old one again. A
+	-- cache keyed by the whole text would hold one document per keystroke, so the plugin names a
+	-- text by its digest and keeps only the few passes of one edit need.
+	local Parser = require("lye-parser")
+	local cdefPlugin = require("lye-plugin.plugins.ffi")
+
+	---@param index integer
+	local function document(index)
+		local written = table.concat({
+			"local ffi = require(\"ffi\")\n",
+			"ffi.cdef[[\n",
+			"typedef struct { int x; } Vec" .. index .. ";\n",
+			"]]\n",
+		}, "")
+		---@type lye.plugin.TypeContext
+		local context = {
+			uri = "file:///f" .. index .. ".lua", source = written, text = written,
+			parsed = Parser.new(written):parse(), annotations = { annotations = {} },
+		}
+		return context
+	end
+
+	---@type lye.doc.File[]
+	local last
+	for index = 1, 50 do
+		local result = assert(cdefPlugin.types(document(index)), "the text writes a cdef")
+		last = assert(result.annotations)
+		local sizes = cdefPlugin.cacheSizes()
+		test.truthy(sizes.collected <= 8, "the source cache stays capped: " .. sizes.collected)
+		test.truthy(sizes.parsed <= 8, "the block cache stays capped: " .. sizes.parsed)
+		test.truthy(sizes.builtins <= 64, "the builtin cache stays capped: " .. sizes.builtins)
+	end
+	local again = assert(cdefPlugin.types(document(50)), "the same text again")
+	test.equal(again.annotations, last, "an entry the cache still has is reused")
+	test.truthy(cdefPlugin.cacheSizes().collected <= 8, "fifty texts leave the cap in place")
+end)
+
+test.it("treats a digest collision as a miss", function()
+	-- The digest names a text; the text itself is held beside the answer and compared, so two
+	-- texts that hash the same are two entries, not one text answered with another's parse.
+	local rapidhash = require("rapidhash")
+	local Parser = require("lye-parser")
+	local cdefPlugin = require("lye-plugin.plugins.ffi")
+
+	---@param name string
+	local function document(name)
+		local written = table.concat({
+			"local ffi = require(\"ffi\")\n",
+			"ffi.cdef[[\n",
+			"typedef struct { int x; } " .. name .. ";\n",
+			"]]\n",
+		}, "")
+		---@type lye.plugin.TypeContext
+		return {
+			uri = "file:///collision.lua", source = written, text = written,
+			parsed = Parser.new(written):parse(), annotations = { annotations = {} },
+		}
+	end
+
+	local real = rapidhash.hex
+	---@type lye.doc.File[]
+	local first, second, firstAgain
+	local ok, failure = pcall(function()
+		rapidhash.hex = function() return "same digest" end
+		first = assert(assert(cdefPlugin.types(document("Alpha"))).annotations)
+		second = assert(assert(cdefPlugin.types(document("Beta"))).annotations)
+		firstAgain = assert(assert(cdefPlugin.types(document("Alpha"))).annotations)
+	end)
+	rapidhash.hex = real
+	if not ok then error(failure, 0) end
+	test.falsy(rawequal(first, second), "the second text is parsed, not answered from the first")
+	test.falsy(rawequal(first, firstAgain), "the first text's entry was replaced, not wrongly kept")
+end)
+
 test.it("leaves a cdef block a lowering plugin wrote out of it", function()
 	-- The block is in text lye was handed by another plugin, so there is no place in the document
 	-- for its colours: a plugin colours the language it reads, and this is not the reader's.
@@ -537,6 +616,241 @@ test.it("leaves a cdef block a lowering plugin wrote out of it", function()
 	}
 	---@cast context lye.plugin.TokenContext
 	test.equal(#cdefPlugin.tokens(context), 0, "nothing is coloured")
+end)
+
+--- The provider hooks a document's ffi calls answer with, and the tree they read.
+---@param written string
+---@param resolve fun(name: string): lye.Type?
+---@return lye.plugin.TypeProviders
+---@return lye.Tree
+local function ffiProviders(written, resolve)
+	local Parser = require("lye-parser")
+	local cdefPlugin = require("lye-plugin.plugins.ffi")
+	local parsed = Parser.new(written):parse()
+	---@param node lye.Node
+	local function callName(node)
+		local id = node:index()
+		local target = parsed:target(id)
+		local field = parsed:field(id) or (target and parsed:field(target))
+		if not field then return nil end
+		local ownerNode = target and (parsed:target(target) or target)
+		local owner = ownerNode and parsed:callee(ownerNode)
+		return owner and (owner .. "." .. field) or field
+	end
+	local context = {
+		uri = "file:///f.lua", source = written, text = written, parsed = parsed,
+		annotations = doc.parse(written, parsed.tokens), callName = callName,
+	}
+	local result = assert(cdefPlugin.types(context))
+	return assert(result.attach(resolve)), parsed
+end
+
+--- The type of the call written exactly as `text`.
+---@param providers lye.plugin.TypeProviders
+---@param parsed lye.Tree
+---@param written string
+---@param text string
+local function callType(providers, parsed, written, text)
+	local ast = require("lye-parser.ast")
+	for at = 1, parsed:kindCount(ast.KIND.call) do
+		local id = parsed:kindAt(ast.KIND.call, at)
+		if written:sub(parsed:start(id), parsed:stop(id)) == text then
+			return providers.call(parsed:node(id))
+		end
+	end
+end
+
+test.it("models an ffi.metatype instance as its class, with the C fields and operators", function()
+	-- LuaJIT applies one metatype to every instance of a C type. `__index` is where the methods
+	-- live, and a `---@class` on that table is the name the annotations beside the code spell: the
+	-- instance is that class, the struct's own fields stay readable, and the metatable's operators
+	-- answer the arithmetic and comparisons.
+	local written = table.concat({
+		"local ffi = require(\"ffi\")\n",
+		"ffi.cdef[[\n",
+		"\tstruct point { int x; int y; };\n",
+		"]]\n",
+		"---@class lye.Type\n",
+		"---@field id integer\n",
+		"local Methods = {}\n",
+		"---@param self lye.Type\n",
+		"---@param n integer\n",
+		"---@return number\n",
+		"function Methods:kind(n) return n end\n",
+		"function Methods.raw() return 1 end\n",
+		"local Ref = ffi.metatype(\"struct point\", {\n",
+		"\t__index = Methods,\n",
+		"\t---@return number\n",
+		"\t__add = function(a, b) return 1 end,\n",
+		"\t__eq = function(a, b) return true end,\n",
+		"\t---@return number\n",
+		"\t__len = function(self) return 1 end,\n",
+		"\t---@return string\n",
+		"\t__concat = function(a, b) return \"point\" end,\n",
+		"\t__call = function(self, n) return self end,\n",
+		"\t__newindex = function(self, key, value) end,\n",
+		"\t__tostring = function(self) return \"point\" end,\n",
+		"})\n",
+		"local fromCall = Ref()\n",
+		"local fromNew = ffi.new(\"struct point\")\n",
+		"local fromConstructor = ffi.new(Ref)\n",
+		"local fromCast = ffi.cast(\"struct point *\", nil)\n",
+		"local ctype = ffi.typeof(\"struct point\")\n",
+		"local Ref2 = ffi.metatype(ctype, { __index = Methods })\n",
+		"local fromTypeof = Ref2()\n",
+	}, "")
+
+	local Point = types.classType("point", {}, { x = types.NUMBER, y = types.NUMBER }, {})
+	local Type = types.classType("lye.Type", {}, { id = types.NUMBER }, {})
+	local cdata = types.classType("ffi.cdata*", {}, {}, {})
+	local ctype = types.classType("ffi.ctype", {}, {}, {})
+	---@param name string
+	local function resolve(name)
+		if name == "lye.Type" then return Type end
+		if name == "point" or name == "struct point" then return Point end
+		if name == "ffi.cdata*" or name == "ffi.cdata" then return cdata end
+		if name == "ffi.ctype" or name == "ffi.ctype*" then return ctype end
+		if name == "integer" or name == "number" then return types.NUMBER end
+	end
+	local providers, parsed = ffiProviders(written, resolve)
+
+	local instance = assert(callType(providers, parsed, written, "Ref()"))
+	test.equal(types.display(instance), "lye.Type", "the class the __index table declares is the identity")
+	test.truthy(types.satisfies(instance, Type), "so an annotated `lye.Type` parameter accepts it")
+	test.equal(types.display(assert(types.fieldOf(instance, "kind"))), "fn(lye.Type, number) -> number",
+		"a method is read from the class, with self typed")
+	test.equal(types.display(assert(types.fieldOf(instance, "raw"))), "fn() -> any",
+		"and a dotted function has no receiver to type")
+	test.equal(types.display(assert(types.fieldOf(instance, "x"))), "number", "the C field is still readable")
+	test.equal(types.display(assert(types.fieldOf(instance, "y"))), "number")
+	test.falsy(types.fieldOf(instance, "nope"), "a method the class does not declare is not found, "
+		.. "which is what the analyzer reports an unknown method from")
+
+	local add = assert(types.metamethod(instance, "__add"), "the metatable's __add is kept")
+	test.equal(types.display(add:returns()), "number")
+	test.equal(types.display(types.binaryResult("+", instance, instance)), "number",
+		"so an operator through it is typed")
+	test.truthy(types.metamethod(instance, "__eq"), "and __eq is what a comparison asks")
+	test.equal(types.display(types.binaryResult("==", instance, instance)), "boolean")
+	test.equal(types.display(types.unaryResult("#", instance)), "number", "__len types the length")
+	test.equal(types.display(types.binaryResult("..", instance, instance)), "string", "__concat types the join")
+	test.truthy(types.metamethod(instance, "__call"), "__call is callable")
+	test.truthy(types.metamethod(instance, "__newindex"), "__newindex redirects a write")
+	test.truthy(types.metamethod(instance, "__tostring"), "__tostring is present")
+
+	-- Every way an instance of the registered C type is made reads the same.
+	for _, text in ipairs({
+		"ffi.new(\"struct point\")", "ffi.new(Ref)", "ffi.cast(\"struct point *\", nil)", "Ref2()",
+	}) do
+		local held = assert(callType(providers, parsed, written, text), text)
+		test.equal(types.display(held), "lye.Type", text .. " makes the registered instance")
+		test.equal(types.display(assert(types.fieldOf(held, "x"))), "number", text .. " keeps the C field")
+	end
+
+	---@type lye.Type?
+	local constructor
+	local astKind = require("lye-parser.ast").KIND
+	for at = 1, parsed:kindCount(astKind.call) do
+		local id = parsed:kindAt(astKind.call, at)
+		local text = written:sub(parsed:start(id), parsed:stop(id))
+		if text:match("^ffi%.metatype%(") then
+			constructor = providers.call(parsed:node(id))
+			break
+		end
+	end
+	test.truthy(constructor, "ffi.metatype itself answers a constructor")
+	local callable = constructor and types.metamethod(constructor, "__call")
+	test.truthy(callable, "which is callable")
+	test.equal(callable and types.display(callable:returns()), "lye.Type", "and calling it makes the instance")
+
+	local typeof = callType(providers, parsed, written, "ffi.typeof(\"struct point\")")
+	test.truthy(typeof, "a ctype from ffi.typeof is typed")
+	local typeofCall = typeof and types.metamethod(typeof, "__call")
+	test.equal(typeofCall and types.display(typeofCall:returns()), "lye.Type",
+		"and once the metatype is registered, the ctype it names makes the instance too")
+end)
+
+test.it("reads a metatype whose __index table is itself without recursing", function()
+	-- `methods.__index = methods` is how a metatype table reaches its own methods, and real
+	-- code writes it (`wonderland/element.lua`). Reading that write as the table again must be
+	-- a `seen` hit rather than another read of the same table, or the attach pass overflows.
+	local written = table.concat({
+		"local ffi = require(\"ffi\")\n",
+		"ffi.cdef[[\n",
+		"\ttypedef struct { int x; } wl_element;\n",
+		"]]\n",
+		"local methods = {}\n",
+		"methods.__index = methods\n",
+		"---@return number\n",
+		"function methods:size() return self.x end\n",
+		"ffi.metatype(\"wl_element\", methods)\n",
+		"local held = ffi.new(\"wl_element\")\n",
+	}, "")
+
+	local Element = types.classType("wl_element", {}, { x = types.NUMBER }, {})
+	local cdata = types.classType("ffi.cdata*", {}, {}, {})
+	---@param name string
+	local function resolve(name)
+		if name == "wl_element" or name == "struct wl_element" then return Element end
+		if name == "ffi.cdata*" or name == "ffi.cdata" then return cdata end
+		if name == "integer" or name == "number" then return types.NUMBER end
+	end
+
+	local ok, providers, parsed = pcall(ffiProviders, written, resolve)
+	test.truthy(ok, "reading a self-referential __index table terminates: " .. tostring(providers))
+	if not ok then return end
+	local instance = assert(callType(providers, parsed, written, "ffi.new(\"wl_element\")"),
+		"the metatype's instance is still typed")
+	test.equal(types.display(assert(types.fieldOf(instance, "x"))), "number",
+		"the C field is readable")
+	test.equal(types.display(assert(types.fieldOf(instance, "size"))), "fn(any) -> number",
+		"and so is the method the table carries")
+end)
+
+test.it("reads a metatype's __index function and unnamed table as fields", function()
+	-- `__index` may be a function that computes every field, or a table literal with no class
+	-- name; the C type has an identity but its fields are still what the metatable says.
+	local written = table.concat({
+		"local ffi = require(\"ffi\")\n",
+		"ffi.cdef[[\n",
+		"\tstruct point { int x; int y; };\n",
+		"]]\n",
+		"local Proxy = ffi.metatype(\"struct point\", {\n",
+		"\t---@return number\n",
+		"\t__index = function(self, key) return 1 end,\n",
+		"})\n",
+		"local anon = ffi.metatype(\"struct point\", {\n",
+		"\t__index = {\n",
+		"\t\t---@return string\n",
+		"\t\tname = function(self) return \"point\" end,\n",
+		"\t},\n",
+		"})\n",
+		"local computed = Proxy()\n",
+		"local named = anon()\n",
+	}, "")
+
+	local Point = types.classType("point", {}, { x = types.NUMBER, y = types.NUMBER }, {})
+	local cdata = types.classType("ffi.cdata*", {}, {}, {})
+	local ctype = types.classType("ffi.ctype", {}, {}, {})
+	---@param name string
+	local function resolve(name)
+		if name == "point" or name == "struct point" then return Point end
+		if name == "ffi.cdata*" or name == "ffi.cdata" then return cdata end
+		if name == "ffi.ctype" or name == "ffi.ctype*" then return ctype end
+		if name == "integer" or name == "number" then return types.NUMBER end
+	end
+	local providers, parsed = ffiProviders(written, resolve)
+
+	local computed = assert(callType(providers, parsed, written, "Proxy()"))
+	test.equal(types.display(computed), "point", "with no class, the C type name is the identity")
+	test.equal(types.display(assert(types.fieldOf(computed, "anything"))), "number",
+		"a field read falls through the __index function's return")
+	test.equal(types.display(assert(types.fieldOf(computed, "x"))), "number", "the C field is still its own")
+
+	local named = assert(callType(providers, parsed, written, "anon()"))
+	test.equal(types.display(named), "point", "an unnamed __index table does not rename the C type")
+	test.equal(types.display(assert(types.fieldOf(named, "name"))), "fn(any) -> string",
+		"and its methods are fields")
 end)
 
 return true

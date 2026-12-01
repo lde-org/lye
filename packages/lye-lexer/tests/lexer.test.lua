@@ -36,7 +36,6 @@ end
 local function problemsOf(source)
 	local problems, messages = lexer.tokenize(source).problems, {}
 	for _, problem in ipairs(problems or {}) do
-		---@cast problem lye.lexer.Problem
 		messages[#messages + 1] = problem.message
 	end
 	return messages
@@ -135,16 +134,18 @@ end)
 
 test.it("reads every number form the engine accepts", function()
 	local forms = {
-		{ "0x1f", 31 }, { "0XaB", 171 }, { "0b1010", 10 }, { ".5", 0.5 }, { "1.", 1 },
-		{ "1_000", 1000 }, { "0x1_f", 31 }, { "1e10", 1e10 }, { "1.5e-3", 1.5e-3 },
-		{ "0x.8p1", 1 }, { "0x1p-4", 0.0625 }, { "12345678901234", 12345678901234 },
+		{ text = "0x1f", value = 31 }, { text = "0XaB", value = 171 },
+		{ text = "0b1010", value = 10 }, { text = ".5", value = 0.5 },
+		{ text = "1.", value = 1 }, { text = "1_000", value = 1000 },
+		{ text = "0x1_f", value = 31 }, { text = "1e10", value = 1e10 },
+		{ text = "1.5e-3", value = 1.5e-3 }, { text = "0x.8p1", value = 1 },
+		{ text = "0x1p-4", value = 0.0625 }, { text = "12345678901234", value = 12345678901234 },
 	}
 	for _, form in ipairs(forms) do
-		local text = form[1]
-		---@cast text string
+		local text = form.text
 		local tokens = lexer.tokenize(text)
 		test.equal(variantAt(tokens, 1), "number", text)
-		test.equal(at(tokens, 1).extra, form[2], text)
+		test.equal(at(tokens, 1).extra, form.value, text)
 		test.equal(textAt(tokens, 1), text, text)
 		test.equal(at(tokens, 1).stop, #text, text)
 	end

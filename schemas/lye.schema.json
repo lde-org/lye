@@ -27,6 +27,44 @@
 			},
 			"uniqueItems": true
 		},
+		"target": {
+			"type": "object",
+			"description": "The platform `jit.os`/`ffi.os` and `jit.arch`/`ffi.arch` comparisons are read against, defaulting to the host. A branch the target proves cannot run is left out of the analysis the way a Rust `cfg` branch is: its diagnostics are not reported and its `require`s are not resolved.",
+			"properties": {
+				"os": {
+					"type": "string",
+					"description": "The platform name `jit.os` and `ffi.os` compare against.",
+					"enum": ["Windows", "Linux", "OSX", "BSD", "Android", "POSIX", "Other"]
+				},
+				"arch": {
+					"type": "string",
+					"description": "The processor name `jit.arch` and `ffi.arch` compare against: `x86`, `x64`, `arm`, `arm64`, and the other names LuaJIT reports."
+				}
+			},
+			"additionalProperties": false
+		},
+		"features": {
+			"oneOf": [
+				{
+					"type": "array",
+					"description": "Feature flags this package turns on, by name: a `lde.json` flag, or one the manifest declares for another platform.",
+					"items": {
+						"type": "string",
+						"minLength": 1
+					},
+					"uniqueItems": true
+				},
+				{
+					"type": "string",
+					"enum": ["all"]
+				}
+			],
+			"description": "The feature flags this package turns on, beside the ones the target's platform and the manifest's `default` list turn on. `all` turns on every flag the manifest declares."
+		},
+		"strict": {
+			"type": "boolean",
+			"description": "Turn on every rule that is off by default, as an error: `no-any` (a written `any`), `plain-table` (a bare `table`), and `unsafe-any` (each use of an `any` value). A code named in `diagnostics.severity` keeps the severity written there."
+		},
 		"diagnostics": {
 			"type": "object",
 			"description": "The policy a diagnostic code is held to in this workspace.",

@@ -4,9 +4,16 @@
 	"version": "0.1.0",
 	"description": "JSON-RPC 2.0 framing and connection handling over a byte stream",
 	"dependencies": {
-		"lye-json": {"path": "../lye-json"}
+		"lye-json": {
+			"path": "../lye-json"
+		}
 	},
 	"devDependencies": {
-		"lde-test": {"git": "https://github.com/lde-org/lde"}
+		"fs": {
+			"version": "^0.3.0"
+		},
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
 	}
 }

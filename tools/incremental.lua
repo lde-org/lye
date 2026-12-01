@@ -45,51 +45,34 @@
 ---@field text string
 ---@field uri string
 
+--- One answer a session wrote back, as the protocol sent it.
+---@class lye.IncrementalAnswer
+---@field id integer|string?
+---@field result unknown?
+---@field error unknown?
+
+--- One request the oracle asks both sessions, so their ids line up.
+---@class lye.IncrementalRequest
+---@field jsonrpc string
+---@field id integer
+---@field method string
+---@field params unknown?
+
 ---@class lye.IncrementalStep
 ---@field text string
 ---@field edit lye.IncrementalEdit
----@field cold table<string, table>?
----@field ids table[]?
+---@field cold table<string, lye.IncrementalAnswer>?
+---@field ids lye.IncrementalRequest[]?
 
--- The packages through root `lye.json`, which the checker does not follow.
----@class lye.IncrementalLexer
----@field KIND table<string, integer>
----@field tokenize fun(source: string): lye.lexer.Tokens
-
----@class lye.IncrementalParsed
----@field parse fun(self: lye.IncrementalParsed): lye.parser.Result
-
----@class lye.IncrementalParser
----@field new fun(source: string, resume?: lye.parser.Resume): lye.IncrementalParsed
----@field resumeAt fun(parsed: lye.parser.Result, from: integer): lye.parser.Resume?
-
----@class lye.IncrementalAnalyzer
----@field prelude fun(sources: table<string, string>): lye.analyzer.Prelude
----@field analyze fun(source: string, prepared?: lye.analyzer.Prelude, elsewhere?: table<string, boolean|lye.doc.Type>?, modules?: table?, resume?: lye.parser.Resume?, cachedAnnotations?: lye.doc.File?, isModuleOnly?: boolean, isDefinition?: boolean, plugins?: lye.plugin.Spec[]?, report?: fun(message: string)?, options?: lye.analyzer.Options?): lye.analyzer.Result
-
----@class lye.IncrementalSerial
----@field write fun(value: unknown): string?
----@field read fun(bytes: string): unknown?
-
----@class lye.IncrementalFs
----@field scan fun(dir: string, pattern: string?, options: { absolute: boolean?, ignore: fun(name: string): boolean? }?): fun(): string
-
----@class lye.IncrementalJson
----@field encode fun(value: unknown): string
----@field decode fun(bytes: string): unknown?
-
----@class lye.IncrementalBit
----@field bxor fun(a: integer, b: integer): integer
----@field lshift fun(a: integer, b: integer): integer
----@field rshift fun(a: integer, b: integer): integer
-
-local bit = require("bit") --[[@as lye.IncrementalBit]]
-local fs = require("fs") --[[@as lye.IncrementalFs]]
-local json = require("lye-json") --[[@as lye.IncrementalJson]]
-local lexer = require("lye-lexer") --[[@as lye.IncrementalLexer]]
-local parser = require("lye-parser") --[[@as lye.IncrementalParser]]
-local analyzer = require("lye-analyzer") --[[@as lye.IncrementalAnalyzer]]
-local serial = require("lye-doc.serial") --[[@as lye.IncrementalSerial]]
+local bit = require("bit")
+local fs = require("fs")
+local json = require("lye-json")
+local lexer = require("lye-lexer")
+local parser = require("lye-parser")
+local ast = require("lye-parser.ast")
+local AST_KIND, AST_FLAG = ast.KIND, ast.FLAG
+local analyzer = require("lye-analyzer")
+local serial = require("lye-doc.serial")
 
 local SCRIPT = assert(debug.getinfo(1, "S").source:sub(2))
 local TOOLS = assert(SCRIPT:match("^(.*)/[^/]+$"))
@@ -131,12 +114,11 @@ end
 ---@param count integer
 local function pick(count)
 	if count <= 1 then return 1 end
-	local drawn = next() --[[@as integer]]
+	local drawn = next()
 	return drawn % count + 1
 end
 
 ---@param path string
----@return string?
 local function read(path)
 	local handle = io.open(path, "rb")
 	if not handle then return nil end
@@ -160,6 +142,7 @@ local function sources(dir, pattern)
 	local found = {}
 	for path in fs.scan(dir, pattern or "**/*.lua", {
 		absolute = true,
+		followSymlinks = false,
 		ignore = function(name) return name == "target" or name == ".git" or name == ".lye" end,
 	}) do
 		found[#found + 1] = path
@@ -185,33 +168,33 @@ local function corpus()
 	---@param name string
 	---@param text string
 	---@param uri string
-	local function add(name, text, uri)
+	local function appendEntry(name, text, uri)
 		entries[#entries + 1] = { name = name, text = text, uri = uri }
 	end
 
 	for _, path in ipairs(sources(ROOT .. "/packages")) do
 		if path:find("/src/", 1, true) and not path:find("/tests/", 1, true) then
 			local text = read(path)
-			if text then add(path:sub(#ROOT + 2), text, "file://" .. path) end
+			if text then appendEntry(path:sub(#ROOT + 2), text, "file://" .. path) end
 		end
 	end
 	for _, path in ipairs(sources(ROOT .. "/tools")) do
 		local text = read(path)
-		if text then add(path:sub(#ROOT + 2), text, "file://" .. path) end
+		if text then appendEntry(path:sub(#ROOT + 2), text, "file://" .. path) end
 	end
 
 	local fixture = ROOT .. "/editors/vscode/tests/fixtures/benchmark-lde.lua.txt"
 	local fixtureText = read(fixture)
-	if fixtureText then add("editors/vscode/tests/fixtures/benchmark-lde.lua.txt", fixtureText, "file://" .. fixture) end
+	if fixtureText then appendEntry("editors/vscode/tests/fixtures/benchmark-lde.lua.txt", fixtureText, "file://" .. fixture) end
 
 	-- The definitions the analyzer is handed: the built file when the package has one, otherwise
 	-- the meta sources the build would have combined (they are already in the packages walk).
 	local defs = ROOT .. "/packages/lye-defs/target/lye-defs/defs.lua"
 	local defsText = read(defs)
-	if defsText then add("lye-defs (assembled)", defsText, "file://" .. defs) end
+	if defsText then appendEntry("lye-defs (assembled)", defsText, "file://" .. defs) end
 
 	for _, snippet in ipairs(MALFORMED) do
-		add("malformed/" .. snippet.name, snippet.text, "file:///tmp/lye-incremental/" .. snippet.name .. ".lua")
+		appendEntry("malformed/" .. snippet.name, snippet.text, "file:///tmp/lye-incremental/" .. snippet.name .. ".lua")
 	end
 
 	if FILE_LIMIT > 0 and #entries > FILE_LIMIT then
@@ -224,89 +207,207 @@ end
 
 --- The parse as text, with every field a later pass reads. Node and token indices are part of it:
 --- a resumed parse that renumbers what it kept would make every cached node index wrong.
----@param parsed lye.parser.Result
----@return string
+---@param parsed lye.Tree
 local function dumpParse(parsed)
 	local out = {}
-	out[#out + 1] = "root=" .. tostring(parsed.root)
+	out[#out + 1] = "root=" .. tostring(parsed:root())
 	for index = 1, parsed.tokens.count do
 		local token = parsed.tokens.arena[index]
 		out[#out + 1] = string.format("T%d|%d|%d|%d|%s", index, token.kind, token.start, token.stop,
 			parsed.tokens.texts[token.index] or "")
 	end
-	--- A field of a node: a scalar as itself, a list of indices or names as its entries, so a call's
-	--- arguments are compared too.
-	---@param value unknown
-	local function scalarOf(value)
-		if type(value) ~= "table" then return tostring(value) end
-		local items = {}
-		for key, held in pairs(value) do
-			items[#items + 1] = tostring(key) .. "=" .. (type(held) == "table" and "table" or tostring(held))
-		end
-		table.sort(items)
-		return "{" .. table.concat(items, ",") .. "}"
+	--- A list of node ids, written the way the dump always wrote one.
+	---@param values integer[]
+	local function listOf(values)
+		return "{" .. table.concat(values, ",") .. "}"
 	end
-	for index, node in ipairs(parsed.nodes) do
+	--- Every node, by the explicit fields the passes read. The old dump walked the node table; a
+	--- node is a row now, so the fields are named here and the flags are asked for.
+	for index = 1, parsed:nodeCount() do
 		local scalars = {}
-		for key, value in pairs(node) do
-			---@cast key string
-			if key ~= "parent" and key ~= "children" and key ~= "params" then
-				scalars[#scalars + 1] = key .. "=" .. scalarOf(value)
+		---@param key string
+		---@param value unknown
+		local function add(key, value)
+			if value ~= nil then scalars[#scalars + 1] = key .. "=" .. tostring(value) end
+		end
+		---@param key string
+		---@param flag integer
+		local function addFlag(key, flag)
+			if parsed:is(index, flag) then scalars[#scalars + 1] = key .. "=true" end
+		end
+		---@param key string
+		---@param count integer
+		---@param at fun(at: integer): integer
+		local function addList(key, count, at)
+			if count < 0 then return end
+			local values = {}
+			for position = 1, count do values[position] = at(position) end
+			scalars[#scalars + 1] = key .. "=" .. listOf(values)
+		end
+
+		addFlag("isStatement", AST_FLAG.STATEMENT)
+		addFlag("isGrouped", AST_FLAG.GROUPED)
+		addFlag("isSafe", AST_FLAG.SAFE)
+		addFlag("isMethod", AST_FLAG.METHOD)
+		addFlag("isCall", AST_FLAG.CALL)
+		addFlag("isDynamic", AST_FLAG.DYNAMIC)
+		addFlag("isFunction", AST_FLAG.FUNCTION)
+		addFlag("isVariadic", AST_FLAG.VARIADIC)
+		addFlag("isArrow", AST_FLAG.ARROW)
+		addFlag("isBareArrow", AST_FLAG.BARE_ARROW)
+		addFlag("isLocal", AST_FLAG.LOCAL)
+		if parsed:is(index, AST_FLAG.PARENS_KNOWN) then
+			add("hasParens", parsed:is(index, AST_FLAG.HAS_PARENS))
+		end
+		addFlag("isNumeric", AST_FLAG.NUMERIC)
+		addFlag("isField", AST_FLAG.FIELD)
+		add("op", parsed:op(index))
+		add("text", parsed:text(index))
+		add("callee", parsed:callee(index))
+		add("field", parsed:field(index))
+		add("name", parsed:nameId(index) ~= 0 and parsed:name(index) or nil)
+		add("keyword", parsed:keyword(index))
+		add("value", parsed:value(index))
+		add("group", parsed:group(index))
+		add("left", parsed:left(index))
+		add("right", parsed:right(index))
+		add("alternative", parsed:alternative(index))
+		add("operand", parsed:operand(index))
+		add("target", parsed:target(index))
+		add("key", parsed:key(index))
+		add("body", parsed:body(index))
+		add("condition", parsed:condition(index))
+		add("fromValue", parsed:fromValue(index))
+		add("toValue", parsed:toValue(index))
+		add("stepValue", parsed:stepValue(index))
+		add("valueIdx", parsed:valueIndex(index))
+		add("anchorIdx", parsed:anchorIndex(index))
+		add("bodyStart", parsed:bodyStart(index))
+		add("bodyStop", parsed:bodyStop(index))
+		add("thenStart", parsed:thenStart(index))
+		add("thenStop", parsed:thenStop(index))
+		add("elseStart", parsed:elseStart(index))
+		add("elseStop", parsed:elseStop(index))
+		add("inlineReturns", parsed:inlineReturns(index))
+		add("inlineReturnsStart", parsed:inlineReturnsStart(index))
+		add("inlineReturnsStop", parsed:inlineReturnsStop(index))
+		add("inlineVariadic", parsed:inlineVariadic(index))
+		add("inlineVariadicStart", parsed:inlineVariadicStart(index))
+		add("inlineVariadicStop", parsed:inlineVariadicStop(index))
+		add("inlineGenerics", parsed:inlineGenerics(index))
+		addList("args", parsed:argCount(index), function(at) return parsed:argAt(index, at) end)
+		addList("bodyStatements", parsed:bodyCount(index), function(at) return parsed:bodyAt(index, at) end)
+		addList("declarations", parsed:declarationCountAt(index),
+			function(at) return parsed:declarationIdAt(index, at) end)
+		addList("controlDeclarations", parsed:controlDeclarationCount(index),
+			function(at) return parsed:controlDeclarationIdAt(index, at) end)
+		addList("targets", parsed:targetCount(index), function(at) return parsed:targetAt(index, at) end)
+		addList("assignedValues", parsed:assignedValueCount(index),
+			function(at) return parsed:assignedValueAt(index, at) end)
+		addList("targetValues", parsed:targetValueCount(index),
+			function(at) return parsed:targetValueAt(index, at) end)
+		addList("iterators", parsed:iteratorCount(index), function(at) return parsed:iteratorAt(index, at) end)
+		addList("thenBody", parsed:thenBodyCount(index), function(at) return parsed:thenBodyAt(index, at) end)
+		addList("elseBody", parsed:elseBodyCount(index), function(at) return parsed:elseBodyAt(index, at) end)
+		local elseIfs = parsed:elseIfCount(index)
+		if elseIfs >= 0 then
+			local clauses = {}
+			for clause = 1, elseIfs do
+				local bodyCount = parsed:elseIfBodyCount(index, clause)
+				local bodies = {}
+				for at = 1, bodyCount do bodies[at] = parsed:elseIfBodyAt(index, clause, at) end
+				clauses[clause] = string.format("%d:%s-%s:%s", parsed:elseIfCondition(index, clause),
+					tostring(parsed:elseIfBodyStart(index, clause)),
+					tostring(parsed:elseIfBodyStop(index, clause)), listOf(bodies))
 			end
+			scalars[#scalars + 1] = "elseIfs={" .. table.concat(clauses, ",") .. "}"
+		end
+		local fields = parsed:fieldCount(index)
+		if fields >= 0 then
+			local entries = {}
+			for position = 1, fields do
+				entries[position] = string.format("%s:%s:%s:%s", parsed:fieldKind(index, position),
+					tostring(parsed:fieldName(index, position)), tostring(parsed:fieldKey(index, position)),
+					tostring(parsed:fieldValue(index, position)))
+			end
+			scalars[#scalars + 1] = "fields={" .. table.concat(entries, ",") .. "}"
+		end
+		local children = parsed:childCount(index)
+		local childList = ""
+		if children >= 0 then
+			local values = {}
+			for at = 1, children do values[at] = parsed:childAt(index, at) end
+			childList = listOf(values)
+		end
+		local params = {}
+		local parameterCount = parsed:parameterCount(index)
+		for at = 1, parameterCount do
+			local parameter = parsed:declaration(parsed:parameterIdAt(index, at))
+			params[#params + 1] = string.format("%s@%d-%d/%s", tostring(parameter:name()),
+				parameter:start(), parameter:stop(), tostring(parameter:qualifier()))
 		end
 		table.sort(scalars)
-		local params = {}
-		if node.params then
-			for _, param in ipairs(node.params) do
-				params[#params + 1] = string.format("%s@%d-%d/%s", tostring(param.name),
-					param.start or 0, param.stop or 0, tostring(param.qualifier))
-			end
-		end
-		out[#out + 1] = string.format("N%d|%s|%d|%d|d%s|p%s|c%s|s%s|a%s", index, node.kind,
-			node.start, node.stop, tostring(node.depth), tostring(node.parent),
-			node.children and table.concat(node.children, ",") or "",
-			table.concat(scalars, ";"), table.concat(params, ","))
+		out[#out + 1] = string.format("N%d|%s|%d|%d|d%s|p%s|c%s|s%s|a%s", index,
+			parsed:kindName(parsed:kind(index)), parsed:start(index), parsed:stop(index),
+			tostring(parsed:depth(index)), tostring(parsed:parent(index)),
+			childList, table.concat(scalars, ";"), table.concat(params, ","))
 	end
-	for index, declaration in ipairs(parsed.declarations) do
+	for index = 1, parsed:declarationCount() do
+		local declaration = parsed:declarationAt(index)
 		out[#out + 1] = string.format("D%d|%s|%s|%d|%d|d%s|f%s|i%s|v%s|a%s|n%s|vp%s", index,
-			declaration.name, tostring(declaration.qualifier), declaration.start, declaration.stop,
-			tostring(declaration.depth), tostring(declaration.isFunction),
-			tostring(declaration.initializer), tostring(declaration.valueIdx),
-			tostring(declaration.anchorIdx), tostring(declaration.position),
-			tostring(declaration.valuePosition))
+			tostring(declaration:name()), tostring(declaration:qualifier()),
+			declaration:start(), declaration:stop(), tostring(declaration:depth()),
+			tostring(declaration:isFunction()), tostring(declaration:initializer()),
+			tostring(declaration:valueIndex()), tostring(declaration:anchorIndex()),
+			tostring(declaration:position()), tostring(declaration:valuePosition()))
 	end
-	for index, scope in ipairs(parsed.scopes) do
-		out[#out + 1] = string.format("S%d|%d|%d|d%s|b%s|c%s", index, scope.start, scope.stop,
-			tostring(scope.depth), tostring(scope.branch), tostring(scope.conditionIdx))
+	for index = 1, parsed:scopeCount() do
+		local scope = parsed:scopeAt(index)
+		out[#out + 1] = string.format("S%d|%d|%d|d%s|b%s|c%s", index, scope:start(), scope:stop(),
+			tostring(scope:depth()), tostring(scope:branch()), tostring(scope:conditionIndex()))
 	end
-	---@param map table
-	local function keyed(map)
-		local keys = {}
-		for key in pairs(map or {}) do keys[#keys + 1] = key end
-		table.sort(keys)
+	-- The table literals, by node id, with the maps the old tree kept keyed by table node.
+	local tables = {}
+	for at = 1, parsed:kindCount(AST_KIND.table) do
+		tables[#tables + 1] = parsed:kindAt(AST_KIND.table, at)
+	end
+	table.sort(tables)
+	---@param entries fun(tableId: integer): string[]
+	local function keyed(entries)
 		local held = {}
-		for _, key in ipairs(keys) do
-			local value = map[key]
-			if type(value) == "table" then
-				local inner = {}
-				for name in pairs(value) do
-					---@cast name string
-					inner[#inner + 1] = name
-				end
-				table.sort(inner)
-				local fields = {}
-				for _, name in ipairs(inner) do fields[#fields + 1] = name .. "=" .. tostring(value[name]) end
-				held[#held + 1] = tostring(key) .. ":" .. table.concat(fields, ",")
-			else
-				held[#held + 1] = tostring(key) .. "=" .. tostring(value)
-			end
-		end
+		for _, tableId in ipairs(tables) do held[#held + 1] = tostring(tableId) .. ":" .. table.concat(entries(tableId), ",") end
 		return table.concat(held, " ")
 	end
-	out[#out + 1] = "fields=" .. keyed(parsed.tableFields)
-	out[#out + 1] = "fieldValues=" .. keyed(parsed.tableFieldValues)
-	out[#out + 1] = "indexes=" .. keyed(parsed.tableIndexes)
-	out[#out + 1] = "top=" .. table.concat(parsed.topLevel or {}, ",")
+	local function sortedEntries(count, nameAt)
+		local values = {}
+		for at = 1, count do values[#values + 1] = nameAt(at) end
+		table.sort(values)
+		return values
+	end
+	out[#out + 1] = "fields=" .. keyed(function(tableId)
+		local count = parsed:mapCount(tableId)
+		if count < 0 then return {} end
+		return sortedEntries(count, function(at)
+			return assert(parsed:mapName(tableId, at)) .. "=" .. tostring(parsed:mapKind(tableId, at))
+		end)
+	end)
+	out[#out + 1] = "fieldValues=" .. keyed(function(tableId)
+		local count = parsed:mapCount(tableId)
+		if count < 0 then return {} end
+		return sortedEntries(count, function(at)
+			return assert(parsed:mapName(tableId, at)) .. "=" .. tostring(parsed:mapValue(tableId, at))
+		end)
+	end)
+	out[#out + 1] = "indexes=" .. keyed(function(tableId)
+		local count = parsed:elementCount(tableId)
+		if count < 0 then return {} end
+		local values = {}
+		for at = 1, count do values[at] = tostring(parsed:elementAt(tableId, at)) end
+		return values
+	end)
+	local top = {}
+	for at = 1, parsed:topLevelCount() do top[at] = parsed:topLevelAt(at) end
+	out[#out + 1] = "top=" .. table.concat(top, ",")
 	local diagnostics = {}
 	for _, entry in ipairs(parsed.diagnostics or {}) do
 		diagnostics[#diagnostics + 1] = string.format("%d|%d|%d|%s", entry.start or -1,
@@ -335,10 +436,9 @@ end
 local function dumpType(value)
 	if value == nil then return "nil" end
 	local ok, bytes = pcall(serial.write, value)
-	---@cast ok boolean
-	---@cast bytes string?
 	if not ok then return "error: " .. tostring(bytes) end
-	return bytes or "nil"
+	if type(bytes) ~= "string" then return "nil" end
+	return bytes
 end
 
 --- The first lines two dumps differ on, which is what a failure file is for.
@@ -392,7 +492,7 @@ local function fail(kind, entry, step, edit, expected, actual)
 		"file: " .. entry.name,
 		"step: " .. step,
 		"category: " .. edit.category,
-		"from: " .. edit.from,
+		"from: " .. (edit.from or 0),
 		"delete: " .. edit.delete,
 		"insert: " .. string.format("%q", edit.text),
 		"resume: " .. tostring(edit.resume),
@@ -410,7 +510,7 @@ local used = {}
 for _, name in ipairs(categories) do used[name] = 0 end
 
 --- Tokens of one lexical kind, by arena index.
----@param parsed lye.parser.Result
+---@param parsed lye.Tree
 ---@param kind integer
 ---@return integer[]
 local function tokensOf(parsed, kind)
@@ -424,7 +524,7 @@ end
 --- Insert, delete or replace inside the region of one category. `from` is the byte a parser would
 --- resume at: the start of the text the edit changed.
 ---@param category string
----@param parsed lye.parser.Result
+---@param parsed lye.Tree
 ---@param text string
 ---@param action integer 1 insert, 2 delete, 3 replace
 local function choose(category, parsed, text, action)
@@ -471,19 +571,24 @@ local function choose(category, parsed, text, action)
 		-- Statements of a function body are emitted as depth-1 nodes, not under the function node:
 		-- the kind is what says a statement, the depth what says it is inside a block.
 		local statements = {
-			["local"] = true, assignment = true, ["return"] = true, call = true, ["if"] = true,
-			["while"] = true, ["for"] = true, ["repeat"] = true, ["do"] = true,
+			[AST_KIND.localName] = true, [AST_KIND.assignment] = true,
+			[AST_KIND.returnStmt] = true, [AST_KIND.call] = true, [AST_KIND["if"]] = true,
+			[AST_KIND["while"]] = true, [AST_KIND.forLoop] = true,
+			[AST_KIND["repeat"]] = true, [AST_KIND.doBlock] = true,
 		}
 		local functions = {}
-		for _, node in ipairs(parsed.nodes) do
-			if node.kind == "function" then functions[#functions + 1] = node end
+		for at = 1, parsed:kindCount(AST_KIND["function"]) do
+			local id = parsed:kindAt(AST_KIND["function"], at)
+			functions[#functions + 1] = { start = parsed:start(id), stop = parsed:stop(id) }
 		end
 		local candidates = {}
-		for _, node in ipairs(parsed.nodes) do
-			if node.depth > 0 and statements[node.kind] then
+		for id = 1, parsed:nodeCount() do
+			local kind = parsed:kind(id)
+			if parsed:depth(id) > 0 and statements[kind] then
+				local start, stop = parsed:start(id), parsed:stop(id)
 				for _, fn in ipairs(functions) do
-					if node.start > fn.start and node.stop <= fn.stop then
-						candidates[#candidates + 1] = node.start
+					if start > fn.start and stop <= fn.stop then
+						candidates[#candidates + 1] = start
 						break
 					end
 				end
@@ -497,13 +602,14 @@ local function choose(category, parsed, text, action)
 	end
 
 	if category == "top" then
-		local top = parsed.topLevel or {}
-		if #top == 0 then return nil end
-		local node = parsed.nodes[top[pick(#top)]]
+		local count = parsed:topLevelCount()
+		if count == 0 then return nil end
+		local node = parsed:topLevelAt(pick(count))
 		if not node then return nil end
-		if action == 1 then return edit(node.start, 0, "-- top\n") end
-		if action == 2 then return edit(node.start, math.min(2, node.stop - node.start + 1), "") end
-		return edit(node.start, math.min(3, node.stop - node.start + 1), "-- t")
+		local start, stop = parsed:start(node), parsed:stop(node)
+		if action == 1 then return edit(start, 0, "-- top\n") end
+		if action == 2 then return edit(start, math.min(2, stop - start + 1), "") end
+		return edit(start, math.min(3, stop - start + 1), "-- t")
 	end
 
 	if category == "start" then
@@ -534,7 +640,7 @@ end
 local function positionOf(text, offset)
 	local before = text:sub(1, offset - 1)
 	local _, newlines = before:gsub("\n", "\n")
-	local lineStart = before:match(".*()\n") --[[@as integer?]] or 0
+	local lineStart = tonumber(before:match(".*()\n")) or 0
 	local lineText = text:sub(lineStart + 1, (text:find("\n", lineStart + 1, true) or #text + 1) - 1)
 	if lineText:find("[\128-\255]") then return nil end
 	return { line = newlines, character = offset - 1 - lineStart }
@@ -549,7 +655,7 @@ local function probePositions(text, limit)
 	for index = 1, tokens.count do
 		local token = tokens.arena[index]
 		if token.kind == lexer.KIND.name and token.stop > token.start then
-			local position = positionOf(text, token.start) --[[@as { line: integer, character: integer }?]]
+			local position = positionOf(text, token.start)
 			if position then found[#found + 1] = position end
 		end
 	end
@@ -561,7 +667,7 @@ local function probePositions(text, limit)
 	return held
 end
 
----@param value table
+---@param value unknown
 local function frame(value)
 	local body = json.encode(value)
 	return "Content-Length: " .. #body .. "\r\n\r\n" .. body
@@ -571,7 +677,7 @@ end
 --- back by id. A server that crashes yields whatever it wrote, and the comparison reports it.
 ---@param frames string[]
 ---@param cache string
----@return table<string, table>
+---@return table<string, lye.IncrementalAnswer>
 ---@return string
 local function session(frames, cache)
 	local handle = assert(io.open(INPUT, "wb"))
@@ -591,8 +697,6 @@ local function session(frames, cache)
 		local length = tonumber(output:sub(at, stop - 4):match("[Cc]ontent%-[Ll]ength:%s*(%d+)"))
 		if not length then break end
 		local ok, message = pcall(json.decode, output:sub(stop + 1, stop + length))
-		---@cast ok boolean
-		---@cast message table?
 		if ok and type(message) == "table" and message.id ~= nil then
 			byId[tostring(message.id)] = message
 		end
@@ -602,10 +706,10 @@ local function session(frames, cache)
 end
 
 --- A deterministic rendering of a response, so two sessions that said the same thing compare equal.
----@param value unknown
-local function canonical(value)
-	local kind = type(value)
-	if kind ~= "table" then return kind .. ":" .. tostring(value) end
+local canonical
+
+---@param value table<unknown, unknown>
+local function canonicalTable(value)
 	local keys = {}
 	for key in pairs(value) do keys[#keys + 1] = key end
 	table.sort(keys, function(left, right) return tostring(left) < tostring(right) end)
@@ -618,12 +722,19 @@ local function canonical(value)
 	return table.concat(out)
 end
 
+---@param value unknown
+function canonical(value)
+	local kind = type(value)
+	if kind ~= "table" then return kind .. ":" .. tostring(value) end
+	return canonicalTable(value)
+end
+
 --- What the editor asks for at one point in a text. The ids come from the step, so the cold and
 --- the warm session ask the same questions with the same numbers and the answers line up.
 ---@param uri string
 ---@param text string
 ---@param step integer
----@return table[]
+---@return lye.IncrementalRequest[]
 local function asks(uri, text, step)
 	local base = step * 100
 	local list = {
@@ -696,8 +807,8 @@ local function lspCase(entry, steps, sampled, cache)
 	local warm = session(frames, cache)
 
 	for _, step in ipairs(sampled) do
-		local cold = steps[step].cold
-		---@type table[]
+		local cold = steps[step].cold or {}
+		---@type lye.IncrementalRequest[]
 		local ids = steps[step].ids or {}
 		for _, request in ipairs(ids) do
 			local key = tostring(request.id)
@@ -758,7 +869,7 @@ local function lsp(entries, sequences)
 	end
 end
 
-local PRELUDE = analyzer.prelude(require("lye-defs") --[[@as table<string, string>]])
+local PRELUDE = analyzer.prelude(require("lye-defs"))
 local entries = corpus()
 ---@type table<string, lye.IncrementalStep[]>
 local sequences = {}
@@ -797,7 +908,6 @@ for fileIndex, entry in ipairs(entries) do
 			edit = nil
 		end
 		if not edit then break end
-		---@cast edit lye.IncrementalEdit
 
 		local edited = apply(text, edit)
 		edit.from = edit.start

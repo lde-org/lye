@@ -13,12 +13,15 @@ json.null = NULL
 local ARRAY_MT = { lyeJson = "array" }
 local OBJECT_MT = { lyeJson = "object" }
 
----@param t table?
+---@generic T
+---@param t T[]?
+---@return T[]
 function json.array(t)
 	return setmetatable(t or {}, ARRAY_MT)
 end
 
----@param t table?
+---@param t table<string, unknown>?
+---@return table<string, unknown>
 function json.object(t)
 	return setmetatable(t or {}, OBJECT_MT)
 end
@@ -193,11 +196,12 @@ local function decodeNumber(src, i)
 	return value, stop
 end
 
+---@type fun(src: string, i: integer): unknown, integer
 local decodeValue
 
 ---@param src string
 ---@param i integer
----@return table
+---@return unknown[]
 ---@return integer
 local function decodeArray(src, i)
 	local arr, n = json.array(), 0
@@ -224,7 +228,7 @@ end
 
 ---@param src string
 ---@param i integer
----@return table
+---@return table<string, unknown>
 ---@return integer
 local function decodeObject(src, i)
 	local obj = json.object()
@@ -258,7 +262,7 @@ end
 
 ---@param src string
 ---@param i integer
----@return any
+---@return unknown
 ---@return integer
 function decodeValue(src, i)
 	i = find(src, NON_WS, i)
@@ -285,7 +289,7 @@ function json.decode(src)
 end
 
 ---@param src string
----@return any? value
+---@return unknown value
 ---@return string? err
 function json.tryDecode(src)
 	local ok, value = pcall(json.decode, src)
@@ -311,7 +315,7 @@ local function encodeNumber(n)
 	return format("%.14g", n)
 end
 
----@param t table
+---@param t table<unknown, unknown>
 ---@return boolean
 local function isArray(t)
 	local mt = getmetatable(t)
@@ -326,15 +330,10 @@ local function isArray(t)
 	return n > 0 and t[n] ~= nil
 end
 
----@param value any
-local function encodeValue(value)
-	local t = type(value)
-	if value == nil or value == NULL then return "null" end
-	if t == "boolean" then return value ? "true" : "false" end
-	if t == "number" then return encodeNumber(value) end
-	if t == "string" then return encodeString(value) end
-	assert(t == "table", "cannot encode " .. t .. " as JSON")
+local encodeValue
 
+---@param value table<unknown, unknown>
+local function encodeTable(value)
 	local parts, n = {}, 0
 	if isArray(value) then
 		for i = 1, #value do
@@ -351,7 +350,18 @@ local function encodeValue(value)
 	return "{" .. table.concat(parts, ",") .. "}"
 end
 
----@param value any
+---@param value unknown
+function encodeValue(value)
+	local t = type(value)
+	if value == nil or value == NULL then return "null" end
+	if t == "boolean" then return value ? "true" : "false" end
+	if t == "number" then return encodeNumber(value) end
+	if t == "string" then return encodeString(value) end
+	assert(t == "table", "cannot encode " .. t .. " as JSON")
+	return encodeTable(value)
+end
+
+---@param value unknown
 function json.encode(value)
 	return encodeValue(value)
 end

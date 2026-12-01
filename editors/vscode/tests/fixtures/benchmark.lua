@@ -21,7 +21,6 @@ local function join(names)
 end
 
 ---@param values number[]
----@return number
 local function total(values)
 	local sum = 0
 	for index = 1, #values do

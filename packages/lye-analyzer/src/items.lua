@@ -12,6 +12,8 @@
 ]]
 
 local rapidhash = require("rapidhash")
+local ast = require("lye-parser.ast")
+local KIND, FLAG, STR = ast.KIND, ast.FLAG, ast.STR
 local names = require("lye-analyzer.names")
 local callName, writtenNameOf = names.callName, names.writtenNameOf
 
@@ -48,26 +50,29 @@ local callName, writtenNameOf = names.callName, names.writtenNameOf
 ---@class lye.analyzer.ItemVar
 ---@field name string
 ---@field rel integer
----@field declared lye.doc.Type?
----@field initializer lye.doc.Type
----@field assignments lye.doc.Type[]
+---@field declared lye.Type?
+---@field initializer lye.Type
+---@field inferred lye.Type?
+---@field evolvedType lye.Type?
+---@field assignments lye.Type[]
 
 ---@class lye.analyzer.ItemFn
 ---@field rel integer
 ---@field ordinal integer
----@field type lye.doc.Type
+---@field type lye.Type
 
 ---@class lye.analyzer.ItemSignatureCache
 ---@field name string
 ---@field rel integer
----@field inferred lye.doc.Type?
----@field inferredValues lye.doc.Type[]?
+---@field inferred lye.Type?
+---@field inferredValues lye.Type[]?
 
 ---@class lye.analyzer.ItemDiag
 ---@field message string
 ---@field relStart integer
 ---@field relStop integer
 ---@field severity integer
+---@field code string?
 
 ---@class lye.analyzer.ItemCache
 ---@field signatureDigest string
@@ -112,21 +117,20 @@ end
 
 --- The interior of a function: what follows the parameter list (and an inline return type) and
 --- precedes the closing `end`. An arrow function stores its body node, which is its interior.
----@param parsed lye.parser.Result
----@param node lye.parser.Node
+---@param tree lye.Tree
+---@param node integer
 ---@return integer? bodyStart
 ---@return integer? bodyStop
-local function functionBody(parsed, node)
-	if node.body then
-		local body = parsed.nodes[node.body]
-		if body then return body.start, body.stop end
-	end
-	local tokens = parsed.tokens
+local function functionBody(tree, node)
+	local body = tree:body(node)
+	if body then return tree:start(body), tree:stop(body) end
+	local tokens = tree.tokens
 	local arena, texts = tokens.arena, tokens.texts
-	local from, angle, opener = tokenAtOrAfter(tokens, node.start), 0, nil
+	local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+	local from, angle, opener = tokenAtOrAfter(tokens, nodeStart), 0, nil
 	for index = from, tokens.count do
 		local token = arena[index]
-		if token.start > node.stop then break end
+		if token.start > nodeStop then break end
 		local text = texts[token.index]
 		if text == "<" then
 			angle += 1
@@ -143,7 +147,7 @@ local function functionBody(parsed, node)
 	local depth, close = 0, nil
 	for index = opener, tokens.count do
 		local token = arena[index]
-		if token.start > node.stop then break end
+		if token.start > nodeStop then break end
 		local text = texts[token.index]
 		if text == "(" then
 			depth += 1
@@ -156,12 +160,12 @@ local function functionBody(parsed, node)
 		end
 	end
 	if not close then return nil, nil end
-	local bodyStart = (node.inlineReturnsStop or close.stop) + 1
+	local bodyStart = (tree:inlineReturnsStop(node) or close.stop) + 1
 	-- The last token is `end` for a block function; its keyword opens at `stop - 3`, and slicing
 	-- from its offset rather than assuming three bytes keeps a malformed tail from being cut off.
-	local last = arena[tokenAtOrBefore(tokens, node.stop)]
-	local bodyStop = node.stop
-	if last and last.stop == node.stop and texts[last.index] == "end" then bodyStop = last.start - 1 end
+	local last = arena[tokenAtOrBefore(tokens, nodeStop)]
+	local bodyStop = nodeStop
+	if last and last.stop == nodeStop and texts[last.index] == "end" then bodyStop = last.start - 1 end
 	if bodyStop < bodyStart then bodyStop = bodyStart - 1 end
 	return bodyStart, bodyStop
 end
@@ -222,19 +226,20 @@ local function addGenerics(annotation, generics)
 	end
 end
 
----@param parsed lye.parser.Result
+---@param tree lye.Tree
 ---@param source string
 ---@param list lye.doc.Annotation[]
----@param declaration lye.parser.Declaration
----@param node lye.parser.Node
+---@param declaration lye.Declaration
+---@param node integer
 ---@return lye.analyzer.ItemSignature
 ---@return integer? leadingStart where the annotation block above the declaration opens
-local function functionSignature(parsed, source, list, declaration, node)
+local function functionSignature(tree, source, list, declaration, node)
 	-- The annotation block ends where the statement opens, not where its name is: `local function
 	-- f` and `function M.f` put code between the two, and reading from the name would drop the
 	-- annotations above them.
-	local anchor = declaration.anchorIdx and parsed.tokens.arena[declaration.anchorIdx]
-	local leading = leadingAnnotations(source, list, anchor and anchor.start or declaration.start)
+	local anchorIdx = declaration:anchorIndex()
+	local anchor = anchorIdx and tree.tokens.arena[anchorIdx]
+	local leading = leadingAnnotations(source, list, anchor and anchor.start or declaration:start())
 	local annotations, generics, paramTypes = {}, {}, {}
 	local returns
 	for _, annotation in ipairs(leading) do
@@ -248,20 +253,24 @@ local function functionSignature(parsed, source, list, declaration, node)
 		end
 	end
 	local params = {}
-	for _, param in ipairs(node.params or {}) do
-		params[#params + 1] = { name = param.name, type = paramTypes[param.name] }
+	local parameterCount = tree:parameterCount(node)
+	for index = 1, parameterCount do
+		local param = tree:declaration(tree:parameterIdAt(node, index))
+		params[#params + 1] = { name = param:name(), type = paramTypes[param:name()] }
 	end
-	if node.inlineVariadic then
-		params[#params + 1] = { name = "...", type = node.inlineVariadic }
-	elseif node.isVariadic then
+	local inlineVariadic = tree:inlineVariadic(node)
+	if inlineVariadic then
+		params[#params + 1] = { name = "...", type = inlineVariadic }
+	elseif tree:is(node, FLAG.VARIADIC) then
 		params[#params + 1] = { name = "..." }
 	end
-	if node.inlineGenerics then
-		for word in node.inlineGenerics:gmatch("[%a_][%w_]*") do generics[word] = true end
+	local inlineGenerics = tree:inlineGenerics(node)
+	if inlineGenerics then
+		for word in inlineGenerics:gmatch("[%a_][%w_]*") do generics[word] = true end
 	end
-	if not returns and node.inlineReturns then returns = node.inlineReturns end
+	if not returns then returns = tree:inlineReturns(node) end
 	return {
-		name = declaration.name, params = params, returns = returns,
+		name = declaration:name(), params = params, returns = returns,
 		annotations = annotations, generics = generics,
 	}, leading[1] and leading[1].start or nil
 end
@@ -312,11 +321,11 @@ end
 
 --- The item tree of a parse.
 ---@param source string
----@param parsed lye.parser.Result
+---@param tree lye.Tree
 ---@param annotations lye.doc.File the annotations read from the same source
 ---@param uri string? the document's URI, for structural IDs
 ---@return lye.analyzer.ItemTree
-function items.build(source, parsed, annotations, uri)
+function items.build(source, tree, annotations, uri)
 	assert(type(source) == "string", "items.build expects a string")
 	uri = uri or ""
 	local list = (annotations and annotations.annotations) or {}
@@ -354,49 +363,54 @@ function items.build(source, parsed, annotations, uri)
 
 	-- Top-level declarations are the ones with depth 0: a function declared inside a body is part
 	-- of the item holding it, and the parser already says which depth a declaration was made at.
-	for _, declaration in ipairs(parsed.declarations) do
-		if declaration.depth == 0 and declaration.valueIdx then
-			local node = parsed.nodes[declaration.valueIdx]
-			if node and node.kind == "function" then
-				local bodyStart, bodyStop = functionBody(parsed, node)
-				local ordinal = nextOrdinal("function", declaration.name)
-				local id = "file:" .. uri .. "#function:" .. idName(declaration.name) .. ":" .. ordinal
-				local signature, leadingStart = functionSignature(parsed, source, list, declaration, node)
-				local anchor = declaration.anchorIdx and parsed.tokens.arena[declaration.anchorIdx]
-				-- The annotation block above the declaration is part of the item: a signature is
-				-- written there, and a diagnostic about it belongs to this item rather than the module.
-				local start = math.min(declaration.start, node.start, anchor and anchor.start or declaration.start)
-				if leadingStart then start = math.min(start, leadingStart) end
-				---@type lye.analyzer.Item
-				local item = {
-					id = id, kind = "function", name = declaration.name, ordinal = ordinal,
-					parent = moduleId, path = modulePath .. "/function:" .. idName(declaration.name) .. ":" .. ordinal,
-					start = start, stop = node.stop,
-					bodyStart = bodyStart or node.start, bodyStop = bodyStop or node.stop,
-					bodyHash = rapidhash.hex(source:sub(bodyStart or node.start, bodyStop or node.stop)),
-					signature = signature,
-					deps = { items = {}, modules = {}, globals = {}, tables = {}, upvalues = {} },
-				}
-				byId[id] = item
-				spans[#spans + 1] = item
-				byName[declaration.name] = item
-				-- `function M:method` is called `M.method`, and both spellings name the same item.
-				local dotted = declaration.name:gsub(":", ".")
-				if dotted ~= declaration.name then byName[dotted] = item end
-				local field = declaration.name:match("[%.:]([%w_]+)$")
-				if field then byName[field] = byName[field] or item end
-			end
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		local valueIdx = declaration:valueIndex()
+		if declaration:depth() == 0 and valueIdx and tree:kind(valueIdx) == KIND["function"] then
+			local nodeStart, nodeStop = tree:start(valueIdx), tree:stop(valueIdx)
+			local name = declaration:name()
+			---@cast name string
+			local bodyStart, bodyStop = functionBody(tree, valueIdx)
+			local ordinal = nextOrdinal("function", name)
+			local id = "file:" .. uri .. "#function:" .. idName(name) .. ":" .. ordinal
+			local signature, leadingStart = functionSignature(tree, source, list, declaration, valueIdx)
+			local anchorIdx = declaration:anchorIndex()
+			local anchor = anchorIdx and tree.tokens.arena[anchorIdx]
+			-- The annotation block above the declaration is part of the item: a signature is
+			-- written there, and a diagnostic about it belongs to this item rather than the module.
+			local declarationStart = declaration:start()
+			local start = math.min(declarationStart, nodeStart, anchor and anchor.start or declarationStart)
+			if leadingStart then start = math.min(start, leadingStart) end
+			---@type lye.analyzer.Item
+			local item = {
+				id = id, kind = "function", name = name, ordinal = ordinal,
+				parent = moduleId, path = modulePath .. "/function:" .. idName(name) .. ":" .. ordinal,
+				start = start, stop = nodeStop,
+				bodyStart = bodyStart or nodeStart, bodyStop = bodyStop or nodeStop,
+				bodyHash = rapidhash.hex(source:sub(bodyStart or nodeStart, bodyStop or nodeStop)),
+				signature = signature,
+				deps = { items = {}, modules = {}, globals = {}, tables = {}, upvalues = {} },
+			}
+			byId[id] = item
+			spans[#spans + 1] = item
+			byName[name] = item
+			-- `function M:method` is called `M.method`, and both spellings name the same item.
+			local dotted = name:gsub(":", ".")
+			if dotted ~= name then byName[dotted] = item end
+			local field = name:match("[%.:]([%w_]+)$")
+			if field then byName[field] = byName[field] or item end
 		end
 	end
 	table.sort(spans, function(left, right) return left.start < right.start end)
 
-	---@param node { start: integer, stop: integer }
-	--- the innermost top-level function item holding the node
-	local function ownerOf(node)
+	---@param start integer
+	---@param stop integer
+	--- the innermost top-level function item holding the span
+	local function ownerOf(start, stop)
 		local low, high, index = 1, #spans, 0
 		while low <= high do
 			local mid = math.floor((low + high) / 2)
-			if spans[mid].start <= node.start then
+			if spans[mid].start <= start then
 				index = mid
 				low = mid + 1
 			else
@@ -405,7 +419,7 @@ function items.build(source, parsed, annotations, uri)
 		end
 		while index > 0 do
 			local item = spans[index]
-			if item.start <= node.start and node.stop <= item.stop then return item end
+			if item.start <= start and stop <= item.stop then return item end
 			index -= 1
 		end
 		return nil
@@ -418,8 +432,7 @@ function items.build(source, parsed, annotations, uri)
 		local tag = annotation.tag
 		if tag == "class" or tag == "alias" then
 			---@cast tag "class"|"alias"
-			local node = { start = annotation.start, stop = annotation.stop }
-			if not ownerOf(node) then
+			if not ownerOf(annotation.start, annotation.stop) then
 				local name = annotation.name or (annotation.text or ""):match("^([%w_%.]+)") or tag
 				local ordinal = nextOrdinal(tag, name)
 				local id = "file:" .. uri .. "#" .. tag .. ":" .. idName(name) .. ":" .. ordinal
@@ -442,23 +455,27 @@ function items.build(source, parsed, annotations, uri)
 	-- real answer without resolving every scope.
 	---@type table<string, boolean>
 	local declaredNames, moduleTables = {}, {}
-	---@type table<string, lye.parser.Declaration>
+	---@type table<string, lye.Declaration>
 	local topDeclarations = {}
-	for _, declaration in ipairs(parsed.declarations) do
-		declaredNames[declaration.name] = true
-		if declaration.depth == 0 then
-			topDeclarations[declaration.name] = declaration
-			if declaration.initializer == "table" then
-				moduleTables[declaration.name] = true
-				moduleItem.deps.tables[declaration.name] = true
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		local name = declaration:name()
+		---@cast name string
+		declaredNames[name] = true
+		if declaration:depth() == 0 then
+			topDeclarations[name] = declaration
+			if declaration:initializer() == "table" then
+				moduleTables[name] = true
+				moduleItem.deps.tables[name] = true
 			end
 		end
 	end
 
-	---@param node lye.parser.Node
+	---@param start integer
+	---@param stop integer
 	--- the function item's deps, or the module's at the top level
-	local function depsOf(node)
-		local owner = ownerOf(node)
+	local function depsOf(start, stop)
+		local owner = ownerOf(start, stop)
 		return owner and owner.deps or moduleItem.deps
 	end
 
@@ -467,14 +484,14 @@ function items.build(source, parsed, annotations, uri)
 	-- though the declaration's own text did not move.
 	local topList = {}
 	for _, declaration in pairs(topDeclarations) do topList[#topList + 1] = declaration end
-	table.sort(topList, function(left, right) return left.start < right.start end)
+	table.sort(topList, function(left, right) return left:start() < right:start() end)
 	---@param from integer
 	---@param to integer
 	local function topAt(from, to)
 		local low, high, index = 1, #topList, 0
 		while low <= high do
 			local mid = math.floor((low + high) / 2)
-			if topList[mid].start <= from then
+			if topList[mid]:start() <= from then
 				index = mid
 				low = mid + 1
 			else
@@ -482,30 +499,33 @@ function items.build(source, parsed, annotations, uri)
 			end
 		end
 		local declaration = topList[index]
-		if declaration and declaration.start <= from and to <= declaration.stop then return declaration end
+		if declaration and declaration:start() <= from and to <= declaration:stop() then return declaration end
 		return nil
 	end
 	---@type table<string, { items: table<string, boolean>, locals: table<string, boolean> }>
 	local moduleValueDeps = {}
 	for name, declaration in pairs(topDeclarations) do
-		if declaration.valueIdx and declaration.initializer ~= "function" then
+		if declaration:valueIndex() and declaration:initializer() ~= "function" then
 			moduleValueDeps[name] = { items = {}, locals = {} }
 		end
 	end
-	for _, node in ipairs(parsed.byKind.call or {}) do
-		local declaration = topAt(node.start, node.stop)
-		local held = declaration and moduleValueDeps[declaration.name]
+	for index = 1, tree:kindCount(KIND.call) do
+		local node = tree:kindAt(KIND.call, index)
+		local start, stop = tree:start(node), tree:stop(node)
+		local declaration = topAt(start, stop)
+		local held = declaration and moduleValueDeps[declaration:name()]
 		if held then
-			local called = callName(parsed, node)
+			local called = callName(tree, node)
 			local target = called and (byName[called] or byName[called:match("([%w_]+)$")])
 			if target then held.items[target.id] = true end
 		end
 	end
-	for _, node in ipairs(parsed.byKind.prefix or {}) do
-		local name = node.callee
-		local declaration = name and topAt(node.start, node.stop)
-		local held = declaration and moduleValueDeps[declaration.name]
-		if held and name ~= declaration.name and topDeclarations[name] then held.locals[name] = true end
+	for index = 1, tree:kindCount(KIND.prefix) do
+		local node = tree:kindAt(KIND.prefix, index)
+		local name = tree:callee(node)
+		local declaration = name and topAt(tree:start(node), tree:stop(node))
+		local held = declaration and moduleValueDeps[declaration:name()]
+		if held and name ~= declaration:name() and topDeclarations[name] then held.locals[name] = true end
 	end
 	-- A name whose initializer reads another module local reaches whatever that one reaches.
 	for _ = 1, 8 do
@@ -557,25 +577,28 @@ function items.build(source, parsed, annotations, uri)
 
 	-- A method declared on a module table is a field write like any other, and a body that writes
 	-- one names the table it writes through: `M.cache = {}` is the module's shape changing.
-	for _, node in ipairs(parsed.byKind.assignment or {}) do
-		local written = node.target and writtenNameOf(parsed, node.target)
+	for index = 1, tree:kindCount(KIND.assignment) do
+		local node = tree:kindAt(KIND.assignment, index)
+		local written = writtenNameOf(tree, tree:target(node))
 		local base = written and written:match("^([%w_]+)[%.:]")
 		if base then
-			local owner = ownerOf(node) or moduleItem
+			local owner = ownerOf(tree:start(node), tree:stop(node)) or moduleItem
 			addWriter(base, owner)
 		end
 	end
 
-	for _, node in ipairs(parsed.byKind.call or {}) do
-		local deps = depsOf(node)
-		if node.callee == "require" then
-			local argIdx = node.args and node.args[1]
-			local argument = argIdx and parsed.nodes[argIdx]
-			if argument and argument.kind == "string" and type(argument.value) == "string" then
-				deps.modules[argument.value] = true
+	for index = 1, tree:kindCount(KIND.call) do
+		local node = tree:kindAt(KIND.call, index)
+		local start, stop = tree:start(node), tree:stop(node)
+		local deps = depsOf(start, stop)
+		if tree:calleeId(node) == STR.require and tree:argCount(node) >= 1 then
+			local argument = tree:argAt(node, 1)
+			if tree:kind(argument) == KIND.string then
+				local value = tree:value(argument)
+				if type(value) == "string" then deps.modules[value] = true end
 			end
 		end
-		local called = callName(parsed, node)
+		local called = callName(tree, node)
 		if called then
 			local target = byName[called] or byName[called:match("([%w_]+)$")]
 			if target and target.deps ~= deps then deps.items[target.id] = true end
@@ -584,10 +607,11 @@ function items.build(source, parsed, annotations, uri)
 	-- A name read from the module item: a function value, a module-level local, or the table the
 	-- item's own methods live on. `deps.items` is what a changed result reaches; `upvalues` is
 	-- what a changed declaration reaches.
-	for _, node in ipairs(parsed.byKind.prefix or {}) do
-		local name = node.callee
+	for index = 1, tree:kindCount(KIND.prefix) do
+		local node = tree:kindAt(KIND.prefix, index)
+		local name = tree:callee(node)
 		if name then
-			local deps = depsOf(node)
+			local deps = depsOf(tree:start(node), tree:stop(node))
 			local top = topDeclarations[name]
 			if top then
 				deps.upvalues[name] = true
@@ -603,11 +627,14 @@ function items.build(source, parsed, annotations, uri)
 	end
 	-- `M.field` reads and writes: reading a field of a module-level table is depending on what the
 	-- items writing it made the field hold.
-	for _, node in ipairs(parsed.byKind.index or {}) do
-		if node.field then
-			local base = node.target and writtenNameOf(parsed, node.target)
+	for index = 1, tree:kindCount(KIND.index) do
+		local node = tree:kindAt(KIND.index, index)
+		if tree:field(node) then
+			local base = writtenNameOf(tree, tree:target(node))
 			local root = base and base:match("^([%w_]+)")
-			if root and moduleTables[root] then depsOf(node).tables[root] = true end
+			if root and moduleTables[root] then
+				depsOf(tree:start(node), tree:stop(node)).tables[root] = true
+			end
 		end
 	end
 	-- The table a method item lives on is read by its own body whenever it recurses through it.
@@ -636,10 +663,11 @@ function items.build(source, parsed, annotations, uri)
 		pieces[#pieces + 1] = "\1a"
 		pieces[#pieces + 1] = annotationText(source, annotation)
 	end
-	for _, declaration in ipairs(parsed.declarations) do
-		if declaration.depth == 0 then
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		if declaration:depth() == 0 then
 			pieces[#pieces + 1] = "\1d"
-			pieces[#pieces + 1] = declaration.name
+			pieces[#pieces + 1] = declaration:name()
 		end
 	end
 

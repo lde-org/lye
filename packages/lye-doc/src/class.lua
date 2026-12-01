@@ -35,17 +35,22 @@ local classes = {}
 ---@field parents string[]? every parent as written; a class may extend more than one
 ---@field fields lye.doc.Field[]
 ---@field operators table<string, string>? the operators written under it, keyed by the LuaLS name
+---@field sealed boolean? a class a plugin declared, whose fields the program does not add to
 
 ---@class lye.doc.Namespace
 ---@field classes table<string, lye.doc.Class>
 ---@field aliases table<string, lye.doc.Alias>
----@field built table<string, lye.doc.Type>? each spelling built once, so a class is one table
----@field evolved table<string, table<string, lye.doc.Type>>? fields a method added, by class
+---@field built table<string, lye.Type>? each spelling built once, so a class is one table
+---@field builtByBare table<string, lye.Type[]>? the class types built for each bare name
+---@field builtVersion integer? how many types have been put in `built`
+---@field canonical table<string, lye.Type>? the first class built for each name and arguments
+---@field canonicalVersion integer? the `builtVersion` that map was made from
+---@field canonicalizedVersion integer? the `builtVersion` the built types were last canonicalized at
+---@field evolved table<string, table<string, lye.Type>>? fields a method added, by class
 
 --- The index of the `>` closing the `<` at `from`, or nil when the angles do not balance.
 ---@param text string
 ---@param from integer
----@return integer?
 local function closeAngle(text, from)
 	local depth, quote, template = 0, nil, false
 	for index = from, #text do
@@ -188,6 +193,10 @@ local function readAlias(text)
 	return params, body, consts, constraints, defaults
 end
 
+--- The words a member's visibility is written with, as the type each names.
+---@type table<string, lye.doc.Visibility>
+local VISIBILITIES = { private = "private", protected = "protected", public = "public" }
+
 --- A `---@field` line: `---@field [visibility] name[?] type`.
 ---@param annotation lye.doc.Annotation
 ---@param fallback lye.doc.Visibility
@@ -196,14 +205,13 @@ local function readField(annotation, fallback)
 	local name = annotation.name
 	if not name then return nil end
 
-	local visibility = annotation.visibility or fallback
-	local typeText = annotation.type or "any"
 	-- The inline form: `---@field private name type`, where the tag's own name slot holds the
 	-- visibility and the field's name moves into the type text. The doc reader splits the common
 	-- spelling, and this keeps a hand-built annotation working the same way.
-	local inline = name
-	if inline == "private" or inline == "protected" or inline == "public" then
-		visibility = inline
+	local inline = VISIBILITIES[name]
+	local visibility = inline or annotation.visibility or fallback
+	local typeText = annotation.type or "any"
+	if inline then
 		local rest = typeText
 		local realName, remaining = rest:match("^([%w_%.%-]+)(.*)$")
 		if type(realName) ~= "string" or type(remaining) ~= "string" then return nil end
@@ -241,7 +249,6 @@ end
 ---@param text string
 ---@param params string[]
 ---@param args string[]
----@return string
 local function substitute(text, params, args)
 	if #params == 0 then return text end
 	local out = text
@@ -262,7 +269,35 @@ end
 --- which is how `ffi.gc` came to reject the very cdata it had been handed.
 ---@param name string
 local function bareName(name)
+	-- Most names carry no marker at all: `gsub` builds a fresh string even when it changes
+	-- nothing, and this is asked for every class and alias name read.
+	if name:byte(-1) ~= 42 then return name end
 	return (name:gsub("%s*%*$", ""))
+end
+
+--- Record a class type in the namespace. `builtVersion` tells a reader of `built` when the table
+--- has changed, so the canonical map and the field pass are not rebuilt for every method of a
+--- document that has not built anything since. The bare name indexes the instances of one class:
+--- a method is put on each of them, and walking every type the document built for each method was
+--- the cost that grew with the square of the document.
+---@param namespace lye.doc.Namespace
+---@param classType lye.Type
+local function noteBuiltType(namespace, classType)
+	namespace.builtVersion = (namespace.builtVersion or 0) + 1
+	local name = classType:name()
+	if not name then return end
+	local byBare = namespace.builtByBare
+	if not byBare then
+		byBare = {}
+		namespace.builtByBare = byBare
+	end
+	local bare = bareName(name)
+	local list = byBare[bare]
+	if not list then
+		list = {}
+		byBare[bare] = list
+	end
+	list[#list + 1] = classType
 end
 
 --- The class a name refers to, with whatever arguments were written.
@@ -275,7 +310,9 @@ function classes.resolve(namespace, text)
 
 	local found = namespace.classes[bareName(name)]
 	if not found then
-		return nil
+		-- The annotation promises the arguments too, and a caller reads them only past the
+		-- check above: nothing was written to split, so there are none.
+		return nil, {}
 	end
 
 	-- A name written without arguments — `Vec` rather than `Vec<number>` — has none to split:
@@ -325,8 +362,8 @@ end
 --- A function that turns written type text into a type, resolving class names and aliases.
 --- Class fields are resolved once, here, so the type system never has to know about annotations.
 ---@param namespace lye.doc.Namespace
----@param elsewhere table<string, lye.doc.Type|boolean>? what another file's names stand for, which the caller is the one that can say
----@return fun(text: string): lye.doc.Type?
+---@param elsewhere table<string, lye.Type|boolean>? what another file's names stand for, which the caller is the one that can say
+---@return fun(text: string): lye.Type?
 function classes.resolver(namespace, elsewhere)
 	local types = require("lye-doc.type")
 	local active = {}
@@ -346,7 +383,7 @@ function classes.resolver(namespace, elsewhere)
 	local function foreignClasses(name)
 		if not elsewhere then return nil end
 		local held = elsewhere[name]
-		if type(held) == "table" and held.variant == "class" then return held.raw end
+		if types.isType(held) and held:kind() == types.KIND.class then return held:raw() end
 	end
 	local function classesOfElsewhere()
 		if foreignNamespace then return foreignNamespace end
@@ -358,11 +395,11 @@ function classes.resolver(namespace, elsewhere)
 	end
 
 	---@param text string
-	---@return lye.doc.Type?
+	---@return lye.Type?
 	local function resolve(text)
 		local found, args = classes.resolve(namespace, text)
 		-- A field's type is text until here too, so a name this file does not declare has to be
-		-- answered the same way one written in the file would be: `---@field value lye.doc.Type`
+		-- answered the same way one written in the file would be: `---@field value lye.Type`
 		-- in a file that never declares it reads as that type rather than as a bare name, which
 		-- is what lets the two compare equal.
 		if not found then
@@ -370,17 +407,18 @@ function classes.resolver(namespace, elsewhere)
 			-- the other file declared, so the declaration is read again with these arguments.
 			local base, argsText = splitGeneric(text)
 			local foreignBase = elsewhere and elsewhere[base]
-			if argsText and type(foreignBase) == "table" and foreignBase.variant == "class"
-			and foreignBase.raw ~= nil then
+			if argsText and types.isType(foreignBase) and foreignBase:kind() == types.KIND.class
+			and foreignBase:raw() ~= nil then
 				if built[text] then return built[text] end
 				local argTypes = {}
 				for index, arg in ipairs(classes.splitList(argsText)) do
 					argTypes[index] = types.parse(arg, resolve) or types.UNKNOWN_TYPE
 				end
-				local classType = types.classType(foreignBase.name, argTypes)
-				classType.raw = foreignBase.raw
-				classType.fromDocument = false
+				local classType = types.classType(foreignBase:name(), argTypes)
+				classType:setRaw(foreignBase:raw())
+				classType:setFlag(types.FLAG.FROM_DOCUMENT, false)
 				built[text] = classType
+				noteBuiltType(namespace, classType)
 				for name, field in pairs(classes.fieldsOf(classesOfElsewhere(), text)) do
 					---@cast name string
 					---@cast field lye.doc.Field
@@ -388,15 +426,17 @@ function classes.resolver(namespace, elsewhere)
 					if field.optional then held = types.union({ held, types.NIL_TYPE }) end
 					local key = name:match("^%[([^%]]+)%]$")
 					if key then
-						classType.indexed = { key = key, type = held }
+						classType:setIndexed(key, nil, held)
 					else
-						classType.fields[name] = held
+						classType:setField(name, held)
 					end
 				end
 				return classType
 			end
-			local foreign = elsewhere and elsewhere[text]
-			if type(foreign) == "table" then return foreign end
+			-- `elsewhere` also carries flags for the same names, so the value is read as a type
+			-- here rather than narrowed by a predicate: a flag is not a type this can answer.
+			local foreign = types.asType(elsewhere and elsewhere[text])
+			if foreign then return foreign end
 		end
 		if found then
 			if built[text] then return built[text] end
@@ -413,13 +453,14 @@ function classes.resolver(namespace, elsewhere)
 			-- extending itself through a parent — finds the type being built rather than an
 			-- unresolved name, and the cycle ends because there is nothing left to build.
 			local classType = types.classType(found.name, argTypes)
-			classType.raw = found
-			classType.visibility = classType.visibility or {}
+			classType:setRaw(found)
 			-- A class declared by this document's own annotations is checked for a missing method;
 			-- one that comes from a package or a definition may have methods the index never saw.
-			classType.fromDocument = rawget(namespace.classes, found.name) ~= nil
-			or rawget(namespace.classes, bareName(found.name)) ~= nil
+			local isOwn = rawget(namespace.classes, found.name) ~= nil
+				or rawget(namespace.classes, bareName(found.name)) ~= nil
+			classType:setFlag(types.FLAG.FROM_DOCUMENT, isOwn)
 			built[text] = classType
+			noteBuiltType(namespace, classType)
 			for name, field in pairs(classes.fieldsOf(namespace, text)) do
 				---@cast name string
 				---@cast field lye.doc.Field
@@ -428,18 +469,21 @@ function classes.resolver(namespace, elsewhere)
 				-- `?` means: reading it gives the type or nil.
 				if field.optional then held = types.union({ held, types.NIL_TYPE }) end
 				-- A deprecated field has to be recognisable from the class it belongs to: its type
-				-- is shared — `number` is one table — so the marker cannot live on the type itself.
+				-- is shared — `number` is one type — so the marker cannot live on the type itself.
 				if field.deprecated then
-					classType.deprecatedFields = classType.deprecatedFields or {}
-					classType.deprecatedFields[name] = true
+					local marked = classType:deprecatedFields() or {}
+					marked[name] = true
+					classType:setDeprecatedFields(marked)
 				end
 				local key = name:match("^%[([^%]]+)%]$")
 				if key then
 					-- An index signature, kept where a read with a computed key can find it.
-					classType.indexed = { key = key, type = held }
+					classType:setIndexed(key, nil, held)
 				else
-					classType.fields[name] = held
-					classType.visibility[name] = field.visibility
+					classType:setField(name, held)
+					local visibility = classType:visibility() or {}
+					visibility[name] = field.visibility
+					classType:setVisibility(visibility)
 				end
 			end
 			-- The operators the class writes are callables of their own, keyed by the LuaLS name:
@@ -448,19 +492,21 @@ function classes.resolver(namespace, elsewhere)
 			if written then
 				for operator, signature in pairs(written) do
 					local shape = types.parse("fun" .. signature, resolve)
-					if shape and shape.variant == "fn" then
-						classType.operators = classType.operators or {}
-						classType.operators[operator] = shape
+					if shape and shape:kind() == types.KIND.fn then
+						local operators = classType:operators() or {}
+						operators[operator] = shape
+						classType:setOperators(operators)
 					end
 				end
 			end
+			---@type table<string, lye.Type>?
 			local methods = found.name
-			and (evolved[found.name] or evolved[bareName(found.name)])
+				and (evolved[found.name] or evolved[bareName(found.name)]) or nil
 			-- A method declared on a generic class is written in the class's own parameters:
 			-- `function Box:get() return self.value end` hands back `T`, and which `T` is what the
 			-- arguments of the class say. Each method is one type shared by every instance, so the
 			-- substitution makes a fresh callable rather than rewriting it.
-			---@type table<string, lye.doc.Type>?
+			---@type table<string, lye.Type>?
 			local methodBindings
 			if #found.params > 0 then
 				methodBindings = {}
@@ -469,26 +515,24 @@ function classes.resolver(namespace, elsewhere)
 				end
 			end
 			for name, field in pairs(methods or {}) do
-				---@cast field lye.doc.Type
 				local bindings = methodBindings
 				-- A method that declares its own variables shadows the class's: `Box<T>` with
 				-- `---@generic T` on `Box.new` has a constructor variable of its own, and binding
 				-- it to the class's argument would make every call return the box the class table
 				-- happens to be written under rather than the one the caller is building.
-				if bindings and field.variant == "fn" then
-					---@type table<string, boolean>?
-					local generics = field.generics
-					if generics then
+				if bindings and field:kind() == types.KIND.fn then
+					local generics = field:generics()
+					if type(generics) == "table" then
 						---@type table<string, boolean>?
 						local shadowed
 						for param in pairs(generics) do
-							if bindings[param] then
+							if type(param) == "string" and bindings[param] then
 								shadowed = shadowed or {}
 								shadowed[param] = true
 							end
 						end
 						if shadowed then
-							---@type table<string, lye.doc.Type>
+							---@type table<string, lye.Type>
 							local kept = {}
 							for param, held in pairs(bindings) do
 								if not shadowed[param] then kept[param] = held end
@@ -497,8 +541,8 @@ function classes.resolver(namespace, elsewhere)
 						end
 					end
 				end
-				classType.fields[name] = bindings
-				and types.substitute(field, bindings) or field
+				classType:setField(name, bindings
+					and types.substitute(field, bindings) or field)
 			end
 			for _, written in ipairs(found.parents or (found.parent and { found.parent }) or {}) do
 				local parentText = substitute(written, found.params, args)
@@ -507,19 +551,22 @@ function classes.resolver(namespace, elsewhere)
 				-- resolver has no name to find. Read it as a type where the name fails.
 				local parentType = resolve(parentText) or types.parse(parentText, resolve)
 				if parentType then
-					classType.parents[#classType.parents + 1] = parentType
+					classType:setParentAt(classType:parentCount() + 1, parentType)
 					-- A parent's fields are this class's too. A parent declared in another module may
 					-- not be in the reader's own scope when a field is read, so the inherited shape
 					-- is part of what this class says by itself.
 					-- A generic parent is often a shape rather than a named class: `App<Extra>: Extra`
 					-- says the instance is also whatever the caller passed, and that may be an
 					-- object literal holding the app's own state.
-					if parentType.variant == "class" or parentType.variant == "object" then
-						for field, held in pairs(parentType.fields or {}) do
-							if classType.fields[field] == nil then classType.fields[field] = held end
+					local parentKind = parentType:kind()
+					if parentKind == types.KIND.class or parentKind == types.KIND.object then
+						for index = 1, parentType:fieldCount() do
+							local field, held = parentType:fieldAt(index)
+							if classType:field(field) == nil then classType:setField(field, held) end
 						end
-						if parentType.indexed and not classType.indexed then
-							classType.indexed = parentType.indexed
+						local indexed = parentType:indexed()
+						if indexed and not classType:indexed() then
+							classType:setIndexed(indexed.key, indexed.keyType, indexed.type)
 						end
 					end
 				end
@@ -549,6 +596,7 @@ function classes.resolver(namespace, elsewhere)
 			-- reference the body made to the alias is the alias itself rather than `any`.
 			local placeholder = types.mutable()
 			built[text] = placeholder
+			namespace.builtVersion = (namespace.builtVersion or 0) + 1
 			active[text] = placeholder
 			aliasDepth += 1
 			local body = alias.body
@@ -575,10 +623,10 @@ function classes.resolver(namespace, elsewhere)
 			-- The body is built once per spelling, the way a class is: an alias named by a hundred
 			-- signatures is one type, and reading it again is a tree per read. `Foo<number>` and
 			-- `Foo<string>` are two spellings and two types, which is what the arguments say.
-			if resolved and placeholder.variant == "unknown" and not types.isMutable(resolved) then
+			if resolved and placeholder:kind() == types.KIND.unknown and not types.isMutable(resolved) then
 				types.promote(placeholder, resolved)
 			end
-			-- A name is what a reader of a type error should see. The body of `lye.doc.Type`
+			-- A name is what a reader of a type error should see. The body of `lye.Type`
 			-- is a union of a dozen object shapes; printing that union verbatim turned one
 			-- parameter into a screenful of structure. The alias keeps its name and the display
 			-- uses it, while the type system still works with the body.
@@ -586,13 +634,13 @@ function classes.resolver(namespace, elsewhere)
 			-- Only a wide union needs the name in preference to its structure. Small aliases
 			-- stay useful as the shape they write, which is what the doc tests and a reader
 			-- comparing types expect.
-			local wide = type(named) == "table" and named.variant == "union" and #named.types > 4
-			if wide and named.variant ~= "class"
+			local wide = types.isType(named) and named:kind() == types.KIND.union and named:memberCount() > 4
+			if wide
 			and named ~= types.NUMBER and named ~= types.STRING and named ~= types.BOOLEAN
 			and named ~= types.NIL_TYPE and named ~= types.TABLE and named ~= types.VOID
 			and named ~= types.NEVER and named ~= types.UNKNOWN_TYPE and named ~= types.ANY_TYPE
-			and not named.aliasName then
-				named.aliasName = text
+			and not named:aliasName() then
+				named:setAliasName(text)
 			end
 			return built[text]
 		end
@@ -611,7 +659,7 @@ end
 ---@param namespace lye.doc.Namespace
 ---@param className string
 ---@param field string
----@param method lye.doc.Type
+---@param method lye.Type
 function classes.evolve(namespace, className, field, method)
 	namespace.evolved = namespace.evolved or {}
 	namespace.built = namespace.built or {}
@@ -638,67 +686,91 @@ function classes.evolve(namespace, className, field, method)
 	-- document already has: the fresh copy does not receive the methods declared after it, which
 	-- left `option():short():number()` with an option whose `number` was declared later. A class
 	-- type is keyed by its name and arguments, and the first built one is the canonical table.
-	---@param classType lye.doc.Type
-	---@return string?
+	---@param classType lye.Type
 	local function classKey(classType)
-		if classType.variant ~= "class" or not classType.name then return nil end
+		if classType:kind() ~= types.KIND.class then return nil end
+		local name = classType:name()
+		if not name then return nil end
+		local argCount = classType:argCount()
+		if argCount == 0 then return name .. "<>" end
 		local args = {}
-		for index, arg in ipairs(classType.args or {}) do args[index] = types.display(arg) end
-		return classType.name .. "<" .. table.concat(args, ",") .. ">"
+		for index = 1, argCount do args[index] = types.display(classType:argAt(index)) end
+		return name .. "<" .. table.concat(args, ",") .. ">"
 	end
-	---@type table<string, lye.doc.Type>
+	---@type table<string, lye.Type>
 	local builtTypes = namespace.built or {}
-	local canonical = {}
-	for _, classType in pairs(builtTypes) do
-		if classType.variant == "class" and classType.name then
-			local key = classKey(classType)
-			if key and not canonical[key] then canonical[key] = classType end
+	-- The map is a function of what has been built; methods are evolved many times per document,
+	-- and rebuilding it for each method walked every built type each time.
+	local version = namespace.builtVersion or 0
+	---@type table<string, lye.Type>
+	local canonical
+	local cachedCanonical = namespace.canonical
+	if cachedCanonical ~= nil and namespace.canonicalVersion == version then
+		canonical = cachedCanonical
+	else
+		canonical = {}
+		for _, classType in pairs(builtTypes) do
+			if classType:kind() == types.KIND.class and classType:name() then
+				local key = classKey(classType)
+				if key and not canonical[key] then canonical[key] = classType end
+			end
 		end
+		namespace.canonical, namespace.canonicalVersion = canonical, version
 	end
-	---@param held lye.doc.Type?
-	---@param seen table<lye.doc.Type, boolean>
-	---@return lye.doc.Type?
+	---@param held lye.Type?
+	---@param seen table<lye.Type, boolean>
 	local function canonicalize(held, seen)
 		if not held then return held end
-		if held.variant == "class" then
+		if held:kind() == types.KIND.class then
 			local key = classKey(held)
 			return key and canonical[key] or held
 		end
 		if seen[held] then return held end
 		seen[held] = true
-		if held.variant == "fn" then
-			for index, param in ipairs(held.params or {}) do held.params[index] = canonicalize(param, seen) end
-			held.returns = canonicalize(held.returns, seen)
-			held.variadic = canonicalize(held.variadic, seen)
-			local values = held.values
-			if values then
-				for index, value in ipairs(values) do values[index] = canonicalize(value, seen) end
+		if held:kind() == types.KIND.fn then
+			for index = 1, held:paramCount() do
+				local param = canonicalize(held:paramAt(index), seen)
+				if param then held:setParam(index, param) end
 			end
-		elseif held.variant == "union" or held.variant == "intersection" then
-			for index, member in ipairs(held.types) do held.types[index] = canonicalize(member, seen) end
-		elseif held.variant == "array" then
-			held.type = canonicalize(held.type, seen)
+			held:setReturns(canonicalize(held:returns(), seen))
+			held:setVariadic(canonicalize(held:variadic(), seen))
+			for index = 1, held:valueCount() do
+				local value = canonicalize(held:valueAt(index), seen)
+				if value then held:setValueAt(index, value) end
+			end
+		elseif held:kind() == types.KIND.union or held:kind() == types.KIND.intersection then
+			for index = 1, held:memberCount() do
+				local member = canonicalize(held:memberAt(index), seen)
+				if member then held:setMember(index, member) end
+			end
+		elseif held:kind() == types.KIND.array then
+			held:setElement(canonicalize(held:element(), seen))
 		end
 		return held
 	end
 
-	for _, classType in pairs(builtTypes) do
-		if classType.variant == "class" and classType.name and bareName(classType.name) == bare then
-			---@type table<string, lye.doc.Type>?
+	-- Every instance of this class takes the method; the bare name lists them, so a method of one
+	-- class does not walk the types every other class built.
+	local sameBare = namespace.builtByBare and namespace.builtByBare[bare]
+	if not sameBare then return end
+	for _, classType in ipairs(sameBare) do
+		if classType:name() then
+			---@type table<string, lye.Type>?
 			local bindings
 			if #params > 0 then
 				bindings = {}
 				for index, param in ipairs(params) do
-					bindings[param] = (classType.args and classType.args[index]) or types.UNKNOWN_TYPE
+					bindings[param] = classType:argAt(index) or types.UNKNOWN_TYPE
 				end
 				-- A method may declare a variable with the class's name; that one is the method's,
 				-- not the instance's.
-				if method.variant == "fn" and method.generics then
-					for param in pairs(method.generics) do bindings[param] = nil end
+				local methodGenerics = method:kind() == types.KIND.fn and method:generics() or nil
+				if methodGenerics then
+					for param in pairs(methodGenerics) do bindings[param] = nil end
 				end
 			end
-			classType.fields[field] = bindings
-			and canonicalize(types.substitute(method, bindings), {}) or method
+			classType:setField(field, bindings
+				and canonicalize(types.substitute(method, bindings), {}) or method)
 		end
 	end
 end
@@ -708,7 +780,9 @@ end
 ---@return lye.doc.Namespace
 function classes.read(file)
 	local namespace = { classes = {}, aliases = {} }
-	local current, visibility = nil, "public"
+	local current
+	---@type lye.doc.Visibility
+	local visibility = "public"
 	-- A `---@deprecated` marks the declaration below it rather than naming anything itself, so it
 	-- is held here until that declaration is read.
 	local pendingDeprecated = false
@@ -719,12 +793,52 @@ function classes.read(file)
 	for _, annotation in ipairs(file.annotations) do
 		if annotation.tag == "class" then
 			local name, params, parents, consts, constraints, defaults = readClass(annotation.text or "")
-			current = {
-				name = name, params = params, parents = parents,
-				parent = parents and parents[1] or nil,
-				fields = {}, consts = consts, constraints = constraints, defaults = defaults,
-			}
-			namespace.classes[bareName(name)] = current
+			local key = bareName(name)
+			local previous = namespace.classes[key]
+			if previous then
+				-- A class declared again augments it: LuaLS-style files add fields in a second
+				-- block, and replacing the first declaration dropped everything it said. The
+				-- fields already read stay; the new header fills what the first left out and
+				-- unions the parents.
+				if #params > 0 then previous.params = params end
+				if parents then
+					local mergedParents, seen = {}, {}
+					for _, parent in ipairs(previous.parents or {}) do
+						mergedParents[#mergedParents + 1] = parent
+						seen[parent] = true
+					end
+					-- `previous.parent` is the first parent a single-parent header wrote.
+					if previous.parent and not seen[previous.parent] then
+						mergedParents[#mergedParents + 1] = previous.parent
+						seen[previous.parent] = true
+					end
+					for _, parent in ipairs(parents) do
+						if not seen[parent] then
+							mergedParents[#mergedParents + 1] = parent
+							seen[parent] = true
+						end
+					end
+					previous.parents = mergedParents
+					previous.parent = mergedParents[1]
+				end
+				for name_, value in pairs(consts) do
+					if previous.consts[name_] == nil then previous.consts[name_] = value end
+				end
+				for name_, value in pairs(constraints) do
+					if previous.constraints[name_] == nil then previous.constraints[name_] = value end
+				end
+				for name_, value in pairs(defaults) do
+					if previous.defaults[name_] == nil then previous.defaults[name_] = value end
+				end
+				current = previous
+			else
+				current = {
+					name = name, params = params, parents = parents,
+					parent = parents and parents[1] or nil,
+					fields = {}, consts = consts, constraints = constraints, defaults = defaults,
+				}
+				namespace.classes[key] = current
+			end
 			enumOwner = current
 			visibility = "public"
 			pendingDeprecated = false
@@ -745,12 +859,23 @@ function classes.read(file)
 				-- `---@field [integer] T` is an index signature rather than a field: what a value
 				-- indexed with that kind of key gives. The name slot holds a bracket, which the
 				-- field reader has no name for, so it is read from the body and kept under the
-				-- bracketed name for the resolver to recognise.
+				-- bracketed name for the resolver to recognise. A bracket around one quoted string
+				-- is a field whose name cannot be written plainly — `---@field ["end"] T` names
+				-- `end`, and reading `v["end"]` has to find it as that field — so the quotes are
+				-- the name, not a key type.
 				local key, held = (annotation.text or ""):match("^%s*%[([^%]]+)%]%s*(.+)$")
 				if key then
-					current.fields[#current.fields + 1] = {
-						name = "[" .. (key:gsub("%s+$", "")) .. "]", type = held, visibility = visibility,
-					}
+					local quoted = key:match('^%s*"(.*)"%s*$') or key:match("^%s*'(.*)'%s*$")
+					if quoted then
+						current.fields[#current.fields + 1] = {
+							name = quoted, type = held, visibility = visibility,
+							deprecated = pendingDeprecated or nil,
+						}
+					else
+						current.fields[#current.fields + 1] = {
+							name = "[" .. (key:gsub("%s+$", "")) .. "]", type = held, visibility = visibility,
+						}
+					end
 				else
 					local field = readField(annotation, visibility)
 					if field then
@@ -761,7 +886,7 @@ function classes.read(file)
 				pendingDeprecated = false
 			end
 		elseif annotation.tag == "private" or annotation.tag == "protected" or annotation.tag == "public" then
-			visibility = annotation.tag
+			visibility = VISIBILITIES[annotation.tag] or visibility
 		elseif annotation.tag == "enum" then
 			-- `---@enum vk.Format` names the table a class holds under its last part: `vk.RawEnums`
 			-- has a `Format` table, and the enum itself is a number for annotations. The concrete
@@ -811,6 +936,85 @@ function classes.read(file)
 	return namespace
 end
 
+--- The part of a definition namespace `classes.declare` merges: the classes and aliases a
+--- definition file declared. `lye-doc` is the lower package and cannot name the analyzer's
+--- prelude, so this is the shape the merge reads rather than the type that owns it.
+---@class lye.doc.NamespaceBase
+---@field classes table<string, lye.doc.Class>?
+---@field aliases table<string, lye.doc.Alias>?
+
+--- The fields and parents one class declaration adds to another that shares its name. A build
+--- declares the part of a class it uses and the library it links declares the rest, so both are
+--- the class: the later declaration adds what the first does not name, and a field both write
+--- keeps the first declaration. The record is copied, since a namespace keeps what it read.
+---@param first lye.doc.Class
+---@param second lye.doc.Class
+---@return lye.doc.Class
+local function mergeClass(first, second)
+	local fields = {}
+	local named = {}
+	for _, field in ipairs(first.fields) do
+		fields[#fields + 1] = field
+		named[field.name] = true
+	end
+	for _, field in ipairs(second.fields) do
+		if not named[field.name] then
+			fields[#fields + 1] = field
+			named[field.name] = true
+		end
+	end
+	local parents = {}
+	for _, written in ipairs(first.parents or (first.parent and { first.parent }) or {}) do
+		parents[#parents + 1] = written
+	end
+	for _, written in ipairs(second.parents or (second.parent and { second.parent }) or {}) do
+		local held = false
+		for _, one in ipairs(parents) do if one == written then held = true end end
+		if not held then parents[#parents + 1] = written end
+	end
+	---@param left table<string, string>?
+	---@param right table<string, string>?
+	local function strings(left, right)
+		if not left then return right end
+		if not right then return left end
+		local out = {}
+		for key, value in pairs(right) do out[key] = value end
+		for key, value in pairs(left) do out[key] = value end
+		return out
+	end
+	---@param left table<string, boolean>?
+	---@param right table<string, boolean>?
+	local function flags(left, right)
+		if not left then return right end
+		if not right then return left end
+		local out = {}
+		for key, value in pairs(right) do out[key] = value end
+		for key, value in pairs(left) do out[key] = value end
+		return out
+	end
+	return {
+		name = first.name,
+		params = #first.params > 0 and first.params or second.params,
+		parent = first.parent or second.parent,
+		parents = #parents > 0 and parents or nil,
+		fields = fields,
+		operators = strings(first.operators, second.operators),
+		consts = flags(first.consts, second.consts),
+		constraints = strings(first.constraints, second.constraints),
+		defaults = strings(first.defaults, second.defaults),
+		sealed = first.sealed == true or second.sealed == true or nil,
+	}
+end
+
+--- The class a name stands for, merging the declarations a run makes for it.
+---@param held lye.doc.Class?
+---@param class lye.doc.Class
+---@return lye.doc.Class
+local function declareClass(held, class)
+	if not held then return class end
+	return mergeClass(held, class)
+end
+
 --- The names a run of files declares, each resolved to the type it stands for: a class with its
 --- fields, an alias as the body it writes. Every file's classes and aliases go into one namespace
 --- before any name is resolved, because a field of one file's class may name an alias another
@@ -818,12 +1022,12 @@ end
 --- nothing stands for. `lye check` reads a batch of files this way and the LSP reads the whole
 --- workspace this way, so both hand an analysis the same types.
 ---@param files lye.doc.File[]
----@param base lye.doc.Namespace|lye.analyzer.Prelude? the definitions the file is read through, so a class whose
+---@param base lye.doc.Namespace|lye.doc.NamespaceBase? the definitions the file is read through, so a class whose
 --- parent is `ffi.cdata*` or a field naming `ffi.size_t` resolves against the same prelude the
 --- analysis uses
----@param elsewhere table<string, boolean|lye.doc.Type>? names another package links, so a field
+---@param elsewhere table<string, boolean|lye.Type>? names another package links, so a field
 --- naming one of their aliases means what it means there
----@return table<string, lye.doc.Type|boolean> the type where one can be built, `true` where not
+---@return table<string, lye.Type|boolean> the type where one can be built, `true` where not
 function classes.declare(files, base, elsewhere)
 	local merged = { classes = {}, aliases = {} }
 	if base then
@@ -832,7 +1036,9 @@ function classes.declare(files, base, elsewhere)
 	end
 	for _, file in ipairs(files) do
 		local namespace = classes.read(file)
-		for name, class in pairs(namespace.classes) do merged.classes[name] = merged.classes[name] or class end
+		for name, class in pairs(namespace.classes) do
+			merged.classes[name] = declareClass(merged.classes[name], class)
+		end
 		for name, alias in pairs(namespace.aliases) do merged.aliases[name] = merged.aliases[name] or alias end
 	end
 	local resolve = classes.resolver(merged, elsewhere)
@@ -849,5 +1055,7 @@ function classes.declare(files, base, elsewhere)
 	end
 	return found
 end
+
+classes.merged = declareClass
 
 return classes

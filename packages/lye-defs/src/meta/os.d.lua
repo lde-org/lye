@@ -29,6 +29,9 @@ function os.clock(): number end
 ---@field isdst boolean?
 
 ---Returns a string or a table containing date and time, formatted according to the given string `format`.
+---@overload fun(): string
+---@overload fun(format: "*t"|"!*t", time?: integer): osdate
+---@overload fun(format: string, time?: integer): string
 ---@nodiscard
 function os.date(format?: string, time?: integer): string|osdate|nil end
 
@@ -39,8 +42,8 @@ function os.difftime(t2: integer, t1?: integer): integer end
 ---Passes `command` to be executed by an operating system shell.
 function os.execute(command?: string): integer end
 
----Calls the ISO C function `exit` to terminate the host program.
-function os.exit(code?: boolean|integer, close?: boolean) end
+---Calls the ISO C function `exit` to terminate the host program, which does not return.
+function os.exit(code?: boolean|integer, close?: boolean): never end
 
 ---Returns the value of the process environment variable `varname`.
 ---@nodiscard

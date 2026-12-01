@@ -12,7 +12,6 @@
 	again. Windows has none, so the batch runs in one process there.
 ]]
 
-local report = require("lye-lsp.report")
 local ffi = require("ffi")
 
 local parallel = {}
@@ -30,6 +29,23 @@ pcall(ffi.cdef, [[
 local HAS_FORK = ffi.os ~= "Windows" and pcall(function() return ffi.C.fork end)
 
 --- This process's pid, which names the files a batch's workers write their findings to.
+-- Whether this state is a thread of a check that split its batch. A thread cannot fork — its
+-- process already has several states, and a child would inherit only this one — so a check that
+-- runs inside one does its work here. Set once by the worker before it reads anything.
+local inThread = false
+
+--- Say this state is a worker thread of a check. Every later `workers` answers one.
+---@param value boolean
+function parallel.setInThread(value)
+	inThread = value
+end
+
+--- Whether this state is a worker thread.
+---@return boolean
+function parallel.inThread()
+	return inThread
+end
+
 local PID = 0
 do
 	local ok, value = pcall(function() return ffi.C.getpid() end)
@@ -41,7 +57,6 @@ local function cpuCount()
 	-- _SC_NPROCESSORS_ONLN: 84 on Linux and Android, 58 on the BSDs and macOS.
 	for _, name in ipairs({ 84, 58 }) do
 		local ok, value = pcall(function() return tonumber(ffi.C.sysconf(name)) end)
-		---@cast value integer?
 		if ok and value and value >= 1 then return value end
 	end
 	return 4
@@ -51,6 +66,29 @@ end
 --- building an index, say — asks before it plans for more than one process.
 function parallel.canFork()
 	return HAS_FORK
+end
+
+--- The part of `threading.native.api` this program reads. The C struct is typed as plain cdata
+--- across a module boundary, so the one field that answers whether a compiled program exports
+--- its modules gets a declared shape here.
+---@class lye.lsp.NativeApi: ffi.cdata*
+---@field preload unknown? the preload entry `lde_preload` names, nil when the binary exports none
+
+--- Whether a thread's own Lua state could load this program's modules. From source, `package.path`
+--- names every module; in an `lde compile`d program they live behind `lde_preload`, which the
+--- threading library resolves when it loads. A binary that exports nothing leaves the pointer nil,
+--- and its pool waits for a thread that has already died, so this answers before a pool is made
+--- rather than after it hangs.
+---@return boolean
+function parallel.canThread()
+	if package.searchpath and package.searchpath("lye-lsp.check", package.path) ~= nil then
+		return true
+	end
+	local ok, native = pcall(require, "threading.native")
+	if not ok or type(native) ~= "table" then return false end
+	---@type lye.lsp.NativeApi?
+	local api = native.api
+	return api ~= nil and api.preload ~= nil
 end
 
 --- This process's pid, which names the files a forked worker writes.
@@ -63,61 +101,24 @@ function parallel.cores()
 	return cpuCount()
 end
 
---- The most processes a batch of this many files is worth splitting across, or 1 for one process.
---- Below a handful of files the processes cost more than they save; `LYE_WORKERS` says otherwise,
---- and `LYE_WORKERS=1` turns the split off.
+--- The most worker threads a batch of this many files is worth splitting across, or 1 for this
+--- process. Below a handful of files a thread costs more than it saves; `LYE_WORKERS` names the
+--- number when a caller wants one, and `LYE_WORKERS=1` keeps the work here.
 ---@param files integer
 function parallel.workers(files)
+	if inThread then return 1 end
 	local wanted = tonumber(os.getenv("LYE_WORKERS") or "")
 	if wanted and wanted >= 1 then return math.max(1, math.min(wanted, files)) end
-	if files < 8 or not HAS_FORK then return 1 end
-	return math.max(1, math.min(cpuCount(), 8, files))
-end
-
---- Where a worker writes what it found, so the process that started it can read it back.
----@param index integer
-local function outPath(index)
-	local dir = (os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
-	return string.format("%s/lye-check-%d-%d.out", dir, PID, index)
+	if files < 8 then return 1 end
+	-- Four is where a thread's own interfaces stop being the run's memory bill on this repository:
+	-- six finished the self-check faster but held 1.7 GiB, four held 1.27 GiB for 0.9 s more.
+	-- The old process pool started eight; a state is much heavier than a forked child.
+	return math.max(1, math.min(cpuCount(), 4, files))
 end
 
 --- One record's field: a tab or a newline inside a message — or a path, which is only ever as odd
 --- as a file name can be — would otherwise end the field or the line early.
 ---@param text string
-local function escaped(text)
-	return (text:gsub("[\\\t\r\n]", { ["\\"] = "\\\\", ["\t"] = "\\t", ["\r"] = "\\r", ["\n"] = "\\n" }))
-end
-
----@param text string
-local function unescaped(text)
-	return (text:gsub("\\(.)", { t = "\t", r = "\r", n = "\n", ["\\"] = "\\" }))
-end
-
---- The fields of one record line, split at the tabs that were not escaped.
----@param line string
-local function fieldsOf(line)
-	local fields = {} ---@type string[]
-	for field in (line .. "\t"):gmatch("([^\t]*)\t") do
-		---@cast field string
-		fields[#fields + 1] = field
-	end
-	return fields
-end
-
---- A number read back from a record line: the fields written down are whole ones — a line, a
---- column, a severity — and a reader of the report is given integers rather than whatever
---- `tonumber` says a string is.
----@param field string?
-local function wholeOf(field)
-	local value = field and tonumber(field)
-	return value and math.floor(value) or nil
-end
-
---- The findings of one batch, by path, in the order they were found.
----@alias lye.parallel.Found table<string, lye.Report.Finding[]>
-
---- A unit of work that one process holds together: the files of one package, which read the same
---- linked names and resolve one another in the order they are written.
 ---@class lye.parallel.Group
 ---@field files string[]
 ---@field sizes integer[] how many bytes each file is, parallel to `files`
@@ -131,54 +132,10 @@ end
 ---@field pid integer? the process that took it, when one was forked for it
 ---@field ranInParent boolean? whether this process ran the slice itself, after a child failed or because it kept it
 
----@param found lye.parallel.Found
----@param entry lye.Report.Finding
-local function add(found, entry)
-	local list = found[entry.path]
-	if not list then
-		list = {}
-		found[entry.path] = list
-	end
-	list[#list + 1] = entry
-end
-
----@param found lye.parallel.Found
----@param entries lye.Report.Finding[]
-local function keep(found, entries)
-	for _, entry in ipairs(entries) do add(found, entry) end
-end
-
---- Run one slice of the batch in this process, writing what it found where the caller will read
---- it. A slice whose findings have no file to go in — a temp directory that will not take a write
---- — hands them back instead: a worker cannot print into a report it does not own, so it says so
---- and the process that started it checks that slice itself.
----@param slice lye.parallel.Slice
----@param check fun(files: string[], report: lye.Collector) what a worker does with its files
-local function runSlice(slice, check)
-	local collector = report.collect()
-	check(slice.files, collector)
-	local handle = io.open(slice.out, "wb")
-	if handle then
-		for _, entry in ipairs(collector.collect) do
-			if entry.err then
-				handle:write("x\t", escaped(entry.path), "\t", escaped(entry.err), "\n")
-			else
-				handle:write("d\t", escaped(entry.path), "\t", tostring(entry.line or 1), "\t",
-					tostring(entry.column or 1), "\t", entry.severity and tostring(entry.severity) or "", "\t",
-					escaped(entry.message), "\n")
-			end
-		end
-		-- A write that fails halfway is not a result: closing says whether it all went out.
-		if handle:close() == true then return nil end
-	end
-	return collector.collect
-end
-
 --- Wait for one child and say what it ended with: its exit code, or nothing when a signal ended it.
 ---@param pid integer
 local function waitFor(pid)
 	local status = ffi.new("int[1]")
-	---@cast status ffi.ptr<ffi.int>
 	while true do
 		local waited = ffi.C.waitpid(pid, status, 0)
 		if waited == pid then
@@ -191,6 +148,9 @@ local function waitFor(pid)
 	end
 end
 
+--- The status of a child that has ended, for a caller that started it itself.
+parallel.waitFor = waitFor
+
 --- Hand the groups out to as many slices as there are workers. A group is the unit a worker's
 --- module cache works in — a package's files resolve one another and read the same linked names —
 --- so it stays whole when it fits; a group larger than one worker's share of the batch is split
@@ -199,8 +159,8 @@ end
 --- slice, so no worker is handed twice what another was.
 ---@param groups lye.parallel.Group[]
 ---@param workers integer
----@param outOf fun(index: integer): string? where each slice's answer is written; the check batch's
---- own files when a caller does not say
+---@param outOf (fun(index: integer): string?)? where each slice's answer is written; the check
+--- batch's own files when a caller does not say
 local function splitWork(groups, workers, outOf)
 	local total = 0
 	for _, group in ipairs(groups) do total += group.bytes end
@@ -223,7 +183,7 @@ local function splitWork(groups, workers, outOf)
 
 	local slices = {} ---@type lye.parallel.Slice[]
 	for index = 1, workers do
-		slices[index] = { files = {}, bytes = 0, out = outOf and outOf(index) or outPath(index) }
+		slices[index] = { files = {}, bytes = 0, out = outOf and outOf(index) or "" }
 		-- A file left over from a run this pid happens to repeat would read as this run's result.
 		os.remove(slices[index].out)
 	end
@@ -254,7 +214,7 @@ parallel.splitWork = splitWork
 ---@return integer workers how many processes ran a slice
 ---@return integer fellBack how many slices a failed child left to this process
 function parallel.dispatch(slices, work, spawn)
-	spawn = spawn or function() return ffi.C.fork() --[[@as integer? ]] end
+	spawn = spawn or function() return ffi.C.fork() end
 
 	-- Everything this process has buffered goes out before a copy of it exists, so a child that
 	-- writes cannot echo it a second time.
@@ -266,7 +226,6 @@ function parallel.dispatch(slices, work, spawn)
 		local slice = slices[index]
 		if #slice.files == 0 then break end
 		local pid = spawn()
-		---@cast pid integer?
 		if pid == 0 then
 			-- The child. It must not come back: returning would run the rest of this process's
 			-- work a second time, in a process the parent is not watching.
@@ -301,106 +260,6 @@ function parallel.dispatch(slices, work, spawn)
 		end
 	end
 	return 1 + started, fellBack
-end
-
---- Read back one worker's findings: one record per line, the fields split at their tabs, and a
---- diagnostic or a file's own error by the letter it starts with.
----@param found lye.parallel.Found
----@param file string
----@return boolean isRead
-local function absorb(found, file)
-	local handle = io.open(file, "rb")
-	if not handle then return false end
-	local text = handle:read("*a") or ""
-	handle:close()
-	os.remove(file)
-	for line in text:gmatch("[^\n]+") do
-		local textLine = line --[[@as string ]]
-		local fields = fieldsOf(textLine)
-		if fields[1] == "d" then
-			add(found, {
-				path = unescaped(fields[2]), line = wholeOf(fields[3]), column = wholeOf(fields[4]),
-				severity = wholeOf(fields[5]), message = unescaped(fields[6] or ""),
-			})
-		elseif fields[1] == "x" then
-			add(found, { path = unescaped(fields[2]), err = unescaped(fields[3] or "") })
-		end
-	end
-	return true
-end
-
---- Check a batch across processes and give back what came of it, by path, in the order its
---- diagnostics were found: what one process checking every group in one go would have found.
----@param groups lye.parallel.Group[] the files, in the units one process has to hold together
----@param workers integer
----@param check fun(files: string[], report: lye.Collector) what a worker does with its files
-function parallel.run(groups, workers, check)
-	local found = {}
-
-	local paths = {}
-	for _, group in ipairs(groups) do
-		for _, path in ipairs(group.files) do paths[#paths + 1] = path end
-	end
-
-	-- One process: a batch too small to be worth splitting, or a machine without `fork`.
-	if workers <= 1 then
-		local collector = report.collect()
-		check(paths, collector)
-		keep(found, collector.collect)
-		return found
-	end
-
-	local slices = splitWork(groups, workers)
-
-	-- Everything this process has buffered goes out before a copy of it exists, so a child that
-	-- writes cannot echo it a second time.
-	io.stdout:flush()
-	io.stderr:flush()
-
-	for index = 2, #slices do
-		local slice = slices[index]
-		if #slice.files == 0 then break end
-		local pid = ffi.C.fork()
-		if pid == 0 then
-			-- The child. It must not come back: returning would run the rest of this process's
-			-- work a second time, in a process the parent is not watching. 2 says its findings had
-			-- no file to go in, which is the one outcome the parent checks again itself.
-			ffi.C._exit(runSlice(slice, check) == nil and 0 or 2)
-		end
-		if pid > 0 then
-			slice.pid = pid
-		else
-			-- No fork: the slice this one was for is this process's to check.
-			break
-		end
-	end
-
-	-- The slice this process keeps is checked while the children run, so no core sits idle: its
-	-- findings are read back like any worker's, and kept here when it had no file to write them to.
-	for _, slice in ipairs(slices) do
-		if not slice.pid and #slice.files > 0 then
-			local unwritten = runSlice(slice, check)
-			if unwritten then
-				keep(found, unwritten)
-			else
-				absorb(found, slice.out)
-			end
-		end
-	end
-
-	for _, slice in ipairs(slices) do
-		if slice.pid then
-			local code = waitFor(slice.pid)
-			-- 0 is a result file to read. Anything else — a worker that could not write one, or one
-			-- a signal ended — leaves its files unchecked, and a check that quietly skipped them is
-			-- worse than one that takes longer: they are checked here instead.
-			if code ~= 0 or not absorb(found, slice.out) then
-				local unwritten = runSlice(slice, check)
-				if unwritten then keep(found, unwritten) end
-			end
-		end
-	end
-	return found
 end
 
 return parallel

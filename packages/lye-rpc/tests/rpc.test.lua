@@ -17,8 +17,9 @@ local test = require("lde-test")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local CHILD = TESTS_DIR .. "/fixtures/echo.lua"
-local INPUT = PACKAGE_DIR .. "/target/rpc-test-input.bin"
+local INPUT = SCRATCH .. "/rpc-test-input.bin"
 
 ---@param body string
 local function frame(body)

@@ -126,16 +126,63 @@ that colours it.
 A plugin that works from `context.parsed` is reading the *lowered* text, and its spans are in those
 offsets; `context.map` carries them back, and `context.map:rangeIsWritten(from, to)` says whether a
 range has a place in the document at all. Ask the parse tree for what you want rather than walking
-every node — `context.parsed.byKind.call` is the index — because the hook is called again on every
-keystroke. The shipped colour plugins do exactly that:
+every node — `context.parsed:kindCount(ast.KIND.call)` is the index — because the hook is called
+again on every keystroke. The shipped colour plugins do exactly that:
 
 ```lua
-local first, last = from + mark.start - 1, from + mark.stop - 1
-if not map:rangeIsWritten(first, last) then
-	local at, stop = map:toOriginalRange(first, last)
-	spans[#spans + 1] = { from = at, to = stop, type = "regexp" }
+local ast = require("lye-parser.ast")
+local KIND, FLAG = ast.KIND, ast.FLAG
+
+local tree = context.parsed
+for at = 1, tree:kindCount(KIND.call) do
+	local node = tree:kindAt(KIND.call, at)
+	local field = tree:field(node) or tree:field(tree:target(node))
+	if field == "gsub" then
+		local first, last = tree:start(node), tree:stop(node)
+		if not map:rangeIsWritten(first, last) then
+			local from, to = map:toOriginalRange(first, last)
+			spans[#spans + 1] = { from = from, to = to, type = "regexp" }
+		end
+	end
 end
 ```
+
+## Reading the parse tree
+
+`context.parsed` is a `lye.Tree`: one struct-of-arrays arena, reached by **integer node ids**
+(`1 .. tree:nodeCount()`, never 0). There are no per-node tables and no field access — a node's
+kind is an integer, a flag is a bit test, and a string is interned once per tree:
+
+```lua
+local ast = require("lye-parser.ast")
+local KIND, FLAG, STR = ast.KIND, ast.FLAG, ast.STR
+
+tree:kind(id)                 -- KIND.call, KIND.table, KIND["function"], …
+tree:kindName(id)             -- "call", for display
+tree:is(id, FLAG.METHOD)      -- a method call
+tree:start(id), tree:stop(id) -- 1-based inclusive byte span in the text lye read
+tree:parent(id)               -- integer id, or nil at the top
+tree:callee(id)               -- "require" for a prefix or call, nil otherwise
+tree:calleeId(id) == STR.require  -- the same comparison without a string
+tree:field(id), tree:op(id), tree:text(id), tree:value(id)
+tree:argCount(id), tree:argAt(id, index)   -- -1 = no argument list, 0 = `f()`
+tree:childCount(id), tree:childAt(id, index)
+tree:target(id), tree:key(id), tree:left(id), tree:right(id), tree:body(id)
+```
+
+Lists are a count and an indexed getter (`argCount`/`argAt`, `childCount`/`childAt`,
+`bodyCount`/`bodyAt`, `targetCount`/`targetAt`, `iteratorCount`/`iteratorAt`, `fieldCount` plus
+`fieldKind/fieldName/fieldKey/fieldValue/fieldSeparator`, `mapCount` plus `mapName/mapKind/mapValue/
+mapAnchor`, `elementCount`/`elementAt`). A count of `-1` means the list is absent; `0` means it is
+present and empty. `tree:node(id)` makes a by-value `lye.Node` handle carrying the same methods
+(`node:kind()`, `node:argCount()`, `node:eachArg()`), which is what hooks are handed when lye is
+asking about a particular node. Use the integer id to key a table, never the handle.
+
+Declarations and parser scopes have their own arenas: `tree:declarationCount()` /
+`tree:declarationAt(index)` gives a `lye.Declaration` (`name`, `qualifier`, `start`, `stop`,
+`valueIndex`, `isFunction`, `inlineType`, …), and `tree:scopeCount()`/`tree:scopeAt(index)` a
+`lye.Scope`. The hot names are interned at fixed ids, so `tree:calleeId(id) == STR.require` is the
+same test as comparing the string; `require("lye-parser")` exports `KIND`, `FLAG` and `STR` as well.
 
 ## `types`: types of your own
 
@@ -151,11 +198,16 @@ function ffi.types(context)
 		annotations = { doc.parse("---@class Vec\n---@field x number\n") },
 		diagnostics = { { message = "…", start = 10, stop = 12, severity = 1 } },
 		attach = function(resolve)
+			local tree = context.parsed
 			return {
+				-- `node` is a `lye.Node` handle: `node:kind()`, `node:argCount()`, and
+				-- `tree:argAt(node:index(), 1)` for the integer API the plugins use internally.
 				call = function(node) … end,          -- what a call gives
 				field = function(base, baseName, field, offset) … end,
+				-- `declaration` is a `lye.Declaration`: `declaration:name()`, `:inlineType()`, …
 				parameter = function(declaration) … end,
-				callbackReturns = { [nodeIndex] = type },
+				-- Keyed by the integer id of the function node, not by a node table.
+				callbackReturns = { [nodeId] = type },
 			}
 		end,
 	}
@@ -167,13 +219,23 @@ document's namespace before the resolver exists, which is why provider hooks are
 it is handed the resolver, so a type the plugin contributes and a class the writer declared mean the
 same thing to one another. Every provider hook is optional; the first plugin in workspace order
 that answers wins. `parameter` is asked only for a parameter whose own annotation says nothing, and
-`callbackReturns` promises what a function literal handed to C returns.
+`callbackReturns` promises what a function literal handed to C returns, by the node id of the
+function literal.
+
+A type these hooks take or return is a `lye-doc` handle, not a table. The methods are the API:
+`type:kind()` gives the closed kind, `type:is(types.KIND.class)` tests it, `type:field(name)` reads a
+field, `type:display()` renders it, and the constructors in `lye-doc.type` (`types.classType`,
+`types.object`, `types.union`, …) make one. A handle copied by `types.copy` is a row of its own, so
+a provider that changes a field of its answer does not change the type it copied.
 
 The shipped `ffi` plugin is the worked example. It parses every `ffi.cdef` block once, contributes
 the classes, aliases and enum constants it declares, types `ffi.new`, `ffi.cast`, `ffi.typeof`,
-`ffi.load` and `ffi.C`, and colours the same block. Turn it off with `"!ffi"` and the file still
-reads, with `ffi.new("Vec")` typed as the plain `ffi.cdata` its definitions say — the analyzer has
-no ffi code in it at all.
+`ffi.metatype`, `ffi.load` and `ffi.C`, and colours the same block. A metatype's instances carry the
+struct's C fields and the metatable's `__index` fields and operators; when `__index` is a table with
+a `---@class` annotation, the instance is that class — it displays as the class name and satisfies
+`---@param x X` — and otherwise it displays as the C type name. Turn it off with `"!ffi"` and the file
+still reads, with `ffi.new("Vec")` typed as the plain `ffi.cdata` its definitions say — the analyzer
+has no ffi code in it at all.
 
 ## Context
 
@@ -183,9 +245,9 @@ no ffi code in it at all.
 | `source` | the document as the editor holds it |
 | `text` | what lye reads: the lowered text, once a plugin has lowered it |
 | `root` | the package the document belongs to, for a plugin with files of its own |
-| `parsed` | the parse tree lye read (`tokens` and `types`) |
+| `parsed` | the parse tree lye read, a `lye.Tree` over integer node ids (`tokens` and `types`) |
 | `annotations` | the `---@` annotations the document wrote (`types` only) |
-| `callName(node)` | the dotted name a call is written with (`tokens` and `types`) |
+| `callName(node)` | the dotted name a call is written with; `node` is a `lye.Node` handle (`tokens` and `types`) |
 | `analysis` | what the analyzer worked out: declarations, variables, classes (`tokens` only) |
 | `map` | the way from the text lye reads back to the document (`tokens` only) |
 | `typeOf(nodeIdx)` | the type the analyzer gave a node, or nil (`tokens` only) |

@@ -17,23 +17,25 @@
 --- The analyzer's entry points, as root `lye.json` resolves them, which the checker cannot see.
 ---@class lye.ToolsAnalyzer
 ---@field prelude fun(sources: table<string, string>): lye.analyzer.Prelude
----@field analyze fun(source: string, prepared: lye.analyzer.Prelude?, elsewhere?: table<string, boolean|lye.doc.Type>?, modules?: table?, resume?: lye.parser.Resume?, cachedAnnotations?: lye.doc.File?, isModuleOnly?: boolean, isDefinition?: boolean, plugins?: lye.plugin.Spec[]?): lye.analyzer.Result
+---@field analyze fun(source: string, prepared: lye.analyzer.Prelude?, elsewhere?: table<string, boolean|lye.Type>?, modules?: fun(name: string): lye.Type?, resume?: lye.parser.Resume?, cachedAnnotations?: lye.doc.File?, isModuleOnly?: boolean, isDefinition?: boolean, plugins?: lye.plugin.Spec[]?): lye.analyzer.Result
 
 ---@class lye.ToolsPlugin
 ---@field load fun(entries: string[]?, root: string?, resolve: (fun(name: string): string?)?, report: fun(message: string)): lye.plugin.Spec[]
 ---@field lower fun(specs: lye.plugin.Spec[], context: lye.plugin.Context, report: fun(message: string)): lye.plugin.Map
 ---@field tokens fun(specs: lye.plugin.Spec[], context: lye.plugin.TokenContext): lye.plugin.Span[]
 
+---@class lye.ToolsTypes
+---@field ownerOf fun(held: lye.Type?): string?
+
 local analyzer = require("lye-analyzer") --[[@as lye.ToolsAnalyzer]]
-local types = require("lye-doc.type") --[[@as table]]
-local ownerOf = types.ownerOf --[[@as fun(held: lye.doc.Type?): string?]]
+local types = require("lye-doc.type") --[[@as lye.ToolsTypes]]
+local ownerOf = types.ownerOf
 
 local ROUNDS = tonumber(os.getenv("ROUNDS") or "12")
 local ROOT = os.getenv("LYE_ROOT") or "."
 local PRELUDE = analyzer.prelude(require("lye-defs") --[[@as table<string, string>]])
 
 ---@param path string
----@return string?
 local function read(path)
 	local handle = io.open(path, "rb")
 	if not handle then return nil end

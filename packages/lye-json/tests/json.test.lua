@@ -3,8 +3,9 @@ local json = require("lye-json")
 local null = json.null
 
 -- A decoded value: the decoder hands back whatever the JSON said, so a test names the table shape
--- it reads rather than the decoder guessing one.
----@alias lye.test.Json table
+-- it reads rather than the decoder guessing one. Any field or index of it is another decoded value.
+---@class lye.test.Json
+---@field [string] lye.test.Json
 
 test.it("decodes primitives", function()
 	test.equal(json.decode("null"), null)
@@ -169,8 +170,7 @@ test.it("round-trips a document change notification", function()
 	-- randomises string hash seeds, so two structurally identical tables can encode
 	-- with different key order and the assertion becomes flaky across runs.
 	-- Assert the shape instead.
-	---@param t table
-	---@return integer
+	---@param t table<unknown, unknown>
 	local function keycount(t)
 		local n = 0
 		for _ in pairs(t) do n = n + 1 end
@@ -243,6 +243,7 @@ test.it("rejects malformed input", function()
 	local raw_newline = '"raw' .. string.char(10) .. 'control"'
 	rejects(raw_newline, "string containing a raw newline")
 	local _, err = json.tryDecode(raw_newline)
+	assert(err, "a raw newline is refused")
 	test.truthy(err:match("control character"))
 end)
 
@@ -266,6 +267,7 @@ test.it("reports a byte position in the error", function()
 	-- and Content-Length is a byte count, so this is the useful unit here.
 	-- In '{\n  "a": 1,\n  "b": bad\n}' the bare word `bad` is at byte 20.
 	local _, err = json.tryDecode('{\n  "a": 1,\n  "b": bad\n}')
+	assert(err, "a bare word is refused")
 	test.truthy(err:match("byte 20"))
 	test.truthy(err:match("0x62")) -- the offending byte, 'b'
 end)

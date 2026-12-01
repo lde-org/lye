@@ -6,11 +6,13 @@
 local test = require("lde-test")
 local lye = require("lye-analyzer")
 local types = require("lye-doc.type")
+local ast = require("lye-parser.ast")
+local NODE_KIND = ast.KIND
 
 local URI = "file:///tmp/reuse.lua"
 
 ---@param source string
----@param options table?
+---@param options lye.analyzer.Options?
 local function analyze(source, options)
 	local opts = options or {}
 	opts.incremental = opts.incremental
@@ -23,7 +25,7 @@ end
 local function signatures(result)
 	local list = {}
 	for name, signature in pairs(result.signatures) do
-		local inferred = signature.inferred ? tostring(signature.inferred.variant) : "-"
+		local inferred = signature.inferred ? tostring(signature.inferred:kind()) : "-"
 		list[#list + 1] = name .. ":" .. inferred
 	end
 	table.sort(list)
@@ -41,7 +43,6 @@ local function diagnostics(result)
 end
 
 ---@param map table<string, unknown>
----@return integer
 local function count(map)
 	local n = 0
 	for _ in pairs(map) do n += 1 end
@@ -78,10 +79,11 @@ return M
 
 test.it("reuses only the items before the edit by default", function()
 	local base = analyze(BASE)
+	---@type table<string, number>
 	local counters = {}
 	local edited = BASE:gsub("return M.alpha%(y%) %* 2", "return M.alpha(y) * 4")
 	local warm = analyze(edited, {
-		previous = base, from = BASE:find("return M.alpha", 1, true) + 1, counters = counters, reuse = true,
+		previous = base, from = assert(BASE:find("return M.alpha", 1, true)) + 1, counters = counters, reuse = true,
 	})
 	test.equal(counters.reused, 1, "the function before the edit is reused")
 	test.truthy(warm.reused["file:" .. URI .. "#function:M.alpha:1"])
@@ -94,10 +96,11 @@ end)
 
 test.it("reuses later items when rebasing is explicitly requested", function()
 	local base = analyze(BASE)
+	---@type table<string, number>
 	local counters = {}
 	local edited = BASE:gsub("return M.alpha%(y%) %* 2", "return M.alpha(y) * 4")
 	local warm = analyze(edited, {
-		previous = base, from = BASE:find("return M.alpha", 1, true) + 1,
+		previous = base, from = assert(BASE:find("return M.alpha", 1, true)) + 1,
 		counters = counters, rebase = true, reuse = true,
 	})
 	test.equal(counters.retyped, 1, "only the edited item is typed")
@@ -111,12 +114,12 @@ end)
 ---@return string[]
 local function callTypes(result)
 	local list = {}
-	for index, node in ipairs(result.parser.nodes) do
-		if node.kind == "call" then
-			local held = result.callTypes[index]
-			list[#list + 1] = string.format("%d:%d:%s", node.start, node.stop,
-				held and types.display(held) or "nil")
-		end
+	local tree = result.parser
+	for at = 1, tree:kindCount(NODE_KIND.call) do
+		local index = tree:kindAt(NODE_KIND.call, at)
+		local held = result.callTypes[index]
+		list[#list + 1] = string.format("%d:%d:%s", tree:start(index), tree:stop(index),
+			held and types.display(held) or "nil")
 	end
 	table.sort(list)
 	return list
@@ -134,7 +137,8 @@ test.it("restores every cached call type at an offset, not only the first node t
 		.. "return M\n"
 	local base = analyze(source)
 	local edited = source:gsub("return 1", "return 2")
-	local at = source:find("return 1", 1, true) + 1
+	local at = assert(source:find("return 1", 1, true)) + 1
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, { previous = base, from = at, counters = counters, reuse = true })
 	local cold = analyze(edited, { incremental = false })
@@ -149,19 +153,23 @@ test.it("restores every cached call type at an offset, not only the first node t
 	-- The generic call is the one that names its result: `id(5)` is the literal 5, not the
 	-- signature's type variable. It shares its start with the prefix `id`.
 	local generic
-	for index, node in ipairs(warm.parser.nodes) do
-		if node.kind == "call" and node.callee == "id" then generic = warm.callTypes[index] end
+	local warmTree = warm.parser
+	for at = 1, warmTree:kindCount(NODE_KIND.call) do
+		local index = warmTree:kindAt(NODE_KIND.call, at)
+		if warmTree:callee(index) == "id" then generic = warm.callTypes[index] end
 	end
-	test.truthy(generic, "the generic call was restored")
+	assert(generic, "the generic call was restored")
 	test.equal(types.display(generic), "5", "with the type the cold run bound, not the signature's")
 	-- Two calls at one offset are told apart by their order among calls starting there.
 	local sharedStart
-	for index, node in ipairs(warm.parser.nodes) do
-		if node.kind == "call" and node.field == "gsub" then
+	for at = 1, warmTree:kindCount(NODE_KIND.call) do
+		local index = warmTree:kindAt(NODE_KIND.call, at)
+		if warmTree:field(index) == "gsub" then
+			local start = warmTree:start(index)
 			if sharedStart == nil then
-				sharedStart = node.start
+				sharedStart = start
 			else
-				test.equal(node.start, sharedStart, "the chained calls share one start")
+				test.equal(start, sharedStart, "the chained calls share one start")
 			end
 			test.truthy(warm.callTypes[index], "every call at the offset was restored")
 		end
@@ -174,7 +182,8 @@ test.it("falls back to cold when the edit changes later offsets", function()
 	-- safe answer is cold: the bodies are identical text at a new offset, and the model does not
 	-- yet prove that is enough for a dirty item's inference.
 	local edited = BASE:gsub("return M.alpha%(y%) %* 2", "return M.alpha(y) * 200")
-	local at = BASE:find("return M.alpha", 1, true) + 1
+	local at = assert(BASE:find("return M.alpha", 1, true)) + 1
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, { previous = base, from = at, counters = counters, reuse = true })
 	test.equal(counters.reused, 0, "nothing is carried over across an offset change")
@@ -185,6 +194,7 @@ end)
 test.it("invalidates callers when a signature changes", function()
 	local base = analyze(BASE)
 	local edited = BASE:gsub("---@param y number", "---@param y string", 1)
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, { previous = base, from = BASE:find("---@param y", 1, true), counters = counters, reuse = true })
 	test.truthy(counters.retyped > 1, "the signature's callers are looked at again")
@@ -196,6 +206,7 @@ test.it("dirties a function that reads a changed module-level name", function()
 	local base = "local factor = 2\nlocal function scale(x) return x * factor end\nreturn scale\n"
 	local result = analyze(base)
 	local edited = "local factor = 3\nlocal function scale(x) return x * factor end\nreturn scale\n"
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, { previous = result, from = 15, counters = counters, reuse = true })
 	test.equal(warm.reused["file:" .. URI .. "#function:scale:1"], nil,
@@ -214,7 +225,8 @@ test.it("dirties a reader when a function writes the module-level name it reads"
 	local edited = source:gsub("shared = 1%.0", 'shared = "x"')
 	test.equal(#edited, #source, "the write is the same length, so every span rebases cleanly")
 	local base = analyze(source)
-	local at = source:find("shared = 1.0", 1, true) + #"shared = "
+	local at = assert(source:find("shared = 1.0", 1, true)) + #"shared = "
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, {
 		previous = base, from = at, counters = counters, rebase = true, reuse = true,
@@ -234,7 +246,10 @@ test.it("dirties a reader when a function writes the module-level name it reads"
 			end
 		end
 	end
-	test.equal(readType(cold), "fn() -> unknown", "cold does not keep the number-era answer the write replaced")
+	-- Arithmetic on a `number|string` name asks Lua to convert the string, so the result is a
+	-- number whichever write the reader sees; what the cold run must not do is keep a settled
+	-- answer from before the write replaced the declaration's value.
+	test.equal(readType(cold), "fn() -> number", "cold does not keep the number-era answer the write replaced")
 	test.equal(readType(warm), readType(cold), "the warm reader reads it too")
 end)
 
@@ -251,6 +266,7 @@ test.it("carries an item over a comment inserted inside its body", function()
 	local base = analyze(source)
 	local at = assert(source:find("local unused", 1, true))
 	local edited = source:sub(1, at - 1) .. "\t-- a note\n" .. source:sub(at)
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, {
 		previous = base, from = at, counters = counters, reuse = true, rebase = true,
@@ -288,8 +304,9 @@ test.it("keeps an earlier caller reused when a body edit leaves the result alone
 		.. "return M\n"
 	local base = analyze(source)
 	local edited = source:gsub("return y %* 2", "return y * 3")
+	---@type table<string, number>
 	local counters = {}
-	local warm = analyze(edited, { previous = base, from = source:find("return y", 1, true) + 1, counters = counters, reuse = true })
+	local warm = analyze(edited, { previous = base, from = assert(source:find("return y", 1, true)) + 1, counters = counters, reuse = true })
 	test.equal(counters.retyped, 1, "only the edited body is typed")
 	test.equal(counters.invalidated, 0, "early cutoff kept its caller")
 	test.truthy(warm.reused["file:" .. URI .. "#function:M.entry:1"], "the caller before the edit is reused")
@@ -300,6 +317,7 @@ end)
 test.it("LYE_INCREMENTAL=0 reproduces the cold path exactly", function()
 	local base = analyze(BASE)
 	local edited = BASE:gsub("return M.beta%(z%) %+ 3", "return M.beta(z) + 4")
+	---@type table<string, number>
 	local counters = {}
 	local warm = analyze(edited, { previous = base, from = BASE:find("return M.beta", 1, true), counters = counters })
 	local off = analyze(edited, { previous = base, from = BASE:find("return M.beta", 1, true), incremental = false })
@@ -346,7 +364,7 @@ test.it("gives the cold signature and diagnostics for same-named declarations", 
 	local base = analyze(source)
 	local edited = source:gsub("return text end", "return (text) end", 1)
 	local cold = analyze(edited, { incremental = false })
-	local from = source:find("return text", 1, true) + 1
+	local from = assert(source:find("return text", 1, true)) + 1
 	local default = analyze(edited, { previous = base, from = from })
 	test.equal(diagnostics(default), diagnostics(cold), "the default diagnostics are cold")
 	test.equal(signatures(default), signatures(cold), "the default signatures are cold")
@@ -380,8 +398,8 @@ end)
 local function variableTypes(result)
 	local list = {}
 	for _, variable in ipairs(result.variables) do
-		list[#list + 1] = string.format("%s@%d=%s", variable.name, variable.declaration.start,
-			types.display(lye.typeAt(result, variable, variable.declaration.start)))
+		list[#list + 1] = string.format("%s@%d=%s", variable.name, variable.declaration:start(),
+			types.display(lye.typeAt(result, variable, variable.declaration:start())))
 	end
 	table.sort(list)
 	return table.concat(list, "\n")
@@ -423,6 +441,28 @@ test.it("keeps the types a reused body was read with", function()
 	})
 	test.equal(variableTypes(warm), variableTypes(base),
 		"a parameter a call typed and a table a call shaped keep their answers")
+end)
+
+test.it("records the reads of a reused item, so its local is not unused", function()
+	-- The reads of an item whose result is reused still count as uses: an unused local is judged
+	-- by every reader, and the reader may be in the item a keystroke did not touch. The checks
+	-- phase runs over the dirty items, so the walk that records references cannot be that one.
+	local source = "local function reader()\n"
+		.. "\tlocal value = 1\n"
+		.. "\treturn value\n"
+		.. "end\n"
+		.. "local function edited()\n"
+		.. "\treturn 1\n"
+		.. "end\n"
+		.. "return reader, edited\n"
+	local base = analyze(source)
+	local edited = source:gsub("return 1", "return 2")
+	local at = assert(source:find("return 1", 1, true)) + 1
+	local warm = analyze(edited, { previous = base, from = at, reuse = true })
+	test.truthy(warm.reused["file:" .. URI .. "#function:reader:1"], "the reading function is reused")
+	test.equal(diagnostics(warm), "", "a read inside a reused item still counts as a use")
+	test.equal(diagnostics(warm), diagnostics(analyze(edited, { incremental = false })),
+		"the warm answer is the cold one")
 end)
 
 return true

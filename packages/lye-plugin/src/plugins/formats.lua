@@ -8,6 +8,9 @@
 ]]
 
 local cdef = require("lye-cdef")
+local ast = require("lye-parser.ast")
+
+local KIND, FLAG = ast.KIND, ast.FLAG
 
 local formats = {}
 
@@ -36,8 +39,7 @@ local function conversions(content)
 		local percent = content:find("%", at, true)
 		if not percent then break end
 		local spec = content:match(SPECIFIER, percent)
-		---@cast spec string?
-		if spec then
+		if type(spec) == "string" then
 			marks[#marks + 1] = { start = percent, stop = percent + #spec - 1 }
 			at = percent + #spec
 		else
@@ -55,42 +57,44 @@ function formats.tokens(context)
 	-- The calls of the document, from the index the parser keeps: a plugin is asked about
 	-- the same document on every keystroke, and walking every node to find a call is the walk
 	-- this one is over.
-	for _, node in ipairs(parsed.byKind.call or {}) do
-		if node.kind == "call" and node.args and node.args[1] then
-			local target = node.target and parsed.nodes[node.target]
-			local field = node.field or (target and target.field)
+	for at = 1, parsed:kindCount(KIND.call) do
+		local node = parsed:kindAt(KIND.call, at)
+		if parsed:argCount(node) >= 1 then
+			local target = parsed:target(node)
+			local field = parsed:field(node) or (target and parsed:field(target))
 			-- Who the field belongs to, as it is written where a namespace is named — the
 			-- definitions call the `string` table's class `stringlib`, so a dotted call is read by
 			-- the name in the source — and by the receiver's own type for a method call.
 			local owner
 			if field then
-				if node.isMethod then
-					local subject = node.target
-					if subject then owner = context.ownerOf(context.typeOf(subject)) end
+				if parsed:is(node, FLAG.METHOD) then
+					if target then owner = context.ownerOf(context.typeOf(target)) end
 				else
-					local base = target and target.target and parsed.nodes[target.target]
-					owner = base and base.callee
+					local base = target and parsed:target(target)
+					owner = base and parsed:callee(base)
 				end
 			end
-			local index = owner and FORMAT_ARGUMENT[owner .. "." .. field]
+			local index = field and owner and FORMAT_ARGUMENT[owner .. "." .. field]
 			-- The format of a method call is the receiver — `("%d"):format(1)` — and of a dotted
 			-- one it is the first argument.
-			local argument = index and parsed.nodes[node.args[index] or 0]
-			local from = argument and argument.kind == "string"
-				and cdef.textStart(text, argument.start, argument.stop)
-			---@cast from integer?
+			local argument = index and parsed:argAt(node, index)
+			local from = argument and parsed:kind(argument) == KIND.string
+				and cdef.textStart(text, parsed:start(argument), parsed:stop(argument))
 			-- Only where the literal reads as it was written: an escape inside it moves every offset
 			-- after it, and marking the wrong bytes is worse than marking none.
 			if from then
-				local plain = text:sub(from, argument.stop - 1) == argument.value
-				if plain then
-					for _, mark in ipairs(conversions(argument.value)) do
-						local first, last = from + mark.start - 1, from + mark.stop - 1
-						local sameLine = not text:find("\n", first, true)
-							or text:find("\n", first, true) > last
-						if sameLine and not map:rangeIsWritten(first, last) then
-							local at, stop = map:toOriginalRange(first, last)
-							spans[#spans + 1] = { from = at, to = stop, type = "regexp" }
+				local value = parsed:value(argument)
+				if type(value) == "string" then
+					local plain = text:sub(from, parsed:stop(argument) - 1) == value
+					if plain then
+						for _, mark in ipairs(conversions(value)) do
+							local first, last = from + mark.start - 1, from + mark.stop - 1
+							local newline = text:find("\n", first, true)
+							local sameLine = not newline or newline > last
+							if sameLine and not map:rangeIsWritten(first, last) then
+								local firstByte, stop = map:toOriginalRange(first, last)
+								spans[#spans + 1] = { from = firstByte, to = stop, type = "regexp" }
+							end
 						end
 					end
 				end

@@ -95,7 +95,6 @@ elseif args[1] == "format" then
 
 	---@param path string
 	---@param source string
-	---@return string
 	local function layout(path, source)
 		local dir = path:match("^(.*)/[^/]*$") or "."
 		local settings = editorconfig.forFile(dir, path)
@@ -241,12 +240,17 @@ if isCheck or #paths > 0 then
 		io.stderr:write("lye: no Lua files to check\n")
 		os.exit(1)
 	end
-	-- A check is a process that exits when it is done, where the collector's defaults are those of
-	-- one that runs on: it stops the world to walk a live set that is a document's tables and will
-	-- not be read again, several times per file. Collecting less often hands back about a tenth of
-	-- the run on a project this size, and the memory it costs goes away with the process. Set
-	-- before the batch is split, so the workers are given it too.
-	collectgarbage("setpause", 1200)
+	-- A check is a process that exits when it is done, and it allocates steadily: every unit leaves
+	-- a tree, its scopes and its facts for the collector to find later. Some collection has to
+	-- happen; the question is when. Waiting until the heap has grown twelvefold (what this run
+	-- used to do) leaves hundreds of megabytes of garbage standing at the safe points, and the
+	-- arena's full walks then mark and sweep all of it. The collector's default pace keeps the
+	-- heap near its live set, which measured both lower resident memory and a shorter run on this
+	-- project. A worker thread starts its own state at that same default.
+	collectgarbage("setpause", 200)
+	-- What an earlier build left here cannot be read by this one: drop it before this run adds to
+	-- the directory, so a cache is never more than one budget even when a check is interrupted.
+	cache.startupSweep()
 	local isOk = check.files(named, reporter)
 	report.summary(reporter, #named)
 	os.exit(isOk and 0 or 1)

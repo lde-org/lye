@@ -6,8 +6,12 @@
 
 local lexer = require("lye-lexer")
 local KIND = lexer.KIND
+local ast = require("lye-parser.ast")
+local NODE_KIND = ast.KIND
+local FLAG = ast.FLAG
 local doc = require("lye-doc")
 local types = require("lye-doc.type")
+local TYPE_KIND = types.KIND
 local memo = require("lye-analyzer.memo")
 local names = require("lye-analyzer.names")
 local targetName = names.targetName
@@ -37,22 +41,26 @@ end
 
 --- A type arithmetic cannot work on at all. `any`, an unresolved name and a class are not:
 --- whatever they hold may have a metamethod, which is what makes `cdata + 1` and a vector class
---- work, so nothing is claimed about them.
----@param type lye.doc.Type
+--- work, so nothing is claimed about them. A string value is an extern too, but it is a string
+--- rather than a name to resolve, so it is as non-numeric as a written string type.
+---@param type lye.Type
 local function isNeverNumeric(type)
-	if type.variant == "union" then
-		if #type.types == 0 then return false end
-		for _, member in ipairs(type.types) do
-			if not isNeverNumeric(member) then return false end
+	if types.stringValueOf(type) then return true end
+	local kind = type:kind()
+	if kind == TYPE_KIND.union then
+		local count = type:memberCount()
+		if count == 0 then return false end
+		for index = 1, count do
+			if not isNeverNumeric(type:memberAt(index)) then return false end
 		end
 		return true
 	end
-	return type.variant ~= "number" and type.variant ~= "any" and type.variant ~= "unknown"
-		and type.variant ~= "extern" and type.variant ~= "class"
+	return kind ~= TYPE_KIND.number and kind ~= TYPE_KIND.any and kind ~= TYPE_KIND.unknown
+		and kind ~= TYPE_KIND.extern and kind ~= TYPE_KIND.class
 end
 
 ---@param kind string?
----@param returns table<string, lye.doc.Type>?
+---@param returns table<string, lye.Type>?
 local function kindToType(kind, returns)
 	if kind == "string" then return types.STRING end
 	if kind == "number" then return types.NUMBER end
@@ -69,28 +77,49 @@ end
 --- Every assignment, as `name`, the offset it happened at, and the arena index of the value.
 --- The tree supplies all three, so nothing is recovered by scanning spans. A name past the last
 --- expression of the statement records which value of it the name takes.
----@param parsed lye.parser.Result
----@return { name: string, at: integer, valueIdx: integer, valuePosition: integer? }[]
-local function collectAssignments(parsed)
+--- The span and the anchor are kept beside those: a definition file types a global with a
+--- `---@type` above it, and reading that annotation is the same question a declaration asks.
+--- A compound assignment (`i += x`) also keeps the operator it names and its target, because the
+--- value the name receives is `i + x` rather than the right side alone.
+---@param tree lye.Tree
+---@return { name: string, at: integer, stop: integer, anchorIdx: integer?, valueIdx: integer, valuePosition: integer?, op: string?, targetIdx: integer? }[]
+local function collectAssignments(tree)
 	local found = {}
-	for _, node in ipairs(parsed.nodes) do
-		if node.kind == "assignment" and node.valueIdx then
-			local names = node.targets
-			if names then
-				for index, target in ipairs(names) do
-					local name = targetName(parsed, target)
+	for node = 1, tree:nodeCount() do
+		if tree:kind(node) == NODE_KIND.assignment then
+			local valueIdx = tree:valueIndex(node)
+			if valueIdx then
+				local at, stop = tree:start(node), tree:stop(node)
+				local anchor = tree:anchorIndex(node)
+				local op = tree:op(node)
+				---@type string?
+				local compoundOp
+				if op ~= nil and op ~= "=" then compoundOp = op end
+				local compoundTarget = compoundOp and tree:target(node) or nil
+				local targetCount = tree:targetCount(node)
+				if targetCount >= 0 then
+					local valueCount = tree:targetValueCount(node)
+					local positionCount = tree:targetPositionCount(node)
+					for index = 1, targetCount do
+						local target = tree:targetAt(node, index)
+						local name = targetName(tree, target)
+						if name then
+							found[#found + 1] = {
+								name = name, at = at, stop = stop, anchorIdx = anchor,
+								valueIdx = index <= valueCount and tree:targetValueAt(node, index) or valueIdx,
+								valuePosition = index <= positionCount and tree:targetPositionAt(node, index) or 1,
+								op = compoundOp, targetIdx = compoundTarget,
+							}
+						end
+					end
+				else
+					local name = targetName(tree, tree:target(node))
 					if name then
 						found[#found + 1] = {
-							name = name, at = node.start,
-							valueIdx = node.targetValues and node.targetValues[index] or node.valueIdx,
-							valuePosition = node.targetPositions and node.targetPositions[index] or 1,
+							name = name, at = at, stop = stop, anchorIdx = anchor, valueIdx = valueIdx,
+							op = compoundOp, targetIdx = compoundTarget,
 						}
 					end
-				end
-			else
-				local name = targetName(parsed, node.target)
-				if name then
-					found[#found + 1] = { name = name, at = node.start, valueIdx = node.valueIdx }
 				end
 			end
 		end
@@ -106,10 +135,33 @@ end
 --- something could disturb it, but a read written inside the disturbing call's own arguments is
 --- evaluated before that call runs, so the cut does not apply to it: `ipairs(shape.params)` is the
 --- very read the fact was gathered for.
+--- Whether a scope is the same as another or encloses it: a write in `outer` has happened for
+--- every read in `inner`, whatever the branches between them did.
+---@param outer lye.analyzer.Scope
+---@param inner lye.analyzer.Scope
+---@return boolean
+local function enclosesScope(outer, inner)
+	local at = inner
+	while at do
+		if at == outer then return true end
+		at = at.parent
+	end
+	return false
+end
+
 ---@param fact lye.analyzer.Narrowing
 ---@param offset integer
-local function factHolds(fact, offset)
+---@param scope lye.analyzer.Scope? the scope the read is written in
+local function factHolds(fact, offset, scope)
 	if offset < fact.start then return false end
+	-- A write the read's scope cannot follow did not happen on the way here: the two branches of
+	-- one `if` are never both entered, so a write in the clause the read is not in leaves the fact
+	-- alone. Any other pair of scopes may have run in sequence.
+	if scope and fact.disturbance and fact.disturbanceScope
+	and not enclosesScope(fact.disturbanceScope, scope)
+	and not enclosesScope(scope, fact.disturbanceScope) then
+		return offset <= (fact.holdStop or fact.stop)
+	end
 	if fact.disturbance and offset >= fact.disturbance and offset <= (fact.disturbanceStop or 0) then
 		return true
 	end
@@ -130,15 +182,14 @@ end
 --- The byte span a declaration's own annotations live in: the comment lines immediately above
 --- it, and nothing further back. Every line of a doc block is its own comment token, so the block
 --- is the run of comment tokens ending where the declaration begins.
----@param parsed lye.parser.Result
----@param declaration lye.parser.Declaration
+---@param tree lye.Tree
+---@param anchorIdx integer? the token the declaration's name was written at
 ---@return integer? start
 ---@return integer? stop
-local function annotationSpan(parsed, declaration)
-	local anchorIdx = declaration.anchorIdx
+local function annotationSpan(tree, anchorIdx)
 	if not anchorIdx then return nil end
 
-	local tokens, source = parsed.tokens.arena, parsed.source
+	local tokens, source = tree.tokens.arena, tree.source
 	local first, index = nil, anchorIdx - 1
 	while index >= 1 and tokens[index].kind == KIND.comment do
 		-- A blank line ends the block. Without this a doc block left behind by an edit attaches to
@@ -161,17 +212,16 @@ end
 --- The prose a declaration carries, as markdown, or nil when it carries none. The `---@` lines are
 --- left out: they are the signature, which a reader is shown separately, and a line of `---` is a
 --- paragraph break.
----@param parsed lye.parser.Result
----@param declaration lye.parser.Declaration
-local function documentationOf(parsed, declaration)
-	local anchorIdx = declaration.anchorIdx
+---@param tree lye.Tree
+---@param anchorIdx integer? the token the declaration's name was written at
+local function documentationOf(tree, anchorIdx)
 	if not anchorIdx then return nil end
 
 	-- The comment block is the run of comment tokens immediately above the statement, so it is
 	-- walked rather than searched: looking through every token in the file for the ones that fall
 	-- before the declaration made this cost the file size for each declaration in it.
-	local tokens, texts = parsed.tokens.arena, parsed.tokens.texts
-	local source = parsed.source
+	local tokens, texts = tree.tokens.arena, tree.tokens.texts
+	local source = tree.source
 	local lines = {}
 	local index, first = anchorIdx - 1, nil
 	while index >= 1 and tokens[index].kind == KIND.comment do
@@ -199,11 +249,11 @@ end
 --- is the other spelling of the same thing, and it says what *that* line's declaration is — reading it
 --- as the annotation above the next declaration typed `names` as a plain table and the next name as a
 --- list of strings.
----@param parsed lye.parser.Result
+---@param tree lye.Tree
 ---@param annotation lye.doc.Annotation
 ---@return boolean
-local function trailsCode(parsed, annotation)
-	local source = parsed.source
+local function trailsCode(tree, annotation)
+	local source = tree.source
 	if not source then return false end
 	-- Walked back to the newline rather than taken as a slice: copying the file up to every
 	-- annotation made analysing a 2331-line file four times slower.
@@ -218,25 +268,26 @@ local function trailsCode(parsed, annotation)
 end
 
 --- Whether the text between two offsets stays on one line.
----@param parsed lye.parser.Result
+---@param tree lye.Tree
 ---@param from integer
 ---@param to integer
-local function sameLine(parsed, from, to)
-	local source = parsed.source
+local function sameLine(tree, from, to)
+	local source = tree.source
 	return source == nil or not source:sub(from, to):find("\n", 1, true)
 end
 
 --- The `@param` and `@return` annotations of a declaration, in order. They are the ones in the
 --- block above it, so a `@param` written for one function is never read as another's.
----@param parsed lye.parser.Result
+---@param tree lye.Tree
 ---@param file lye.doc.File
----@param declaration lye.parser.Declaration
+---@param start integer the offset the declaration opens at
+---@param anchorIdx integer? the token the declaration's name was written at
 ---@return lye.doc.Annotation[] params
 ---@return lye.doc.Annotation? returns
 ---@return table<string, boolean> generics name to whether it stands for a sequence
 ---@return table<string, string> constraints what a generic name is limited to, by name
 ---@return lye.analyzer.Predicate[] predicates what the call narrows
-local function signatureOf(parsed, file, declaration)
+local function signatureOf(tree, file, start, anchorIdx)
 	local params, generics, constraints, predicates, overloads = {}, {}, {}, {}, {}
 	-- The markers that describe how the callable is used rather than what it takes or gives:
 	-- `---@deprecated` and `---@nodiscard` are about the call site, and `---@async` about what a
@@ -244,7 +295,7 @@ local function signatureOf(parsed, file, declaration)
 	local flags = {}
 	---@type lye.doc.Annotation[]
 	local returns = {}
-	local spanStart = annotationSpan(parsed, declaration)
+	local spanStart = annotationSpan(tree, anchorIdx)
 	if not spanStart then
 		return params, nil, generics, constraints, predicates, overloads, flags
 	end
@@ -254,7 +305,7 @@ local function signatureOf(parsed, file, declaration)
 	local low, high = 1, #annotations
 	while low <= high do
 		local mid = math.floor((low + high) / 2)
-		if annotations[mid].start < declaration.start then low = mid + 1 else high = mid - 1 end
+		if annotations[mid].start < start then low = mid + 1 else high = mid - 1 end
 	end
 
 	for index = high, 1, -1 do
@@ -333,23 +384,27 @@ local function signatureOf(parsed, file, declaration)
 	return params, returned, generics, constraints, predicates, overloads, flags
 end
 
---- A generic name is a type variable, not a name to look up: `---@generic T` says the function
---- works for any T, so a reader that has none to offer sees unknown rather than a mismatch
---- against `T` itself. A constrained name stands for what it is limited to, so an argument is
---- checked against that.
----@param generics table<string, boolean>?
+--- The resolver for a function that declares generics. Keeping the closure creation in its own
+--- function leaves `withGenerics` without a child prototype: a parent emits `UCLO` before every
+--- return, and the callers' traces aborted at the common no-generics return.
+---@param generics table<string, boolean>
 ---@param constraints table<string, string>?
----@param resolve fun(text: string): lye.doc.Type?
----@param preserve boolean? keep a generic as the type variable it is rather than as its limit,
---- for the signature a declaration itself carries: a caller binds its own copy of `T`, while a
---- call site with nothing to offer still checks against the constraint.
-local function withGenerics(generics, constraints, resolve, preserve)
-	if not generics or not next(generics) then return resolve end
+---@param resolve fun(text: string): lye.Type?
+---@param preserve boolean?
+local function genericResolver(generics, constraints, resolve, preserve)
 	return function(text)
 		-- Membership, not truth: a generic that is not variadic is recorded as `false`.
 		if generics[text] ~= nil then
-			if preserve then return types.extern(text) end
 			local constraint = constraints and constraints[text]
+			if preserve then
+				-- The variable stays itself so a call can bind it, but it carries what it was
+				-- limited to: `---@generic T: Entry` makes a `T` value an `Entry` where one is
+				-- taken, without giving up that the call may have bound a subtype.
+				local held = types.extern(text)
+				local bound = constraint and memo.parse(constraint, resolve)
+				if bound then held:setBound(bound) end
+				return held
+			end
 			local held = constraint and memo.parse(constraint, resolve)
 			if held then return held end
 			return types.UNKNOWN_TYPE
@@ -358,11 +413,26 @@ local function withGenerics(generics, constraints, resolve, preserve)
 	end
 end
 
+--- A generic name is a type variable, not a name to look up: `---@generic T` says the function
+--- works for any T, so a reader that has none to offer sees unknown rather than a mismatch
+--- against `T` itself. A constrained name stands for what it is limited to, so an argument is
+--- checked against that.
+---@param generics table<string, boolean>?
+---@param constraints table<string, string>?
+---@param resolve fun(text: string): lye.Type?
+---@param preserve boolean? keep a generic as the type variable it is rather than as its limit,
+--- for the signature a declaration itself carries: a caller binds its own copy of `T`, while a
+--- call site with nothing to offer still checks against the constraint.
+local function withGenerics(generics, constraints, resolve, preserve)
+	if not generics or not next(generics) then return resolve end
+	return genericResolver(generics, constraints, resolve, preserve)
+end
+
 --- The type a `@param` gives a parameter, matched by the name the annotation carries. An
 --- annotation that names nothing cannot be matched to one parameter over another.
 ---@param params lye.doc.Annotation[]?
 ---@param name string
----@param resolve fun(text: string): lye.doc.Type?
+---@param resolve fun(text: string): lye.Type?
 local function paramTypeOf(params, name, resolve)
 	if not params then return nil end
 	for _, annotation in ipairs(params) do
@@ -373,16 +443,18 @@ local function paramTypeOf(params, name, resolve)
 end
 
 --- How a call is written, for a message: `id`, `math.floor`, `Point.new`.
----@param parsed lye.parser.Result
----@param node lye.parser.Node
-local function callLabel(parsed, node)
-	if node.field then
-		local target = node.target and parsed.nodes[node.target]
-		return (target and callLabel(parsed, target) or "call") ..
-			(node.isMethod and ":" or ".") .. node.field
+---@param tree lye.Tree
+---@param node integer
+local function callLabel(tree, node)
+	local field = tree:field(node)
+	if field then
+		local target = tree:target(node)
+		return (target and callLabel(tree, target) or "call") ..
+			(tree:is(node, FLAG.METHOD) and ":" or ".") .. field
 	end
-	if node.target then return callLabel(parsed, parsed.nodes[node.target]) end
-	return node.callee or "call"
+	local target = tree:target(node)
+	if target then return callLabel(tree, target) end
+	return tree:callee(node) or "call"
 end
 
 local annotations = {}

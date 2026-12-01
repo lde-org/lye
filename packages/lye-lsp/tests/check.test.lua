@@ -7,14 +7,22 @@ observable contract is tested instead: the returned status and the process exit 
 ]]
 
 local test = require("lde-test")
+local ffi = require("ffi")
 local check = require("lye-lsp.check")
+local report = require("lye-lsp.report")
 local env = require("env")
+local fs = require("fs")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local INPUT = PACKAGE_DIR .. "/target/check-input.lua"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local INPUT = SCRATCH .. "/check-input.lua"
 local MAIN = PACKAGE_DIR .. "/src/main.lua"
-local CACHE = PACKAGE_DIR .. "/target/check-entries"
+local CACHE = SCRATCH .. "/check-entries"
+
+-- The checks this process runs itself keep their answers with the suite's, not in `./.lye`: that
+-- is the package directory, which cache.test.lua asserts a `--cache` run leaves untouched.
+require("lye-lsp.cache").setRoot(CACHE)
 
 ---@param source string
 local function writeInput(source)
@@ -44,7 +52,7 @@ end
 -- A check in a process of its own, which is the only way to tell what came from the cache from
 -- what this process still held: the counters are printed after `check.files`, and `seconds` is
 -- the CPU the check itself took, without the command line's startup.
-local PROBE = PACKAGE_DIR .. "/target/check-probe.lua"
+local PROBE = SCRATCH .. "/check-probe.lua"
 
 local function writeProbe()
 	local handle = assert(io.open(PROBE, "wb"))
@@ -66,7 +74,7 @@ end
 
 ---@param paths string[]
 ---@param cacheDir string|false
----@return table counters
+---@return table<string, string> counters
 local function probe(paths, cacheDir)
 	writeProbe()
 	local named = {}
@@ -80,7 +88,7 @@ local function probe(paths, cacheDir)
 		output = runWith(cacheDir, command)
 	end
 	local line = output:match("CHECK ([^\n]+)")
-	test.truthy(line, "the probe should report what it did: " .. output)
+	assert(line, "the probe should report what it did: " .. output)
 	local counters = {}
 	for key, value in line:gmatch("(%a+)=(%S+)") do counters[key] = value end
 	counters.output = output
@@ -91,7 +99,8 @@ end
 ---@param files table<string, string> by relative path
 local function writeTree(root, files)
 	local fs = require("fs")
-	os.execute("rm -rf " .. string.format("%q", root) .. " && mkdir -p " .. string.format("%q", root))
+	fs.rmdir(root)
+	fs.mkdirAll(root)
 	for path, source in pairs(files) do
 		---@cast path string
 		local dir = path:match("^(.*)/[^/]+$")
@@ -164,13 +173,223 @@ test.it("reports a require that names no module", function()
 	test.equal(check.files({ INPUT }), false)
 end)
 
+test.it("reads the platform target from lye.json", function()
+	-- The branch the target cannot run is not part of the program: its missing `require` is not a
+	-- fault, whether the gate is written directly or through a constant. `pcall` catches the
+	-- failure, so it is not a fault either — but using the value it gave is an `unknown` use. A
+	-- plain missing `require` stays the error it always was.
+	local dir = SCRATCH .. "/platform-target"
+	writeTree(dir, {
+		["lye.json"] = '{"target":{"os":"Windows"}}\n',
+		["active.lua"] = table.concat({
+			'if jit.os == "Windows" then\n',
+			'\treturn require("ffi")\n',
+			"else\n",
+			'\treturn require("no.such.module")\n',
+			"end\n",
+		}),
+		["alias.lua"] = table.concat({
+			'local isWindows = jit.os == "Windows"\n',
+			"if isWindows then\n",
+			'\treturn require("ffi")\n',
+			"else\n",
+			'\treturn require("no.such.module")\n',
+			"end\n",
+		}),
+		["guarded.lua"] = table.concat({
+			'local ok, mod = pcall(require, "no.such.module")\n',
+			"mod.run()\n",
+		}),
+		["closure.lua"] = table.concat({
+			'local ok, mod = pcall(function() return require("no.such.module") end)\n',
+			"if ok then mod.run() end\n",
+		}),
+		["plain.lua"] = 'return require("no.such.module")\n',
+	})
+
+	---@param path string
+	---@return boolean? isOk
+	---@return string messages
+	local function findings(path)
+		local collector = report.collect()
+		local isOk = check.files({ path }, collector)
+		local messages = {}
+		for _, entry in ipairs(collector.collect) do messages[#messages + 1] = entry.message end
+		return isOk, table.concat(messages, "\n")
+	end
+
+	local isActive, activeMessages = findings(dir .. "/active.lua")
+	test.equal(isActive, true, activeMessages)
+	local isAlias, aliasMessages = findings(dir .. "/alias.lua")
+	test.equal(isAlias, true, aliasMessages)
+
+	local isGuarded, guardedMessages = findings(dir .. "/guarded.lua")
+	test.equal(isGuarded, false, "using the guarded value is an unknown use")
+	test.truthy(guardedMessages:match("unknown"), guardedMessages)
+	test.equal(guardedMessages:match("is not found"), nil, guardedMessages)
+
+	local isClosure, closureMessages = findings(dir .. "/closure.lua")
+	test.equal(isClosure, false, "using the closure's value is an unknown use")
+	test.truthy(closureMessages:match("unknown"), closureMessages)
+	test.equal(closureMessages:match("is not found"), nil, closureMessages)
+
+	local isPlain, plainMessages = findings(dir .. "/plain.lua")
+	test.equal(isPlain, false, "a plain missing require is still an error")
+	test.truthy(plainMessages:match("is not found"), plainMessages)
+end)
+
+test.it("resolves only the require the platform expression's active arm names", function()
+	-- A `?:` or the `cond and a or b` idiom is a platform decision too: the arm this target cannot
+	-- pick is not part of the program, so its `require` is not resolved and not reported. The arm it
+	-- does pick is resolved as any other require.
+	local dir = SCRATCH .. "/platform-expression"
+	writeTree(dir, {
+		["ternary.lua"] = table.concat({
+			'local raw = jit.os == "Windows"\n',
+			'\t? require("no.windows")\n',
+			'\t: require("no.posix")\n',
+			"return raw\n",
+		}),
+		["conjunction.lua"] = 'local raw = jit.os == "Windows" and require("no.windows")'
+			.. ' or require("no.posix")\nreturn raw\n',
+	})
+
+	---@param path string
+	---@return string messages
+	local function findings(path)
+		local collector = report.collect()
+		check.files({ path }, collector)
+		local messages = {}
+		for _, entry in ipairs(collector.collect) do messages[#messages + 1] = entry.message end
+		return table.concat(messages, "\n")
+	end
+
+	for _, name in ipairs({ "ternary.lua", "conjunction.lua" }) do
+		local messages = findings(dir .. "/" .. name)
+		test.truthy(messages:find("`no.posix` is not found", 1, true), name .. ": " .. messages)
+		test.equal(messages:find("no.windows", 1, true), nil,
+			name .. " reports nothing from the arm this target cannot pick: " .. messages)
+	end
+end)
+
+test.it("gates a dependency behind the feature flag that names it", function()
+	-- A flag names a dependency alias lde installs only when the flag is on. The file may still
+	-- be in `target/` from another target's build; for this target the module is not there, and the
+	-- report says which flag would put it there rather than calling it a typo.
+	local dir = SCRATCH .. "/feature-dependency"
+	writeTree(dir, {
+		["lde.json"] = table.concat({
+			'{"name":"pkg","features":{',
+			'"windows":["winapi"],',
+			'"unix":["pkg.raw.posix"],',
+			'"windows2":["pkg.raw.windows"]}}\n',
+		}),
+		["src/use.lua"] = 'local winapi = require("winapi")\nreturn winapi\n',
+		["target/winapi.lua"] = "return {}\n",
+	})
+
+	---@param path string
+	---@return boolean? isOk
+	---@return string messages
+	local function findings(path)
+		local collector = report.collect()
+		local isOk = check.files({ path }, collector)
+		local messages = {}
+		for _, entry in ipairs(collector.collect) do messages[#messages + 1] = entry.message end
+		return isOk, table.concat(messages, "\n")
+	end
+
+	local isDisabled, disabledMessages = findings(dir .. "/src/use.lua")
+	test.equal(isDisabled, false, "the module is not there for this target")
+	test.truthy(disabledMessages:find('only available with feature "windows"', 1, true),
+		"the flag that would turn it on is named: " .. disabledMessages)
+	test.equal(disabledMessages:find("is not found", 1, true), nil,
+		"and it is not called a typo: " .. disabledMessages)
+
+	-- The same require, with the flag asked for in `lye.json`: the module the package installed
+	-- is what it resolves to, and the project checks.
+	fs.write(dir .. "/lye.json", '{"features":["windows"]}\n')
+	local isEnabled, enabledMessages = findings(dir .. "/src/use.lua")
+	test.equal(isEnabled, true, enabledMessages)
+end)
+
+test.it("reports nothing from a module no active flag claims", function()
+	-- `features.unix` claims `pkg.raw.posix` and `features.windows2` claims `pkg.raw.windows`.
+	-- Linux turns on `unix`, so the posix file is part of the program and its fault is reported;
+	-- the windows file is not shipped for this target, so nothing in it is reported at all.
+	local dir = SCRATCH .. "/feature-modules"
+	writeTree(dir, {
+		["lde.json"] = table.concat({
+			'{"name":"pkg","features":{',
+			'"unix":["pkg.raw.posix"],',
+			'"windows2":["pkg.raw.windows"]}}\n',
+		}),
+		["src/raw/posix.lua"] = 'local held = "text" + 1\nreturn held\n',
+		["src/raw/windows.lua"] = 'local broken = "text" + 1\nreturn broken\n',
+	})
+
+	local collector = report.collect()
+	local isOk = check.files({ dir .. "/src/raw/windows.lua", dir .. "/src/raw/posix.lua" },
+		collector)
+	local messages, fromWindows = {}, false
+	for _, entry in ipairs(collector.collect) do
+		messages[#messages + 1] = entry.message
+		if (entry.path or ""):match("windows%.lua$") then fromWindows = true end
+	end
+	test.equal(isOk, false, "the active module's fault fails the check")
+	test.truthy(table.concat(messages, "\n"):find("'%+' needs numbers"), table.concat(messages, "\n"))
+	test.equal(fromWindows, false, "an inactive module reports nothing")
+
+	-- Turning its flag on in `lye.json` makes the file part of the program, and its fault shows.
+	fs.write(dir .. "/lye.json", '{"features":["windows2"]}\n')
+	local again = report.collect()
+	test.equal(check.files({ dir .. "/src/raw/windows.lua" }, again), false,
+		"a flag in lye.json turns the module on")
+end)
+
+test.it("reads the Android target by lde's rule", function()
+	-- Android is Linux, but a package that knows an `android` flag chooses its Android modules
+	-- there. A package that only knows `linux` gets the Linux flag, because that is the kernel
+	-- the code runs on; neither gets a flag it never declared.
+	local dir = SCRATCH .. "/feature-android"
+	writeTree(dir, {
+		["lde.json"] = table.concat({
+			'{"name":"pkg","features":{',
+			'"linux":["pkg.raw.posix"],',
+			'"android":["pkg.raw.android"]}}\n',
+		}),
+		["lye.json"] = '{"target":{"os":"Android"}}\n',
+		["src/raw/posix.lua"] = 'local held = "text" + 1\nreturn held\n',
+		["src/raw/android.lua"] = 'local held = "text" + 1\nreturn held\n',
+	})
+
+	local collector = report.collect()
+	check.files({ dir .. "/src/raw/posix.lua", dir .. "/src/raw/android.lua" }, collector)
+	local reported = {}
+	for _, entry in ipairs(collector.collect) do
+		if entry.path then reported[entry.path:match("([^/]+)$")] = true end
+	end
+	test.truthy(reported["android.lua"], "the Android module is part of an Android build")
+	test.equal(reported["posix.lua"], nil, "the Linux-only module is not")
+
+	-- The same target, on a package that declares no `android` flag: lde gives it `linux`.
+	fs.write(dir .. "/lde.json", '{"name":"pkg","features":{"linux":["pkg.raw.posix"]}}\n')
+	local fallback = report.collect()
+	check.files({ dir .. "/src/raw/posix.lua" }, fallback)
+	local sawPosix = false
+	for _, entry in ipairs(fallback.collect) do
+		if (entry.path or ""):match("posix%.lua$") then sawPosix = true end
+	end
+	test.equal(sawPosix, true, "a package that only knows linux gets that flag on Android")
+end)
+
 test.it("rejects a file with a syntax error", function()
 	writeInput("local x = 1\nlocal = 2\n")
 	test.equal(check.file(INPUT), false)
 end)
 
 test.it("fails on a file it cannot read", function()
-	local isOk, err = check.file(PACKAGE_DIR .. "/target/does-not-exist.lua")
+	local isOk, err = check.file(SCRATCH .. "/does-not-exist.lua")
 	test.equal(isOk, nil, "a missing file must not be reported as clean")
 	test.truthy(err)
 end)
@@ -229,8 +448,8 @@ test.it("checks a file of a language a plugin reads, and reports it where it is 
 
 	local output = run("lde run " .. string.format("%q", MAIN) .. " --check " .. string.format("%q", faulty)
 	.. " 2>&1")
-	test.includes(output, "holding is declared as number but is assigned string",
-	"the fault the plugin's own line has: " .. output)
+	test.includes(output, "holding is declared as number but is assigned \"not a number\"",
+		"the fault the plugin's own line has: " .. output)
 	test.includes(output, "faulty.toy:1:", "reported on the first line of the file, where it was written")
 
 	-- The same file a second time, and the same file named the way a run in a directory names it:
@@ -242,7 +461,7 @@ test.it("checks a file of a language a plugin reads, and reports it where it is 
 
 	local relative = run("lde run " .. string.format("%q", MAIN)
 	.. " --check tests/fixtures/syntax/target/faulty.toy 2>&1")
-	test.includes(relative, "holding is declared as number but is assigned string",
+	test.includes(relative, "holding is declared as number but is assigned \"not a number\"",
 	"and a path relative to the run finds the plugin beside it: " .. relative)
 end)
 
@@ -251,45 +470,312 @@ test.it("finds the package of a file named relatively", function()
 	-- package above it that a walk over that spelling never reaches: the run's own directory is
 	-- where the walk has to end. What the package links into `target/` is only known once it is
 	-- found, so a file using it says so when it is not.
-	local dir = PACKAGE_DIR .. "/target"
-	local dep = io.open(dir .. "/relative-dep.lua", "wb")
-	dep:write("---@class RelativeDep\n---@field amount integer\nreturn {}\n")
-	dep:close()
-	writeInput("---@param d RelativeDep\nlocal function f(d)\n\treturn d.amount\nend\n"
-	.. "f({ amount = 1 })\n")
+	local root = SCRATCH .. "/relative-package"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/src")
+	fs.mkdirAll(root .. "/target")
+	fs.write(root .. "/lde.json", '{ "name": "relative-package", "version": "0.1.0" }\n')
+	fs.write(root .. "/target/relative-dep.lua",
+		"---@class RelativeDep\n---@field amount integer\nreturn {}\n")
+	fs.write(root .. "/src/input.lua",
+		"---@param d RelativeDep\nlocal function f(d)\n\treturn d.amount\nend\n"
+		.. "f({ amount = 1 })\n")
 
 	local previous = env.cwd()
-	env.chdir(PACKAGE_DIR)
-	local isOk = check.file("target/check-input.lua")
+	env.chdir(root)
+	local isOk = check.file("src/input.lua")
 	env.chdir(previous)
 	test.equal(isOk, true, "the package's own link answers for a relatively named file")
+end)
+
+test.it("reads a written method result across two definition files", function()
+	-- The class is declared in one linked file and the method in another; the class's file has
+	-- no table for the method's owner, so the method is attached to the class by its name. Its
+	-- written `---@return integer?` is the summary — the body returns nil on one path and an
+	-- integer on another, and a guess from that would be nil.
+	local root = SCRATCH .. "/cross-method"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/src")
+	fs.mkdirAll(root .. "/target/dep")
+	fs.write(root .. "/lde.json", '{ "name": "cross-method", "version": "0.1.0" }\n')
+	fs.write(root .. "/target/dep/model.lua", table.concat({
+		"---@class dep.Model\n",
+		"local Model = {}\n",
+		"return Model\n",
+	}, ""))
+	fs.write(root .. "/target/dep/methods.lua", table.concat({
+		"---@param id integer\n",
+		"---@return integer?\n",
+		"function Model:value(id)\n",
+		"\tif id == 0 then return nil end\n",
+		"\treturn id\n",
+		"end\n",
+	}, ""))
+	fs.write(root .. "/src/use.lua", table.concat({
+		"---@param m dep.Model\n",
+		"local function f(m)\n",
+		"\tlocal n = m:value(1)\n",
+		"\tif n == nil then return 0 end\n",
+		"\treturn #string.rep(\"x\", n)\n",
+		"end\n",
+		"return f\n",
+	}, ""))
+	test.equal(check.file(root .. "/src/use.lua"), true,
+		"the written result is the method's contract across the two files")
+end)
+
+test.it("merges a batch class with the class another package links", function()
+	-- A package that writes only the `lua.State` surface it uses declares the same class name a
+	-- dependency's full file does. That batch declaration must not replace the linked class for
+	-- a package that links the full one: the stub's fields win, the link's fill the rest.
+	local root = SCRATCH .. "/batch-classes"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/stub/src")
+	fs.mkdirAll(root .. "/user/src")
+	fs.mkdirAll(root .. "/user/target")
+	local full = table.concat({
+		"---@class lua.State\n",
+		"---@field L number?\n",
+		"local State = {}\n",
+		"function State:heapSnapshot(opts) end\n",
+		"return State\n",
+	}, "")
+	fs.write(root .. "/stub/lde.json", '{ "name": "stub", "version": "0.1.0" }\n')
+	fs.write(root .. "/stub/src/build.lua", table.concat({
+		"---@class lua.State\n",
+		"---@field load fun(self: lua.State, code: string): lua.Chunk\n",
+		"---@class lua.Chunk\n",
+		"---@field call fun(self: lua.Chunk, ...: any): any\n",
+		"local X = {}\n",
+		"return X\n",
+	}, ""))
+	fs.write(root .. "/user/lde.json", '{ "name": "user", "version": "0.1.0" }\n')
+	fs.write(root .. "/user/target/lua-sys.lua", full)
+	fs.write(root .. "/user/src/heap.lua", table.concat({
+		"---@param state lua.State\n",
+		"local function f(state)\n",
+		"\tlocal L = state.L\n",
+		"\tlocal ok = pcall(state.heapSnapshot, state)\n",
+		"\treturn L, ok\n",
+		"end\n",
+		"return f\n",
+	}, ""))
+	local isOk = check.files({ root .. "/stub/src/build.lua", root .. "/user/src/heap.lua" })
+	test.equal(isOk, true, "the linked class keeps its fields beside the batch's declaration")
+end)
+
+test.it("passes one class through a module's target copy", function()
+	-- The same file is read twice: once as the batch's `src/app.lua` and once as the module
+	-- `require("app")` finds in `target/`. The event class its method takes and the class the
+	-- caller writes must be one identity even when the two reads built separate handles.
+	local root = SCRATCH .. "/module-class-identity"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/src")
+	fs.mkdirAll(root .. "/target")
+	fs.write(root .. "/lde.json", '{ "name": "identity", "version": "0.1.0" }\n')
+	local app = table.concat({
+		'---@class wonderland.App\n',
+		'local App = {}\n',
+		'---@param event winit.Event\n',
+		'function App:dispatch(event) end\n',
+		'return App\n',
+	}, "")
+	fs.write(root .. "/src/app.lua", app)
+	fs.write(root .. "/target/app.lua", app)
+	fs.write(root .. "/target/winit.lua", table.concat({
+		'---@class winit.Event\n',
+		'---@field name string\n',
+		'return {}\n',
+	}, ""))
+	fs.write(root .. "/src/use.lua", table.concat({
+		'local app = require("app")\n',
+		'---@type winit.Event\n',
+		'local e = { name = "aboutToWait" }\n',
+		'app:dispatch(e)\n',
+		'return app\n',
+	}, ""))
+	local collector = report.collect()
+	local isOk = check.files({ root .. "/src/app.lua", root .. "/src/use.lua" }, collector)
+	local messages = {}
+	for _, entry in ipairs(collector.collect) do messages[#messages + 1] = entry.message end
+	test.equal(isOk, true, table.concat(messages, "\n"))
+end)
+
+test.it("reads a package's linked class whatever another package declares", function()
+	-- A stub class in one package of the batch must not answer for a package that links the full
+	-- one: the method's result and the class it uses have to come from the reading package's own
+	-- `target/`, exactly as when the file is checked alone.
+	local root = SCRATCH .. "/batch-methods"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/stub/src")
+	fs.mkdirAll(root .. "/user/src")
+	fs.mkdirAll(root .. "/user/target")
+	fs.write(root .. "/stub/lde.json", '{ "name": "stub", "version": "0.1.0" }\n')
+	fs.write(root .. "/stub/src/stub.lua", table.concat({
+		"---@class lua.Chunk\n",
+		"---@field pcall fun(self: lua.Chunk, ...: any): unknown\n",
+		"---@class lua.State\n",
+		"---@field pcall fun(self: lua.State): unknown\n",
+		"local Model = {}\n",
+		"return Model\n",
+	}, ""))
+	fs.write(root .. "/user/lde.json", '{ "name": "user", "version": "0.1.0" }\n')
+	fs.write(root .. "/user/target/lua-sys.lua", table.concat({
+		"---@class lua.ValueType\n",
+		"---@field get fun(self: lua.ValueType, key: string): any\n",
+		"---@class lua.Chunk\n",
+		"local Chunk = {}\n",
+		"---@return lua.ValueType\n",
+		"function Chunk:pcall(...) end\n",
+		"---@class lua.State\n",
+		"---@field L number?\n",
+		"local State = {}\n",
+		"return State\n",
+	}, ""))
+	fs.write(root .. "/user/src/use.lua", table.concat({
+		"---@param chunk lua.Chunk\n",
+		"local function f(chunk)\n",
+		"\tlocal value = chunk:pcall()\n",
+		"\treturn value:get(\"x\")\n",
+		"end\n",
+		"return f\n",
+	}, ""))
+	-- The batch goes first: its analysis of the user file is the one that must be right, and a
+	-- later single-file read is allowed to reuse it.
+	local batched = check.files({ root .. "/stub/src/stub.lua", root .. "/user/src/use.lua" })
+	test.equal(batched, true, "another package's stub in the batch does not answer for the user file")
+	local alone = check.files({ root .. "/user/src/use.lua" })
+	test.equal(alone, true, "the linked class answers when the file is checked alone")
+end)
+
+test.it("matches a dependency class parameter written on a batch root's method", function()
+	-- The method lives in a file this run checks, but its parameter names a class the package's
+	-- `target/` links. The summary has to resolve that name against the declaring package's links;
+	-- an unresolved extern refuses the record literal that is exactly the class.
+	local root = SCRATCH .. "/cross-param"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/target/treble")
+	fs.write(root .. "/lde.json", '{ "name": "cross-param", "version": "0.1.0" }\n')
+	fs.write(root .. "/target/treble/audio.lua", table.concat({
+		"---@class treble.audio.Inspect\n",
+		"---@field format string\n",
+		"---@field sampleRate integer\n",
+		"---@field channels integer\n",
+		"---@field hasPicture boolean\n",
+		"---@field duration number\n",
+		"local Inspect = {}\n",
+		"return Inspect\n",
+	}, ""))
+	fs.write(root .. "/a.lua", table.concat({
+		"---@class probe.Holder\n",
+		"local H = {}\n",
+		"---@param info treble.audio.Inspect\n",
+		"function H:take(info) return info end\n",
+		"return H\n",
+	}, ""))
+	fs.write(root .. "/b.lua", table.concat({
+		"---@param h probe.Holder\n",
+		"local function use(h)\n",
+		"\th:take({ format = \"FLAC\", sampleRate = 44100, channels = 2, hasPicture = false, duration = 100 })\n",
+		"end\n",
+		"return use\n",
+	}, ""))
+	test.equal(check.files({ root .. "/a.lua", root .. "/b.lua" }), true,
+		"the linked class is the parameter's type")
+end)
+
+test.it("keeps the fields a value grew when an intersection cast augments it", function()
+	-- `---@cast a a & b` written beside a declaration adds b to the value. The class's own `f`
+	-- was learned from `a.f = C.f` on the module table, not written as `---@field`, so the cast's
+	-- `a` (the declaration alone) must not replace the value and lose it.
+	local root = SCRATCH .. "/cross-cast"
+	fs.rmdir(root)
+	fs.mkdirAll(root)
+	fs.write(root .. "/defs.lua", table.concat({
+		"---@class b\n",
+		"---@field z number\n",
+		"return {}\n",
+	}, ""))
+	fs.write(root .. "/a.lua", table.concat({
+		"---@class a\n",
+		"local a = {}\n",
+		"local C = {}\n",
+		"---@type table<string, function>\n",
+		"C = { f = function(x) end }\n",
+		"a.f = C.f\n",
+		"function a.h(x) end\n",
+		"return a\n",
+	}, ""))
+	fs.write(root .. "/main.lua", table.concat({
+		"local a = require(\"a\") ---@cast a a & b\n",
+		"a.f(1)\n",
+		"a.h(1)\n",
+	}, ""))
+	test.equal(check.files({ root .. "/main.lua", root .. "/a.lua", root .. "/defs.lua" }), true,
+		"the augmented value keeps its learned field")
+end)
+
+test.it("resolves the harness lde test preloads as lde-test", function()
+	-- `lde test` puts its harness in `package.preload`; the package does not list it as a
+	-- dependency and has no `target/` link for it. The checker reads it from the lde
+	-- installation (LDE_HOME here, ~/.lde normally).
+	local root = SCRATCH .. "/lde-test-home"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/git/lde-test-current/packages/lde-test/src")
+	fs.mkdirAll(root .. "/project/tests")
+	fs.write(root .. "/git/lde-test-current/packages/lde-test/src/init.lua", table.concat({
+		"---@class lde.test\n",
+		"---@field it fun(name: string, fn: fun())\n",
+		"---@field truthy fun(value: unknown, msg?: string)\n",
+		"local test = {}\n",
+		"return test\n",
+	}, ""))
+	fs.write(root .. "/project/lde.json", '{ "name": "project", "version": "0.1.0" }\n')
+	fs.write(root .. "/project/tests/x.test.lua", table.concat({
+		'local test = require("lde-test")\n',
+		'return test.it("works", function() test.truthy(true) end)\n',
+	}, ""))
+	pcall(ffi.cdef, "int setenv(const char*, const char*, int); int unsetenv(const char*);")
+	local saved = os.getenv("LDE_HOME")
+	ffi.C.setenv("LDE_HOME", root, 1)
+	local isOk = check.files({ root .. "/project/tests/x.test.lua" })
+	if saved then
+		ffi.C.setenv("LDE_HOME", saved, 1)
+	else
+		ffi.C.unsetenv("LDE_HOME")
+	end
+	test.equal(isOk, true, "the harness is found where lde keeps it")
 end)
 
 test.it("reads a fixed array against a method that takes one of unknown length", function()
 	-- `ffi.array<T>` is a length this file does not know, not a different class: a fixed
 	-- `ffi.array<T, 16>` fits it. The method signature comes from the package's linked module.
-	local dep = assert(io.open(PACKAGE_DIR .. "/target/ffi-dep.lua", "wb"))
-	dep:write(table.concat({
+	local root = SCRATCH .. "/ffi-package"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/src")
+	fs.mkdirAll(root .. "/target")
+	fs.write(root .. "/lde.json", '{ "name": "ffi-package", "version": "0.1.0" }\n')
+	fs.write(root .. "/target/ffi-dep.lua", table.concat({
 		"---@class FfiDep\n",
 		"local FfiDep = {}\n",
 		"---@type fun(self: FfiDep, pixels: ffi.array<ffi.uint8_t>): number\n",
 		"function FfiDep:take(pixels) return pixels[0] end\n",
 		"return FfiDep\n",
 	}))
-	dep:close()
-	writeInput(table.concat({
+	fs.write(root .. "/src/input.lua", table.concat({
 		'local ffi = require("ffi")\n',
 		'local dep = require("ffi-dep")\n',
 		'dep:take(ffi.new("uint8_t[16]"))\n',
 	}))
-	test.equal(check.file(INPUT), true)
+	test.equal(check.file(root .. "/src/input.lua"), true)
 end)
 
 test.it("writes a configuration where there is none, and never over one", function()
 	-- A workspace says what it wants in a file beside it: `lye init` writes the shape of that file
 	-- and nothing else, since what goes in it is the workspace's own answer.
-	local dir = PACKAGE_DIR .. "/target/init-fixture"
-	os.execute("rm -rf " .. string.format("%q", dir) .. " && mkdir -p " .. string.format("%q", dir))
+	local dir = SCRATCH .. "/init-fixture"
+	fs.rmdir(dir)
+	fs.mkdirAll(dir)
 	local command = "lde run " .. string.format("%q", MAIN) .. " init " .. string.format("%q", dir)
 
 	local first = run(command .. " 2>&1")
@@ -402,7 +888,7 @@ test.it("checks a batch across processes the way one process does", function()
 	-- circle, and one that requires a copy of the other through its own `target/`, which is what a
 	-- dependency looks like and where the two reads meet.
 	local fs = require("fs")
-	local root = PACKAGE_DIR .. "/target/batch-fixture"
+	local root = SCRATCH .. "/batch-fixture"
 	local manifest = '{\n\t"name": "%s",\n\t"version": "0.1.0"\n}\n'
 	local mainSource = table.concat({
 		'local ring = require("ring")\n',
@@ -480,9 +966,9 @@ test.it("reads an unchanged tree back without analysing it", function()
 	-- A warm check is the cache's whole point: every file's findings are reported as they were
 	-- found, and no analysis runs at all. `seconds` is the check's own CPU time, so the command
 	-- line's startup — the same in both runs — does not decide the comparison.
-	local root = PACKAGE_DIR .. "/target/warm-fixture"
-	local cacheDir = PACKAGE_DIR .. "/target/warm-entries"
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local root = SCRATCH .. "/warm-fixture"
+	local cacheDir = SCRATCH .. "/warm-entries"
+	fs.rmdir(cacheDir)
 	local files = {}
 	for index = 1, 16 do
 		files[string.format("src/file%02d.lua", index)] = table.concat({
@@ -510,7 +996,9 @@ test.it("reads an unchanged tree back without analysing it", function()
 	local warm = probe(named, cacheDir)
 	test.equal(warm.analyses, "0", "a warm run analyses nothing: " .. warm.output)
 	test.equal(warm.ok, "true", "and finds what the cold run found: " .. warm.output)
-	test.truthy(tonumber(warm.seconds) < tonumber(cold.seconds),
+	local warmSeconds = assert(tonumber(warm.seconds), "the warm run reports its seconds")
+	local coldSeconds = assert(tonumber(cold.seconds), "the cold run reports its seconds")
+	test.truthy(warmSeconds < coldSeconds,
 	"and takes less CPU than the cold run: " .. warm.seconds .. " vs " .. cold.seconds)
 end)
 
@@ -518,9 +1006,9 @@ test.it("re-checks only the files whose text changed", function()
 	-- A file whose findings were kept is reported from the entry; the one that changed is read
 	-- again. The fixture is one package of three independent files, so the reachable slice of a
 	-- change is the file itself.
-	local root = PACKAGE_DIR .. "/target/slice-fixture"
-	local cacheDir = PACKAGE_DIR .. "/target/slice-entries"
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local root = SCRATCH .. "/slice-fixture"
+	local cacheDir = SCRATCH .. "/slice-entries"
+	fs.rmdir(cacheDir)
 	local files = {
 		["lde.json"] = '{ "name": "slice-fixture", "version": "0.1.0" }\n',
 		["src/a.lua"] = "local a = 1\nreturn a\n",
@@ -592,9 +1080,9 @@ test.it("reads the batch's annotations from the declaration index instead of par
 	-- in another. That comment-lex is what the persisted index already holds: a record whose hash
 	-- is the text read here answers for the file, and only a file the index does not describe is
 	-- parsed. The fixture has an annotation type error, whose span has to survive the round trip.
-	local root = absolutePath(PACKAGE_DIR .. "/target/index-annotations-fixture")
-	local cacheDir = absolutePath(PACKAGE_DIR .. "/target/index-annotations-entries")
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local root = absolutePath(SCRATCH .. "/index-annotations-fixture")
+	local cacheDir = absolutePath(SCRATCH .. "/index-annotations-entries")
+	fs.rmdir(cacheDir)
 	local files = indexFixture(root, "index-annotations-fixture")
 	local named = luaPaths(root, files)
 	test.equal(buildIndex(root, cacheDir), true, "the earlier run wrote an index entry")
@@ -612,9 +1100,9 @@ test.it("reads the batch's annotations from the declaration index instead of par
 end)
 
 test.it("parses only the file whose text the index does not hold", function()
-	local root = absolutePath(PACKAGE_DIR .. "/target/index-changed-fixture")
-	local cacheDir = absolutePath(PACKAGE_DIR .. "/target/index-changed-entries")
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local root = absolutePath(SCRATCH .. "/index-changed-fixture")
+	local cacheDir = absolutePath(SCRATCH .. "/index-changed-entries")
+	fs.rmdir(cacheDir)
 	local files = indexFixture(root, "index-changed-fixture")
 	local named = luaPaths(root, files)
 	test.equal(buildIndex(root, cacheDir), true, "the earlier run wrote an index entry")
@@ -636,9 +1124,9 @@ test.it("parses only the file whose text the index does not hold", function()
 end)
 
 test.it("an index that cannot be read is parsed as it always was", function()
-	local root = absolutePath(PACKAGE_DIR .. "/target/index-corrupt-fixture")
-	local cacheDir = absolutePath(PACKAGE_DIR .. "/target/index-corrupt-entries")
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local root = absolutePath(SCRATCH .. "/index-corrupt-fixture")
+	local cacheDir = absolutePath(SCRATCH .. "/index-corrupt-entries")
+	fs.rmdir(cacheDir)
 	local files = indexFixture(root, "index-corrupt-fixture")
 	local named = luaPaths(root, files)
 	test.equal(buildIndex(root, cacheDir), true, "the earlier run wrote an index entry")
@@ -663,7 +1151,7 @@ test.it("reads a plugin's types across files", function()
 	-- A type a plugin contributes belongs to the workspace, exactly like a `---@class` written in
 	-- the source. `Foo` is declared by one file's cdef and named by another file's annotation; the
 	-- second file never requires the first and has no cdef of its own.
-	local root = PACKAGE_DIR .. "/target/plugin-types-fixture"
+	local root = SCRATCH .. "/plugin-types-fixture"
 	writeTree(root, {
 		["lde.json"] = '{ "name": "plugin-types-fixture", "version": "0.1.0" }\n',
 		["src/declares.lua"] = table.concat({
@@ -687,7 +1175,7 @@ test.it("reads a method another checked file declares", function()
 	-- `function Thing:double` is part of the class for a reader in another file: an annotation at
 	-- the top of a batch carries the fields written as `---@field`, not the methods, and a check
 	-- that read only those refused a call the file makes.
-	local root = PACKAGE_DIR .. "/target/batch-methods-fixture"
+	local root = SCRATCH .. "/batch-methods-fixture"
 	writeTree(root, {
 		["lde.json"] = '{ "name": "batch-methods-fixture", "version": "0.1.0" }\n',
 		["src/declares.lua"] = table.concat({
@@ -708,6 +1196,284 @@ test.it("reads a method another checked file declares", function()
 	local output = run(command .. " 2>&1")
 	test.includes(output, "nothing to report", "the method is the class's: " .. output)
 	test.falsy(output:find("is not a field", 1, true), "and is not missing: " .. output)
+end)
+
+test.it("summarises an unannotated method's result through self for another file", function()
+	-- `function Thing:getDependencies() return self.deps end` writes no `---@return`, so the
+	-- declaration index is all another file reads. `self` there is the class, and the field is the
+	-- one `---@field` declares: a reader iterating its keys gets strings, not unknown. The dot and
+	-- assignment spellings of a method are the same method.
+	local root = SCRATCH .. "/batch-self-returns-fixture"
+	writeTree(root, {
+		["lde.json"] = '{ "name": "batch-self-returns-fixture", "version": "0.1.0" }\n',
+		["src/declares.lua"] = table.concat({
+			"---@class Thing\n",
+			"---@field deps table<string, boolean>\n",
+			"local Thing = {}\n",
+			"function Thing:getDependencies()\n",
+			"\treturn self.deps\n",
+			"end\n",
+			"function Thing.getExplicit(self)\n",
+			"\treturn self.deps\n",
+			"end\n",
+			"Thing.getAssigned = function(self)\n",
+			"\treturn self.deps\n",
+			"end\n",
+			"return Thing\n",
+		}),
+		["src/uses.lua"] = table.concat({
+			"---@param t Thing\n",
+			"local function uses(t)\n",
+			"\tfor alias in pairs(t:getDependencies()) do print(alias:upper()) end\n",
+			"\tfor alias in pairs(t.getExplicit(t)) do print(alias:upper()) end\n",
+			"\tfor alias in pairs(t.getAssigned(t)) do print(alias:upper()) end\n",
+			"\tfor alias in pairs(t:getAssigned()) do print(alias:upper()) end\n",
+			"end\n",
+			"return uses\n",
+		}),
+	})
+	local command = string.format("LYE_CACHE=off lde run %q -- check %q", MAIN, root .. "/src")
+	local output = run(command .. " 2>&1")
+	test.includes(output, "nothing to report", "the method's self is the class: " .. output)
+	test.falsy(output:find("unknown type", 1, true), "and its field is not unknown: " .. output)
+	test.falsy(output:find("may be nil", 1, true), "and an assigned method is always there: " .. output)
+end)
+
+test.it("summarises a method result handed back by a written local helper", function()
+	-- `function Thing:getDependencies() return merged(self, self.deps) end` returns no field
+	-- directly: the type a reader in another file gets is the helper's written `---@return`.
+	-- This is the shape lde's own package methods use.
+	local root = SCRATCH .. "/batch-helper-return-fixture"
+	writeTree(root, {
+		["lde.json"] = '{ "name": "batch-helper-return-fixture", "version": "0.1.0" }\n',
+		["src/declares.lua"] = table.concat({
+			"---@class Thing\n",
+			"---@field deps table<string, boolean>\n",
+			"local Thing = {}\n",
+			"---@param self Thing\n",
+			"---@param deps table<string, boolean>\n",
+			"---@return table<string, boolean>\n",
+			"local function merged(self, deps)\n",
+			"\tif self then return deps end\n",
+			"\treturn {}\n",
+			"end\n",
+			"function Thing:getDependencies()\n",
+			"\treturn merged(self, self.deps)\n",
+			"end\n",
+			"Thing.getAssigned = function(self)\n",
+			"\treturn merged(self, self.deps)\n",
+			"end\n",
+			"return Thing\n",
+		}),
+		["src/uses.lua"] = table.concat({
+			"---@param t Thing\n",
+			"local function uses(t)\n",
+			"\tfor alias in pairs(t:getDependencies()) do print(alias:upper()) end\n",
+			"\tfor alias in pairs(t.getAssigned(t)) do print(alias:upper()) end\n",
+			"end\n",
+			"return uses\n",
+		}),
+	})
+	local command = string.format("LYE_CACHE=off lde run %q -- check %q", MAIN, root .. "/src")
+	local output = run(command .. " 2>&1")
+	test.includes(output, "nothing to report", "the helper's written result is the method's: " .. output)
+	test.falsy(output:find("unknown type", 1, true), "and is not unknown: " .. output)
+end)
+
+test.it("reads another module's whole result list outside an lde package", function()
+	-- A project with a `lye.json` and no `lde.json` is still a project: `require` resolves its
+	-- sibling files, and the result list a module's functions declare or infer travels with it.
+	-- Every position is read, not only the first: `local ok, err = lib.f()` makes `err` the
+	-- declared `string?`, and a value inferred from the body is the body's type.
+	local root = SCRATCH .. "/result-list-fixture"
+	writeTree(root, {
+		["lye.json"] = '{ "requirePaths": ["?.lua"] }\n',
+		["lib.lua"] = table.concat({
+			"local lib = {}\n",
+			"---@return boolean\n",
+			"---@return string? err\n",
+			"function lib.a() return true end\n",
+			"function lib.b()\n",
+			"\tif math.random() > 1 then return true end\n",
+			"\treturn false, \"x\"\n",
+			"end\n",
+			"return lib\n",
+		}),
+		["lib2.lua"] = table.concat({
+			"local function c()\n",
+			"\tif math.random() > 1 then return true end\n",
+			"\treturn 1, \"y\"\n",
+			"end\n",
+			"return { c = c }\n",
+		}),
+		["use.lua"] = table.concat({
+			"local lib = require(\"lib\")\n",
+			"local mod = require(\"lib2\")\n",
+			"local ok, err = lib.a()\n",
+			"local okb, errb = lib.b()\n",
+			"local okc, errc = mod.c()\n",
+			"---@param n number\n",
+			"local function num(n) return n end\n",
+			"---@param s string?\n",
+			"local function take(s) return s end\n",
+			"take(err)\n",
+			"take(errb)\n",
+			"take(errc)\n",
+			"num(ok)\n",
+			"num(okb)\n",
+			"num(okc)\n",
+			"return { num = num, take = take }\n",
+		}),
+	})
+	local command = string.format("LYE_CACHE=off lde run %q -- check %q", MAIN, root)
+	local output = run(command .. " 2>&1")
+	test.includes(output, "num expects number, got boolean", "the declared first result: " .. output)
+	test.includes(output, "num expects number, got false|true", "the inferred first result: " .. output)
+	test.includes(output, "num expects number, got 1|true", "an exported local function's first result: " .. output)
+	test.falsy(output:find("got unknown", 1, true), "no result position is unknown: " .. output)
+	test.falsy(output:find("take expects", 1, true), "every second result is a string: " .. output)
+end)
+
+test.it("reads a field another checked file writes by assignment", function()
+	-- `Thing.Config = { loud = false }` and `self.features = flags` are how a Lua class gets its
+	-- data fields. The batch's annotations carry what the file declares, and a reader in another
+	-- file has to find those fields there too, typed by the value the write stores.
+	local root = SCRATCH .. "/batch-fields-fixture"
+	writeTree(root, {
+		["lde.json"] = '{ "name": "batch-fields-fixture", "version": "0.1.0" }\n',
+		["src/declares.lua"] = table.concat({
+			"---@class Thing\n",
+			"---@field n number\n",
+			"local Thing = {}\n",
+			"Thing.Config = { loud = false }\n",
+			"Thing.version = \"1.0\"\n",
+			"---@param flags string[]\n",
+			"function Thing:setFeatures(flags) self.features = flags end\n",
+			"return Thing\n",
+		}),
+		["src/uses.lua"] = table.concat({
+			"---@param t Thing\n",
+			"local function uses(t)\n",
+			"\tlocal config = t.Config\n",
+			"\tlocal version = t.version\n",
+			"\tlocal features = t.features\n",
+			"\treturn config, version, features, t.n\n",
+			"end\n",
+			"return uses\n",
+		}),
+	})
+	local command = string.format("LYE_CACHE=off lde run %q -- check %q", MAIN, root .. "/src")
+	local output = run(command .. " 2>&1")
+	test.includes(output, "nothing to report", "the written fields are the class's: " .. output)
+	test.falsy(output:find("is not a field", 1, true), "and are not missing: " .. output)
+end)
+
+test.it("checks a method another file declares with its receiver written out", function()
+	-- `---@param self Thing` above `function Thing:open(params)` names the receiver the colon already
+	-- supplies. Read as a parameter too, it pushed every argument one position over: a correct call
+	-- from another file was refused, and a wrong one was checked against the receiver's type.
+	local root = SCRATCH .. "/batch-receiver-fixture"
+	writeTree(root, {
+		["lde.json"] = '{ "name": "batch-receiver-fixture", "version": "0.1.0" }\n',
+		["src/declares.lua"] = table.concat({
+			"---@class Thing\n",
+			"---@field n number\n",
+			"local Thing = {}\n",
+			"---@param self Thing\n",
+			"---@param params { uri: string }\n",
+			"function Thing:open(params) return params.uri end\n",
+			"return Thing\n",
+		}),
+		["src/uses.lua"] = table.concat({
+			"---@param t Thing\n",
+			"local function uses(t)\n",
+			"\tt:open({ uri = \"a\" })\n",
+			"\treturn t:open(5)\n",
+			"end\n",
+			"return uses\n",
+		}),
+	})
+	local command = string.format("LYE_CACHE=off lde run %q -- check %q", MAIN, root .. "/src")
+	local output = run(command .. " 2>&1")
+	test.includes(output, "uses.lua:4:", "only the wrong call is reported: " .. output)
+	test.includes(output, "t:open expects { uri: string }, got 5", "against the parameter it names: " .. output)
+	test.includes(output, "1 error", "and the right call is not: " .. output)
+end)
+
+test.it("narrows a value a predicate another file exports proves", function()
+	-- A predicate travels with the callable a module exports. The facts it proves must reach a
+	-- name initialised from the narrowed read and the receiver of a method call, both of which a
+	-- one-file check sees only after the module's interface exists.
+	local dir = SCRATCH .. "/predicate-project"
+	fs.rmdir(dir)
+	fs.mkdirAll(dir)
+	---@param name string
+	---@param text string
+	local function write(name, text)
+		local handle = assert(io.open(dir .. "/" .. name, "wb"))
+		handle:write(text)
+		handle:close()
+	end
+	write("lde.json", '{"name":"predicate-project","version":"0.0.0"}\n')
+	write("lye.json", '{"requirePaths":["?.lua"]}\n')
+	write("t.lua", table.concat({
+		"---@class T\n",
+		"local test = {}\n",
+		"---@param value unknown\n",
+		"---@param msg string?\n",
+		"---@return value is -false|nil\n",
+		"function test.truthy(value, msg) end\n",
+		"return test\n",
+	}, ""))
+	write("use.lua", table.concat({
+		'local test = require("t")\n',
+		"---@class R\n",
+		"---@field portfile { name: string }?\n",
+		"---@return R\n",
+		"local function get() return { portfile = nil } end\n",
+		"local result = get()\n",
+		"test.truthy(result.portfile)\n",
+		"local built = result.portfile\n",
+		"print(built.name)\n",
+		"---@return string?\n",
+		"local function s() return nil end\n",
+		"local x = s()\n",
+		"test.truthy(x)\n",
+		"print(x:upper())\n",
+		"local y = s()\n",
+		"test.truthy(y ~= nil)\n",
+		"print(y:upper())\n",
+		"return x\n",
+	}, ""))
+	local collector = report.collect()
+	local isOk = check.files({ dir .. "/t.lua", dir .. "/use.lua" }, collector)
+	local messages = {}
+	for _, entry in ipairs(collector.collect) do
+		messages[#messages + 1] = entry.message
+	end
+	test.equal(isOk, true, table.concat(messages, "\n"))
+end)
+
+test.it("works a builtin out from its definition when a worker was sent only its path", function()
+	-- A worker is handed its units without their texts, so a builtin unit arrives as a path and a
+	-- flag. `<builtin>/bit` names no file, and reading it as one gave the empty string: the empty
+	-- analysis published "this module comes to nothing" under the definition's own key, and a
+	-- dependent in another worker could read that instead of the module, so its findings depended
+	-- on which worker answered first.
+	local plugins = require("lye-lsp.check.plugins")
+	local analyze = require("lye-lsp.check.analyze")
+	local types = require("lye-doc.type")
+	local source = assert(plugins.builtinModule("bit"))
+	local path = "<builtin>/bit"
+	local written = plugins.lowered(path, source)
+	local node = {
+		id = "test:builtin-bit", kind = "module", path = path,
+		isBuiltin = true, weight = #written, text = require("lye-lsp.check.shared").textKey(written),
+	}
+	analyze.forget(node.id)
+	local held = analyze.ensureInterface(node, analyze.newState(), {}, nil, nil, false)
+	test.truthy(types.isType(held), "the definition is the module, not nothing")
+	test.equal(assert(held):kind(), types.KIND.class)
 end)
 
 return true

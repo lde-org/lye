@@ -5,42 +5,56 @@
 ]]
 
 local types = require("lye-doc.type")
+local KIND = types.KIND
+local FLAG = types.FLAG
+--- A kind's name, for the message that names what a value is: `nil`, `number`, `fn`.
+local KIND_NAME = {}
+for name, kind in pairs(KIND) do
+	if kind ~= KIND.invalid then KIND_NAME[kind] = name end
+end
+local ast = require("lye-parser.ast")
+local NODE_KIND, NODE_FLAG, STR = ast.KIND, ast.FLAG, ast.STR
 local memo = require("lye-analyzer.memo")
 local diagnostic = require("lye-analyzer.diagnostic")
 local infer = require("lye-analyzer.infer")
 local names = require("lye-analyzer.names")
 local annotations = require("lye-analyzer.annotations")
+local typing = require("lye-analyzer.typing")
 local writtenNameOf = names.writtenNameOf
 local isNeverNumeric, callLabel = annotations.isNeverNumeric, annotations.callLabel
 
 --- Everything the checks share, all of it built by `analyzer.analyze` before it calls this.
 ---@class lye.analyzer.CheckContext
 ---@field prepared lye.analyzer.Prelude? the definitions, when the caller built them
----@field parsed lye.parser.Result
+---@field tree lye.Tree
 ---@field self lye.analyzer.Result
 ---@field signatures table<string, lye.analyzer.Signature>
----@field returns table<string, lye.doc.Type>
----@field resolve fun(text: string): lye.doc.Type?
+---@field returns table<string, lye.Type>
+---@field resolve fun(text: string): lye.Type?
 ---@field inferCtx lye.infer.Context the memoising context `infer` reads
----@field callbackReturns table<integer, lye.doc.Type>
----@field byDeclaration table<lye.parser.Declaration, lye.analyzer.Variable>
----@field functionNodes lye.parser.Node[] every function body in the document
----@field bodyOwner table<lye.parser.Node, lye.parser.Declaration> the declaration each body implements
+---@field callbackReturns table<integer, lye.Type>
+---@field byDeclaration table<integer, lye.analyzer.Variable>
+---@field declarationAt fun(id: integer): lye.Declaration
+---@field functionNodes integer[] every function body in the document
+---@field functionAt fun(self: lye.analyzer.Result, offset: integer): lye.analyzer.FunctionSpan?
+---@field bodyOwner table<integer, integer> the declaration each body implements
 ---@field annotatedBodies table<integer, boolean> the bodies whose declaration was annotated
----@field receiverTypeOf fun(text: string, offset: integer): lye.doc.Type?
----@field declaredHere fun(held: lye.doc.Type, field: string): boolean
----@field inferredValuesOf fun(index: integer): lye.doc.Type[]
----@field inferredReturnOf fun(index: integer): lye.doc.Type?
----@field signatureTypeOf fun(declaration: lye.parser.Declaration, signature: lye.analyzer.Signature): lye.doc.Type
+---@field receiverTypeOf fun(text: string, offset: integer): lye.Type?
+---@field declaredHere fun(held: lye.Type, field: string): boolean
+---@field inferredValuesOf fun(index: integer): lye.Type[]
+---@field inferredReturnOf fun(index: integer): lye.Type?
+---@field typingContext lye.analyzer.TypingContext the context a body's per-path result is read with
+---@field signatureTypeOf fun(declaration: lye.Declaration, signature: lye.analyzer.Signature): lye.Type
 ---@field scopeAt fun(self: lye.analyzer.Result, offset: integer): lye.analyzer.Scope
 ---@field lookupIn fun(scope: lye.analyzer.Scope, name: string, offset: integer): lye.analyzer.Variable?
----@field typeAt fun(self: lye.analyzer.Result, variable: lye.analyzer.Variable, offset: integer): lye.doc.Type
----@field declaredField fun(held: lye.doc.Type, field: string): lye.doc.Type?
----@field inheritedField fun(held: lye.doc.Type, field: string): lye.doc.Type?
+---@field typeAt fun(self: lye.analyzer.Result, variable: lye.analyzer.Variable, offset: integer): lye.Type
+---@field checkTypes table<integer, lye.Type> the type each name node was read as during the checks
+---@field declaredField fun(held: lye.Type, field: string): lye.Type?
+---@field inheritedField fun(held: lye.Type, field: string): lye.Type?
 ---@field assignments { name: string, at: integer, valueIdx: integer, valuePosition: integer? }[]
 ---@field reusedSpan fun(from: integer, to: integer): boolean?
----@field nodes lye.parser.Node[]? the nodes outside reused items, when most of the document is reused
----@field nodesOf fun(kind: string): lye.parser.Node[] the nodes of one kind, restricted to the same
+---@field nodes integer[]? the nodes outside reused items, when most of the document is reused
+---@field nodesOf fun(kind: integer): integer[] the nodes of one kind, restricted to the same
 ---@field arithmetic table<string, boolean>
 ---@field counters table<string, number>? the phase timings, when the caller asked for them
 
@@ -56,13 +70,80 @@ local function reused(ctx, start, stop)
 	return ctx.reusedSpan ~= nil and ctx.reusedSpan(start, stop) == true
 end
 
+--- Whether a value is `any`, or a union one of whose members is. `any` names every operation, so
+--- the type rules allow using it; `unsafe-any` is the optional rule that still reports the use.
+---@param held lye.Type?
+local function settledAny(held)
+	if not held then return false end
+	local kind = held:kind()
+	if kind == KIND.any then return true end
+	if kind == KIND.union then
+		for index = 1, held:memberCount() do
+			if settledAny(held:memberAt(index)) then return true end
+		end
+	end
+	return false
+end
+
+--- Report an `any` value stored in, or handed to, a place that named a type. The finding is a
+--- hint until a workspace gives `unsafe-any` a severity; `directives` keeps it off by default.
+---@param self lye.analyzer.Result
+---@param declared lye.Type? the type the destination named
+---@param actual lye.Type? the value written there
+---@param start integer
+---@param stop integer
+local function noteUnsafeAny(self, declared, actual, start, stop)
+	if settledAny(actual) and not settledAny(declared) then
+		diagnostic.add(self, diagnostic.UNSAFE_ANY, start, stop, 3, "unsafe-any")
+	end
+end
+
+--- Whether a signature belongs to a declaration. Handles compare by id and tree, and a
+--- synthetic declaration is an analyzer record with the same method surface, so the ids are
+--- what say it either way.
+---@param left lye.Declaration?
+---@param right lye.Declaration?
+local function sameDeclaration(left, right)
+	if left == nil or right == nil then return left == right end
+	return left:index() == right:index()
+end
+
+--- The type an expression has now. A plain name is read through its variable, because inference
+--- may have cached the placeholder it held before an assignment settled: `x = nil` inside
+--- `if x then` leaves the node cache with the narrowed type while `typeAt` knows the write.
+--- A prefix node answers the same type every time it is asked during the checks: typing has
+--- settled, and no check writes to a type, so the name is read through the flow once. The passes
+--- overlap heavily — the target of an index is also an operand or a call's callee — and each used
+--- to walk the flow again for the same node.
+---@param ctx lye.analyzer.CheckContext
+---@param index integer?
+local function typeOfNode(ctx, index)
+	if not index then return nil end
+	local tree = ctx.tree
+	if tree:kind(index) == NODE_KIND.prefix then
+		local cached = ctx.checkTypes[index]
+		if cached then return cached end
+		local callee = tree:callee(index)
+		if callee then
+			local start = tree:start(index)
+			local variable = ctx.lookupIn(ctx.scopeAt(ctx.self, start), callee, start)
+			if variable then
+				local held = ctx.typeAt(ctx.self, variable, start)
+				ctx.checkTypes[index] = held
+				return held
+			end
+		end
+	end
+	return infer.at(ctx.inferCtx, index)
+end
+
 --- A type written `fun(...):...` is the permissive callable written the long way: every parameter
 --- it names is `any`, it takes any number of them and it gives back `any` — which is exactly what
 --- the name `function` says. A hint rather than a warning, because what it means is right and it is
 --- only longer; and the same hint for the inline spelling a definition file uses.
 ---@param ctx lye.analyzer.CheckContext
 local function anyFunctionHints(ctx)
-	local self, parsed, resolve = ctx.self, ctx.parsed, ctx.resolve
+	local self, tree, resolve = ctx.self, ctx.tree, ctx.resolve
 
 	---@param text string?
 	---@param start integer?
@@ -92,23 +173,181 @@ local function anyFunctionHints(ctx)
 				annotation.typeStop or annotation.stop)
 		end
 	end
-	for _, declaration in ipairs(parsed.declarations) do
-		if not reused(ctx, declaration.start, declaration.stop or declaration.start) then
-			check(declaration.inlineType, declaration.inlineTypeStart, declaration.inlineTypeStop)
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		if not reused(ctx, declaration:start(), declaration:stop()) then
+			check(declaration:inlineType(), declaration:inlineTypeStart(), declaration:inlineTypeStop())
 		end
 	end
 	for _, node in ipairs(ctx.functionNodes or {}) do
-		if not reused(ctx, node.start, node.stop) then
-			check(node.inlineReturns, node.inlineReturnsStart, node.inlineReturnsStop)
-			check(node.inlineVariadic, node.inlineVariadicStart, node.inlineVariadicStop)
+		if not reused(ctx, tree:start(node), tree:stop(node)) then
+			check(tree:inlineReturns(node), tree:inlineReturnsStart(node), tree:inlineReturnsStop(node))
+			check(tree:inlineVariadic(node), tree:inlineVariadicStart(node), tree:inlineVariadicStop(node))
 		end
 	end
 end
 
----@param first lye.parser.Node
----@param second lye.parser.Node
-local function startsBefore(first, second)
-	return first.start < second.start
+--- Names in a written type are left unresolved: an alias is judged where it is written, not again at
+--- every use of its name.
+local function unresolved() return nil end
+
+--- `any` and a bare `table` are types that say nothing. `any` turns checking off for every value that
+--- passes through it, and `table` names neither keys nor values, so a read of it is as blind as `any`.
+--- Both are errors by default; a workspace that wants them anyway lowers the code in its policy. A
+--- definition file is exempt: it describes a library someone else wrote, whose API may really take
+--- anything, and is not the code being held to the rule.
+---@param ctx lye.analyzer.CheckContext
+local function looseTypes(ctx)
+	local self, tree = ctx.self, ctx.tree
+	if self.isDefinition then return end
+
+	--- The loose members a parsed type holds anywhere inside it. Field and parameter names are keys
+	--- of the parsed tables, not types, so `{ any: number }` and `fun(table: T)` do not count.
+	---@param held lye.Type
+	---@param found { any: boolean?, table: boolean? }
+	---@param seen table<lye.Type, boolean>
+	local function collect(held, found, seen)
+		if seen[held] then return end
+		seen[held] = true
+		local kind = held:kind()
+		if kind == KIND.any then found.any = true end
+		if kind == KIND.table then found.table = true end
+		-- A written bare `table` holds `any`, but the writer wrote `table`: one finding, not two.
+		if held == types.LOOSE_TABLE then
+			found.table = true
+			return
+		end
+		if kind == KIND.union or kind == KIND.intersection then
+			for index = 1, held:memberCount() do collect(held:memberAt(index), found, seen) end
+		elseif kind == KIND.array or kind == KIND.length or kind == KIND.keyof then
+			collect(held:element(), found, seen)
+		elseif kind == KIND.indexed then
+			collect(held:object(), found, seen)
+			collect(held:indexKey(), found, seen)
+		elseif kind == KIND.conditional then
+			collect(held:check(), found, seen)
+			collect(held:extends(), found, seen)
+			local thenType, elseType = held:thenType(), held:elseType()
+			if thenType then collect(thenType, found, seen) end
+			if elseType then collect(elseType, found, seen) end
+			local bindings = types.typeMapOf(held:bindings())
+			if bindings then
+				for _, binding in pairs(bindings) do collect(binding, found, seen) end
+			end
+		elseif kind == KIND.mapped then
+			collect(held:source(), found, seen)
+			collect(held:mappedValue(), found, seen)
+		elseif kind == KIND.operation then
+			collect(held:left(), found, seen)
+			collect(held:right(), found, seen)
+		elseif kind == KIND.fn then
+			for index = 1, held:paramCount() do collect(held:paramAt(index), found, seen) end
+			for index = 1, held:valueCount() do collect(held:valueAt(index), found, seen) end
+			for index = 1, held:overloadCount() do collect(held:overloadAt(index), found, seen) end
+			local returns, variadic = held:returns(), held:variadic()
+			if returns then collect(returns, found, seen) end
+			if variadic then collect(variadic, found, seen) end
+			local metatable = held:metatable()
+			if metatable then collect(metatable, found, seen) end
+		elseif kind == KIND.template then
+			for index = 1, held:partCount() do
+				local part = held:partAt(index)
+				if type(part) ~= "string" then collect(part, found, seen) end
+			end
+		elseif kind == KIND.object or kind == KIND.class then
+			local fields = held:fields()
+			if fields then
+				for _, field in pairs(fields) do collect(field, found, seen) end
+			end
+			local indexed = held:indexed()
+			if indexed then
+				if indexed.keyType then collect(indexed.keyType, found, seen) end
+				if indexed.type then collect(indexed.type, found, seen) end
+			end
+			local metatable = held:metatable()
+			if metatable then collect(metatable, found, seen) end
+			if kind == KIND.class then
+				for index = 1, held:argCount() do collect(held:argAt(index), found, seen) end
+				for index = 1, held:parentCount() do collect(held:parentAt(index), found, seen) end
+				local operators = types.typeMapOf(held:operators())
+				if operators then
+					for _, operator in pairs(operators) do collect(operator, found, seen) end
+				end
+			end
+		end
+		local alternatives = types.typeListsOf(held:alternatives())
+		if alternatives then
+			for _, list in ipairs(alternatives) do
+				for _, value in ipairs(list) do collect(value, found, seen) end
+			end
+		end
+		local literalFields = types.typeMapOf(held:literalFields())
+		if literalFields then
+			for _, value in pairs(literalFields) do collect(value, found, seen) end
+		end
+		local widenedFields = types.typeMapOf(held:widenedFields())
+		if widenedFields then
+			for _, value in pairs(widenedFields) do collect(value, found, seen) end
+		end
+		local addedFields = types.typeMapOf(held:addedFields())
+		if addedFields then
+			for _, value in pairs(addedFields) do collect(value, found, seen) end
+		end
+		local raw = held:raw()
+		if types.isType(raw) then collect(raw, found, seen) end
+	end
+
+	---@param text string?
+	---@param start integer?
+	---@param stop integer?
+	local function check(text, start, stop)
+		if not text or not start then return end
+		---@cast start integer
+		---@cast stop integer
+		-- Most written types mention neither word, and parsing is the expensive part.
+		local mentionsAny = text:find("%f[%w_]any%f[^%w_]") ~= nil
+		local mentionsTable = text:find("%f[%w_]table%f[^%w_]") ~= nil
+		if not mentionsAny and not mentionsTable then return end
+		local held = types.parse(text, unresolved)
+		if not held then return end
+		---@type { any: boolean?, table: boolean? }
+		local found = {}
+		collect(held, found, {})
+		if found.any then
+			diagnostic.add(self, "`any` turns off checking; write the type, or `unknown` when it is not known",
+				start, stop, 1, "no-any")
+		end
+		if found.table then
+			diagnostic.add(self, "`table` says nothing about keys or values; write `table<K, V>`, a shape or a class",
+				start, stop, 1, "plain-table")
+		end
+	end
+
+	for _, annotation in ipairs(self.doc and self.doc.annotations or {}) do
+		if not reused(ctx, annotation.start, annotation.stop) then
+			check(annotation.type, annotation.typeStart or annotation.start,
+				annotation.typeStop or annotation.stop)
+		end
+	end
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		if not reused(ctx, declaration:start(), declaration:stop()) then
+			check(declaration:inlineType(), declaration:inlineTypeStart(), declaration:inlineTypeStop())
+		end
+	end
+	for _, node in ipairs(ctx.functionNodes or {}) do
+		if not reused(ctx, tree:start(node), tree:stop(node)) then
+			check(tree:inlineReturns(node), tree:inlineReturnsStart(node), tree:inlineReturnsStop(node))
+			check(tree:inlineVariadic(node), tree:inlineVariadicStart(node), tree:inlineVariadicStop(node))
+		end
+	end
+end
+
+---@param ctx lye.analyzer.CheckContext
+---@param first integer
+---@param second integer
+local function startsBefore(ctx, first, second)
+	return ctx.tree:start(first) < ctx.tree:start(second)
 end
 
 ---@param ctx lye.analyzer.CheckContext
@@ -119,7 +358,7 @@ local function returnHints(ctx)
 	-- every function, exported or not. The inferred values below are still recorded either way:
 	-- hover and signature help read them.
 	local forceHints = os.getenv("LYE_REDUNDANT_RETURNS") == "1"
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local signatures = ctx.signatures
 	local resolve = ctx.resolve
 	local inferredValuesOf = ctx.inferredValuesOf
@@ -136,12 +375,13 @@ local function returnHints(ctx)
 	end
 	table.sort(written)
 
-	---@param declaration lye.parser.Declaration
-	---@param previous lye.parser.Declaration?
+	---@param declaration lye.Declaration
+	---@param previous lye.Declaration?
 	local function returnsWritten(declaration, previous)
-		local from, count = previous and previous.stop or 0, 0
-		for _, start in ipairs(written) do
-			if start > from and start < declaration.start then count = count + 1 end
+		local from, count = previous and previous:stop() or 0, 0
+		local start = declaration:start()
+		for _, writtenStart in ipairs(written) do
+			if writtenStart > from and writtenStart < start then count = count + 1 end
 		end
 		return count
 	end
@@ -151,44 +391,50 @@ local function returnHints(ctx)
 	--- one walk: asking this per local declaration was the declarations times the nodes.
 	---@type table<string, boolean>
 	local exportedNames = {}
-	for _, node in ipairs(parsed.nodes) do
-		if node.kind == "return" then
-			for _, child in ipairs(node.children or {}) do
-				local value = parsed.nodes[child]
-				if value and value.kind == "prefix" and value.callee then
-					exportedNames[value.callee] = true
-				end
-			end
-		elseif node.kind == "assignment" and node.valueIdx then
-			local value = parsed.nodes[node.valueIdx]
-			local target = node.target and parsed.nodes[node.target]
-			if value and value.kind == "prefix" and value.callee
-				and target and (target.kind == "index" or target.kind == "prefix") then
-				exportedNames[value.callee] = true
+	for index = 1, tree:kindCount(NODE_KIND.returnStmt) do
+		local node = tree:kindAt(NODE_KIND.returnStmt, index)
+		for child = 1, tree:childCount(node) do
+			local value = tree:childAt(node, child)
+			local name = tree:kind(value) == NODE_KIND.prefix and tree:callee(value) or nil
+			if name then exportedNames[name] = true end
+		end
+	end
+	for index = 1, tree:kindCount(NODE_KIND.assignment) do
+		local node = tree:kindAt(NODE_KIND.assignment, index)
+		local valueIdx = tree:valueIndex(node)
+		if valueIdx then
+			local valueName = tree:kind(valueIdx) == NODE_KIND.prefix and tree:callee(valueIdx) or nil
+			local target = tree:target(node)
+			local targetKind = target and tree:kind(target) or nil
+			if valueName and target and (targetKind == NODE_KIND.index or targetKind == NODE_KIND.prefix) then
+				exportedNames[valueName] = true
 			end
 		end
 	end
 
 	local previous
-	for _, declaration in ipairs(parsed.declarations) do
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		local declarationName = declaration:name()
 		---@type lye.analyzer.Signature?
 		local signature
-		if declaration.name then signature = signatures[declaration.name] end
+		if declarationName then signature = signatures[declarationName] end
 		-- A signature keyed by a name belongs to the declaration it was read from: another
 		-- declaration that happens to use the same name does not get to settle its return.
-		local owned = signature ~= nil and signature.declaration == declaration
+		local owned = signature ~= nil and sameDeclaration(signature.declaration, declaration)
 		---@cast signature lye.analyzer.Signature
 		local annotation = owned and signature.returns
 		local held = annotation and annotation.type and memo.parse(annotation.type, resolve)
-		if owned and declaration.valueIdx
-			and not reused(ctx, declaration.start, declaration.stop or declaration.start) then
-			local values = inferredValuesOf(declaration.valueIdx)
+		local valueIdx = declaration:valueIndex()
+		if owned and valueIdx ~= nil
+			and not reused(ctx, declaration:start(), declaration:stop()) then
+			local values = inferredValuesOf(valueIdx)
 			signature.inferred = values[1]
 			-- Nothing written down, so what a reader is shown is what the body gives back — all of
 			-- it, not only the value a call in an expression is worth.
 			if not signature.values then signature.inferredValues = values end
 		end
-		if forceHints or (declaration.qualifier == "local" and not exportedNames[declaration.name or ""]) then
+		if forceHints or (declaration:qualifier() == "local" and not exportedNames[declarationName or ""]) then
 		-- An annotation that says exactly what the body says is a line kept in step with the code
 		-- for nothing. A hint rather than a warning, since a written signature is often what a
 		-- reader wants. Only a lone one: with a second line below it, the line is a position. The
@@ -201,14 +447,29 @@ local function returnHints(ctx)
 		-- gets for the variable it bound, and the body's own inference of that variable is not a
 		-- simpler spelling of the same promise.
 		local generic = owned and signature.generics and next(signature.generics) ~= nil
+		-- The line may carry more than its first type: `---@return A, B` names several values,
+		-- and `---@return T name` or a trailing description is text the body does not infer.
+		-- Dropping such a line loses what the body never said, so only a line whose whole body
+		-- is the one type it declares is the redundant one.
+		---@type table<string, string>?
+		local extras
+		if annotation then extras = annotation.extras end
 		local single = not generic and annotation and annotation.type
+			and annotation.values == nil
+			and (annotation.comment == nil or annotation.comment == "")
+			and (extras == nil or next(extras) == nil)
+			and annotation.text == annotation.typeText
 			and #types.splitValues(annotation.type) == 1
 			and returnsWritten(declaration, previous) == 1
-		if single and held and inferred then
-			---@cast held lye.doc.Type
-			---@cast inferred lye.doc.Type
-			if held.variant == inferred.variant
-				and types.display(held) == types.display(inferred)
+		-- `---@return never` is the declaration a reader and every other file need: a body that
+		-- raises infers it too, but the line is what says so where the body is not written. It is
+		-- never the line to drop.
+		local saysNever = types.isType(held) and held:kind() == KIND.never
+		if single and held and inferred and not saysNever then
+			---@cast held lye.Type
+			---@cast inferred lye.Type
+			if (held == inferred or (held:kind() == inferred:kind()
+				and types.display(held) == types.display(inferred)))
 				and not reused(ctx, annotation.start, annotation.stop) then
 				diagnostic.add(self, string.format("`---@return %s` says what the body already infers", annotation.type), annotation.start, annotation.stop, 3, "redundant-return")
 			end
@@ -224,8 +485,9 @@ end
 ---@param ctx lye.analyzer.CheckContext
 local function constWrites(ctx)
 	for _, variable in ipairs(ctx.self.variables) do
-		if variable.declaration.isConst
-			and not reused(ctx, variable.declaration.start, variable.declaration.stop or variable.declaration.start) then
+		local declaration = variable.declaration
+		if declaration:isConst()
+			and not reused(ctx, declaration:start(), declaration:stop()) then
 			for _, assignment in ipairs(variable.assignments) do
 				diagnostic.add(ctx.self, string.format("`%s` is const, so it cannot be assigned to", variable.name),
 					assignment.at, assignment.at + #variable.name - 1, nil, "const")
@@ -239,24 +501,40 @@ end
 --- bind them to, so checking the body against one guessed use would either pin it to that use or
 --- report a correct generic implementation. A constrained name is checked as its constraint; an
 --- unconstrained one is unknown, which the body may be anything that fits.
----@param declared lye.doc.Type
----@param resolve fun(text: string): lye.doc.Type?
----@return lye.doc.Type
+---@param declared lye.Type
+---@param resolve fun(text: string): lye.Type?
+---@return lye.Type bodyType
+---@return table<string, lye.Type>? bindings the names stand for, so the body is read the same way
 local function bodyTypeOf(declared, resolve)
-	if declared.variant ~= "fn" or not declared.generics then return declared end
+	local generics = declared:kind() == KIND.fn and types.booleanMapOf(declared:generics()) or nil
+	if not generics then return declared end
+	local constraints = types.stringMapOf(declared:constraints())
 	local bindings = {}
-	for name in pairs(declared.generics) do
-		---@cast name string
-		local constraint = declared.constraints and declared.constraints[name]
+	for name in pairs(generics) do
+		local constraint = constraints and constraints[name]
 		local held = constraint and types.parse(constraint, resolve)
 		bindings[name] = held or types.UNKNOWN_TYPE
 	end
-	return types.substitute(declared, bindings)
+	return types.substitute(declared, bindings), bindings
+end
+
+--- Whether a value is a table constructor written empty. It says nothing about what the table
+--- will hold, so it meets any table-shaped promise however a later write through the same name
+--- grows the literal's own type: `self.pending = {}` is an empty list at the assignment even
+--- after `self.pending[#self.pending + 1] = …` below it.
+---@param tree lye.Tree
+---@param index integer?
+---@return boolean
+local function isEmptyTableConstructor(tree, index)
+	if not index or tree:kind(index) ~= NODE_KIND.table then return false end
+	-- A list the parser never built answers -1; either count is empty.
+	return tree:fieldCount(index) <= 0 and tree:mapCount(index) <= 0
+		and tree:elementCount(index) <= 0
 end
 
 ---@param ctx lye.analyzer.CheckContext
 local function declaredMismatches(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	-- A definition file's annotations are the library it describes, not a promise about a body:
 	-- `---@return true?` over `function file:close() end` is the whole of the function.
 	if self.isDefinition then return end
@@ -269,26 +547,34 @@ local function declaredMismatches(ctx)
 		-- A field is not a local with an initializer: its synthetic variable carries the method
 		-- body, and the field's own signature is checked where the field is written. Comparing
 		-- that body as a stored value reported every method whose body returns nothing.
+		local declaration = variable.declaration
 		if declared ~= nil and variable.qualifier ~= "param" and variable.qualifier ~= "field"
 			and not variable.name:match("^_")
-			and not reused(ctx, variable.declaration.start, variable.declaration.stop or variable.declaration.start) then
-			---@cast declared lye.doc.Type
-			declared = bodyTypeOf(declared, ctx.resolve)
-			local declaration = variable.declaration
+			and not reused(ctx, declaration:start(), declaration:stop()) then
+			---@cast declared lye.Type
+			local genericBindings
+			declared, genericBindings = bodyTypeOf(declared, ctx.resolve)
 			-- A `:` method's body carries `self` as its first parameter while the annotation that
 			-- describes it leaves the receiver implicit. Line the two up before comparing them, or
 			-- every correctly written method is a function with one parameter too many.
-			local declaredParams = types.isFn(declared) and #declared.params or 0
-			---@param held lye.doc.Type
+			local declaredParams = types.isFn(declared) and declared:paramCount() or 0
+			---@param held lye.Type
 			local function withoutReceiver(held)
+				-- The body kept the generic names the declaration stands for — inside `num` a `T`
+				-- is the constraint it was given — so the value is read with the same bindings or
+				-- `fn(number) -> number` is compared against `fn(T) -> T`.
+				if genericBindings then held = types.substitute(held, genericBindings) end
 				-- The body of a method may or may not carry `self` in its inferred type, depending on
 				-- how the function expression was read. Strip a leading receiver only when the value
 				-- really has one more parameter than the annotation.
-				if declaration.name:find(":", 1, true) and types.isFn(held)
-					and #held.params > declaredParams then
+				local declarationName = declaration:name()
+				if declarationName and declarationName:find(":", 1, true) and types.isFn(held)
+					and held:paramCount() > declaredParams then
 					local params = {}
-					for index = 2, #held.params do params[#params + 1] = held.params[index] end
-					return types.fn(params, held.returns, held.isVariadic, held.isSpread, held.variadic)
+					local count = held:paramCount()
+					for index = 2, count do params[#params + 1] = held:paramAt(index) end
+					return types.fn(params, held:returns(), held:isVariadic(), held:isSpread(),
+						held:variadic())
 				end
 				return held
 			end
@@ -296,23 +582,72 @@ local function declaredMismatches(ctx)
 			-- once: the table names the class, it is not an instance of it. Its fields are the
 			-- ones LuaLS and every Lua class writes (`__index`, constructor markers), and the
 			-- instance fields are filled by `setmetatable` on a value this name never holds.
-			local className = declared.variant == "class" and declared.name
-				and declared.name:match("([%w_]+)$")
+			local declaredName = declared:kind() == KIND.class and declared:name() or nil
+			local className = declaredName and declaredName:match("([%w_]+)$")
 			local declaresOwnClass = className == variable.name
+			-- A class declared above the local that defines its value is that local's
+			-- definition, not a contract about the initializer: `---@class ClicksApp` over
+			-- `local app = wonderland.app(...)` says what the app is built into, and the fields
+			-- and methods written below complete it. Comparing the constructor's answer with the
+			-- finished class reports the program for building it in the shape its own annotation
+			-- named. `---@type C` is the spelling that makes the initializer a promise.
+			local definesOwnClass = declaresOwnClass or variable.declaredOwnClass == true
 			-- A declaration with no value writes no initializer: the annotation is the value, and
 			-- the placeholder beside it is the typing pass's, not a promise about a written one.
-			if declaration.valueIdx ~= nil and not declaresOwnClass then
-				local message = types.strictMismatch(declared, withoutReceiver(variable.initializer), variable.name)
+			if declaration:valueIndex() ~= nil and not definesOwnClass then
+				local valueIdx = declaration:valueIndex()
+				---@cast valueIdx integer
+				noteUnsafeAny(self, declared, variable.initializer,
+					tree:start(valueIdx), tree:stop(valueIdx))
+				local held = withoutReceiver(variable.initializer)
+				-- A body's returns are checked one path at a time only where the joined answer
+				-- does not fit. The joined callable is what typing settled; a path read here can
+				-- be less precise than it (an empty `json.array()` still growing, a helper whose
+				-- generic only the call binds), and that is not a body contradicting its promise.
+				-- A path whose branch narrowed a literal is the one that saves a joined answer
+				-- that lost the literal: when every settled path fits, the result list is the
+				-- promise, and the callable comparison keeps its message and its parameters.
+				if types.isFn(held) and types.isFn(declared)
+				and tree:kind(valueIdx) == NODE_KIND["function"] then
+					-- A callable that wrote no result has no result to contradict.
+					local promise = declared:returns()
+					local joined = held:returns()
+					if promise and promise:kind() ~= KIND.void and joined
+					and types.strictMismatch(promise, joined, "the result") then
+						local contradicted = false
+						for _, value in ipairs(typing.returnedValuesOf(ctx.typingContext, valueIdx)) do
+							-- The body kept a generic name the declaration stands for, so the path
+							-- is read with the same bindings the callable was.
+							if genericBindings then value = types.substitute(value, genericBindings) end
+							if not types.isSettledUnknown(value) and not types.isMutable(value)
+							and types.strictMismatch(promise, value, "the result") then
+								contradicted = true
+								break
+							end
+						end
+						if not contradicted then
+							local settled = types.copy(held)
+							if settled ~= nil then
+								settled:setReturns(promise)
+								held = settled
+							end
+						end
+					end
+				end
+				local message = types.strictMismatch(declared, held, variable.name)
 				if message then
-					diagnostic.add(self, message, declaration.start, declaration.stop, nil, "type")
+					diagnostic.add(self, message, declaration:start(), declaration:stop(), nil, "type")
 				end
 			end
 			for _, assignment in ipairs(variable.assignments) do
 				local assigned = types.strictMismatch(declared, withoutReceiver(assignment.type), variable.name)
 				if assigned then
-					local value = parsed.nodes[assignment.valueIdx]
-					diagnostic.add(self, assigned, value and value.start or assignment.at,
-						value and value.stop or assignment.at, nil, "type")
+					local valueIdx = assignment.valueIdx
+					diagnostic.add(self, assigned, valueIdx and tree:start(valueIdx) or assignment.at,
+						valueIdx and tree:stop(valueIdx) or assignment.at, nil, "type")
+				elseif assignment.valueIdx then
+					noteUnsafeAny(self, declared, assignment.type,
+						tree:start(assignment.valueIdx), tree:stop(assignment.valueIdx))
 				end
 			end
 		end
@@ -327,41 +662,93 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function fieldWrites(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local inferCtx = ctx.inferCtx
 	local byDeclaration = ctx.byDeclaration
 	local receiverTypeOf, declaredHere = ctx.receiverTypeOf, ctx.declaredHere
 	local declaredField = ctx.declaredField
-	---@param held lye.doc.Type
+	---@param held lye.Type
 	---@param base string?
 	local function buildsItsOwnClass(held, base)
 		-- A class is named with its namespace, and the table it is built on carries the last part of that
 		-- name. Either spelling counts.
-		return base ~= nil and (held.name == base or held.name:match("%.([%w_]+)$") == base)
+		local name = held:name()
+		return base ~= nil and name ~= nil and (name == base or name:match("%.([%w_]+)$") == base)
+	end
+
+	--- The type a written value has at its assignment. A name is read through its variable at
+	--- this offset, because inference may have cached the placeholder it held before the
+	--- assignment settled.
+	---@param valueIdx integer?
+	---@param position integer
+	local function assignedTypeOf(valueIdx, position)
+		if not valueIdx then return nil end
+		-- A literal written empty is the table a later write grows, not the shape it grew into:
+		-- the value the assignment wrote has no fields yet, so the declared type is the promise
+		-- it has to meet.
+		if isEmptyTableConstructor(tree, valueIdx) then return types.LOOSE_TABLE end
+		local value = valueIdx
+		local actual
+		if tree:kind(value) == NODE_KIND.prefix then
+			local callee = tree:callee(value)
+			if callee then
+				local start = tree:start(value)
+				local variable = ctx.lookupIn(ctx.scopeAt(self, start), callee, start)
+				if variable then actual = ctx.typeAt(self, variable, start) end
+			end
+		end
+		actual = actual or (position > 1
+			and infer.valuesAt(inferCtx, valueIdx, position)) or infer.at(inferCtx, valueIdx)
+		if tree:kind(value) == NODE_KIND["function"] then
+			-- A bare `function` value says nothing about its parameters, so the signature is read
+			-- off the body: the parameters it declares and what it hands back.
+			local params = {}
+			for index = 1, tree:parameterCount(value) do
+				local paramId = tree:parameterIdAt(value, index)
+				local param = tree:declaration(paramId)
+				local name = param:name()
+				if name ~= "self" then
+					local variable = byDeclaration[paramId]
+					params[#params + 1] = (variable and variable.declared) or types.ANY_TYPE
+				end
+			end
+			-- The body's own value is only the fallback: a function with `return` statements
+			-- hands back what those return, which `inferredReturnOf` knows and the last statement
+			-- of the block does not.
+			local returned = ctx.inferredReturnOf(value) or types.VOID
+			actual = types.fn(params, returned, tree:is(value, NODE_FLAG.VARIADIC))
+		end
+		return actual
 	end
 
 	-- A value with a type does not grow fields nobody declared, and a function written for a field has
 	-- to be the function that field says it is: what was written does not fit what the type said.
-	for _, node in ipairs(ctx.nodesOf("assignment")) do
-		if not reused(ctx, node.start, node.stop) then
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.assignment)) do
+		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+		if not reused(ctx, nodeStart, nodeStop) then
 		-- A statement may write several fields at once, and each target takes its own value: the
 		-- second name of `t.a, t.b = f()` is the second value of the call, not the first.
-		local targetIndices = node.targets or { node.target }
-		for targetIndex, targetIdx in ipairs(targetIndices) do
-			---@type lye.parser.Node?
-			local target = parsed.nodes[targetIdx]
+		local targetCount = tree:targetCount(node)
+		if targetCount < 0 then targetCount = 1 end
+		for targetIndex = 1, targetCount do
+			local targetIdx = tree:targetCount(node) >= 0 and tree:targetAt(node, targetIndex)
+				or tree:target(node)
+			---@type integer?
+			local target = targetIdx
 			---@type string?
 			local field
-			if target ~= nil and target.kind == "index" then field = target.field end
 			---@type string?
 			local base
-			if field ~= nil then
-				base = writtenNameOf(parsed, target.target)
-				---@cast base string?
+			if target ~= nil and tree:kind(target) == NODE_KIND.index then
+				field = tree:field(target)
+				if field ~= nil then
+					base = writtenNameOf(tree, tree:target(target))
+					---@cast base string?
+				end
 			end
-			---@type lye.doc.Type?
+			---@type lye.Type?
 			local held
-			if base ~= nil then held = receiverTypeOf(base, node.start) end
+			if base ~= nil then held = receiverTypeOf(base, nodeStart) end
 			---@cast field string
 			-- Only a class says what its fields are; a table built field by field is typed by what was put
 			-- into it. `Foo.__index = Foo` is how a class is built, so the metatable keys are left alone.
@@ -371,11 +758,12 @@ local function fieldWrites(ctx)
 			local newindex = held and types.metamethod(held, "__newindex")
 			-- Where the write lands: the value itself, the `__newindex` table when the value does not
 			-- carry the field, and nowhere at all when a `__newindex` function computes the write.
-			---@type lye.doc.Type?
+			---@type lye.Type?
 			local destination
-			if held and held.variant == "class" then
+			local heldKind = held and held:kind()
+			if held and heldKind == KIND.class then
 				destination = held
-				if newindex and not held.fields[field] then
+				if newindex and not held:field(field) then
 					-- `and nil or` would keep the function here: a `__newindex` function computes the
 					-- write, so there is no field to check it against.
 					if types.isFn(newindex) then
@@ -385,56 +773,69 @@ local function fieldWrites(ctx)
 					end
 				end
 			end
-			local valueIdx = node.targetValues and node.targetValues[targetIndex] or node.valueIdx
-			local position = node.targetPositions and node.targetPositions[targetIndex] or 1
-			local value = valueIdx and parsed.nodes[valueIdx]
-			if held and held.variant == "class" and not metatable and not declaredHere(held, field)
-				and not buildsItsOwnClass(held, base) and destination ~= nil then
-				---@cast destination lye.doc.Type
+			local valueIdx = tree:targetValueCount(node) >= targetIndex
+				and tree:targetValueAt(node, targetIndex) or tree:valueIndex(node)
+			local position = tree:targetPositionCount(node) >= targetIndex
+				and tree:targetPositionAt(node, targetIndex) or 1
+			local value = valueIdx
+			local buildsOwn = held ~= nil and buildsItsOwnClass(held, base)
+			if target ~= nil and held and heldKind == KIND.class and not metatable and not declaredHere(held, field)
+				and destination ~= nil then
+				---@cast destination lye.Type
 				local wanted = declaredField(destination, field)
 					or (ctx.inheritedField and ctx.inheritedField(destination, field))
 				if not wanted then
-					diagnostic.add(self, string.format("`%s` is not a field of %s", field,
-							destination.name or types.display(destination)), target.start, target.stop, nil, "missing-field")
+					-- A class's own table is where its code builds it: a field it does not name is
+					-- added by this write rather than refused, and the learning pass has already
+					-- put it there. What the class does name is a promise the write has to keep,
+					-- whichever spelling of the table it is written through.
+					if not buildsOwn then
+						diagnostic.add(self, string.format("`%s` is not a field of %s", field,
+								destination:name() or types.display(destination)),
+							tree:start(target), tree:stop(target), nil, "missing-field")
+					end
 				elseif value then
-					-- A name is read through its variable at this offset, because inference may have
-					-- cached the placeholder it held before an assignment settled.
-					local actual
-					if value.kind == "prefix" and value.callee then
-						local variable = ctx.lookupIn(ctx.scopeAt(self, value.start), value.callee, value.start)
-						if variable then actual = ctx.typeAt(self, variable, value.start) end
-					end
-					actual = actual or (position > 1 and valueIdx
-						and infer.valuesAt(inferCtx, valueIdx, position)) or infer.at(inferCtx, valueIdx)
-					if value.kind == "function" then
-						-- A bare `function` value says nothing about its parameters, so the signature is read off the
-						-- body: the parameters it declares and what it hands back.
-						local params = {}
-						for _, param in ipairs(value.params or {}) do
-							if param.name ~= "self" then
-								local variable = byDeclaration[param]
-								params[#params + 1] = (variable and variable.declared) or types.ANY_TYPE
-							end
-						end
-						-- The body's own value is only the fallback: a function with `return`
-						-- statements hands back what those return, which `inferredReturnOf` knows
-						-- and the last statement of the block does not.
-						local returned = ctx.inferredReturnOf(value.index) or types.VOID
-						actual = types.fn(params, returned, value.isVariadic == true)
-					end
+					local actual = assignedTypeOf(valueIdx, position)
 					local expected = wanted
 					-- The field's signature names the receiver and the value written for it does not,
 					-- which is every method: line them up before they are compared.
 					if actual and types.isFn(actual) and types.isFn(wanted)
-						and #wanted.params == #actual.params + 1
-						and not types.mismatch(wanted.params[1], held, "self") then
+						and wanted:paramCount() == actual:paramCount() + 1
+						and not types.mismatch(wanted:paramAt(1), held, "self") then
 						local rest = {}
-						for index = 2, #wanted.params do rest[index - 1] = wanted.params[index] end
-						expected = types.fn(rest, wanted.returns, wanted.isVariadic)
+						local wantedCount = wanted:paramCount()
+						for index = 2, wantedCount do rest[index - 1] = wanted:paramAt(index) end
+						expected = types.fn(rest, wanted:returns(), wanted:isVariadic())
 					end
 					local message = actual and types.strictMismatch(expected, actual, field)
 					if message then
-						diagnostic.add(self, message, value.start, value.stop, nil, "type")
+						diagnostic.add(self, message, tree:start(value), tree:stop(value), nil, "type")
+					elseif actual then
+						noteUnsafeAny(self, expected, actual, tree:start(value), tree:stop(value))
+					end
+				end
+			elseif target ~= nil and held and heldKind == KIND.object and not metatable and newindex == nil then
+				-- A shape written in an annotation is a promise about its fields, the same way a
+				-- class is. Only the annotation counts: a table a local built itself may grow.
+				local variable = base and ctx.lookupIn(ctx.scopeAt(self, nodeStart), base, nodeStart)
+				local declared = variable and variable.declared
+				if declared and declared:kind() == KIND.object and not declared:metatable() then
+					local wanted = declaredField(declared, field)
+					local indexed = declared:indexed()
+					local isShape = next(declared:fields() or {}) ~= nil
+					if not wanted and indexed and indexed.key == "string" then wanted = indexed.type end
+					if not wanted and isShape and not indexed then
+						diagnostic.add(self, string.format("`%s` is not a field of %s", field,
+								types.display(declared)),
+							tree:start(target), tree:stop(target), nil, "missing-field")
+					elseif wanted and value then
+						local actual = assignedTypeOf(valueIdx, position)
+						local message = actual and types.strictMismatch(wanted, actual, field)
+						if message then
+							diagnostic.add(self, message, tree:start(value), tree:stop(value), nil, "type")
+						elseif actual then
+							noteUnsafeAny(self, wanted, actual, tree:start(value), tree:stop(value))
+						end
 					end
 				end
 			end
@@ -448,43 +849,50 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function metatableChecks(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local resolve, inferCtx = ctx.resolve, ctx.inferCtx
-	local functionNodes, bodyOwner = ctx.functionNodes, ctx.bodyOwner
-	for _, node in ipairs(ctx.nodes or parsed.nodes) do
-		if not reused(ctx, node.start, node.stop) then
-		if node.kind == "index" and node.field and not node.isMethod then
-			local targetType = infer.at(inferCtx, node.target)
-			if targetType and targetType.variant == "class" then
-				local visibility = (targetType.visibility or {})[node.field]
+	local bodyOwner = ctx.bodyOwner
+	-- Only an index node can read a field, so the parser's list of them is the walk: it is built
+	-- once and shared, where walking every node in the document asked the kind of every node and
+	-- allocated the list that held them.
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do
+		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+		if not reused(ctx, nodeStart, nodeStop) then
+		local field = tree:field(node)
+		if field and not tree:is(node, NODE_FLAG.METHOD) then
+			local targetType = infer.at(inferCtx, tree:target(node))
+			if targetType and targetType:kind() == KIND.class then
+				local visibility = (targetType:visibility() or {})[field]
 				if visibility == "private" or visibility == "protected" then
-					local enclosing
-					for _, body in ipairs(functionNodes) do
-						if body.start <= node.start and body.stop >= node.stop then
-							if not enclosing or body.start > enclosing.start then enclosing = body end
-						end
-					end
-					local declaration = enclosing and bodyOwner[enclosing.index]
-					local inside = declaration and declaration.name:match("^([%w_%.]+)%s*[%.:]")
+					-- The body the read is written in is the innermost function literal holding
+					-- it, which the flow's span cache answers for an offset. Scanning every
+					-- function of the document per reported read was quadratic on a file whose
+					-- functions are many.
+					local span = ctx.functionAt(self, nodeStart)
+					local ownerId = span and bodyOwner[span.id] or nil
+					local declaration = ownerId and ctx.declarationAt and ctx.declarationAt(ownerId) or nil
+					local declarationName = declaration and declaration:name() or nil
+					local inside = declarationName and declarationName:match("^([%w_%.]+)%s*[%.:]") or nil
 					-- A class is often named with its package while its methods are written on the
 					-- local table: `---@class lupa.Assets` over `local Assets = {}` is read by
 					-- `function Assets:image()`, and that is the same class.
-					local short = targetType.name and targetType.name:match("([^%.]+)$")
-					local allowed = inside == targetType.name or (inside ~= nil and inside == short)
+					local typeName = targetType:name()
+					local short = typeName and typeName:match("([^%.]+)$")
+					local allowed = inside == typeName or (inside ~= nil and inside == short)
 					if not allowed and visibility == "protected" and inside ~= nil then
 						---@cast inside string
 						local ownType = resolve(inside)
-						if not ownType and short and targetType.name then
+						if not ownType and short and typeName then
 							-- The same package prefix names the subclass: `lupa.Savings` for
 							-- `function Savings:check()`.
-							local prefix = targetType.name:match("^(.*%.)")
+							local prefix = typeName:match("^(.*%.)")
 							if prefix then ownType = resolve(prefix .. inside) end
 						end
 						allowed = ownType ~= nil and types.satisfies(ownType, targetType)
 					end
 					if not allowed then
-						diagnostic.add(self, string.format("'%s' is %s to %s", node.field, visibility,
-								targetType.name), node.start, node.stop, nil, "visibility")
+						diagnostic.add(self, string.format("'%s' is %s to %s", field, visibility,
+								typeName), nodeStart, nodeStop, nil, "visibility")
 					end
 				end
 			end
@@ -498,20 +906,21 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function deadCode(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local inferCtx = ctx.inferCtx
 	local scopeAt = ctx.scopeAt
-	---@type table<lye.analyzer.Scope, lye.parser.Node[]>
+	---@type table<lye.analyzer.Scope, integer[]>
 	local dead = {}
 	-- The chunk's statements are listed by the parser, so the walk is over statements rather than
 	-- over every node in the document, and the scope is asked once per statement.
-	for _, index in ipairs(parsed.topLevel) do
-		local node = parsed.nodes[index]
+	for index = 1, tree:topLevelCount() do
+		local node = tree:topLevelAt(index)
 		-- A reused item's dead-code findings travelled with its cached result; only the statement
 		-- this edit touched can add or remove one.
-		if not reused(ctx, node.start, node.stop) then
-		local scope = scopeAt(self, node.start)
-		---@type lye.parser.Node[]?
+		if not reused(ctx, tree:start(node), tree:stop(node)) then
+		local nodeStart = tree:start(node)
+		local scope = scopeAt(self, nodeStart)
+		---@type integer[]?
 		local list = dead[scope]
 		if not list then
 			list = {}
@@ -522,31 +931,35 @@ local function deadCode(ctx)
 	end
 	--- The call a statement ends on, when that call never comes back: `error("x")`, and also
 	--- `local value = error("x")`, whose declaration never finishes either.
-	---@param node lye.parser.Node
+	---@param node integer
 	local function neverStatement(node)
+		local kind = tree:kind(node)
 		local call
-		if node.kind == "call" then
+		if kind == NODE_KIND.call then
 			call = node
-		elseif node.kind == "local" or node.kind == "assignment" then
-			local valueIdx = node.valueIdx or (node.children and node.children[#node.children])
-			local value = valueIdx and parsed.nodes[valueIdx]
-			if not value or value.kind ~= "call" then return nil end
-			call = value
+		elseif kind == NODE_KIND.localName or kind == NODE_KIND.assignment then
+			local valueIdx = tree:valueIndex(node)
+			if not valueIdx then
+				local count = tree:childCount(node)
+				valueIdx = count >= 1 and tree:childAt(node, count) or nil
+			end
+			if not valueIdx or tree:kind(valueIdx) ~= NODE_KIND.call then return nil end
+			call = valueIdx
 		else
 			return nil
 		end
-		if infer.at(inferCtx, call.index).variant ~= "never" then return nil end
-		return callLabel(parsed, call)
+		if infer.at(inferCtx, call):kind() ~= KIND.never then return nil end
+		return callLabel(tree, call)
 	end
 
 	for _, list in pairs(dead) do
-		table.sort(list, startsBefore)
+		table.sort(list, function(left, right) return startsBefore(ctx, left, right) end)
 		---@type string?
 		local stopped
-		---@type lye.parser.Node?
+		---@type integer?
 		local stopping
 		for _, node in ipairs(list) do
-			if not reused(ctx, node.start, node.stop) then
+			if not reused(ctx, tree:start(node), tree:stop(node)) then
 			-- What cannot run is what comes *after* the call that never comes back. The call itself is
 			-- not it, and a block lists a statement more than once — the call, and whatever the arena
 			-- holds over the same span — so being a different node is not enough: the statement has to
@@ -554,9 +967,10 @@ local function deadCode(ctx)
 			-- `error(...)` call as the thing that could not run, which is the opposite of true.
 			if stopped ~= nil and stopping ~= nil then
 				---@cast stopped string
-				---@cast stopping lye.parser.Node
-				if node.start > stopping.stop then
-					diagnostic.add(self, string.format("%s never returns, so this cannot run", stopped), node.start, node.stop, 1, "dead-code")
+				---@cast stopping integer
+				if tree:start(node) > tree:stop(stopping) then
+					diagnostic.add(self, string.format("%s never returns, so this cannot run", stopped),
+						tree:start(node), tree:stop(node), 1, "dead-code")
 					break
 				end
 			end
@@ -572,16 +986,16 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function arithmeticChecks(ctx)
-	local parsed, self = ctx.parsed, ctx.self
-	local inferCtx = ctx.inferCtx
+	local tree, self = ctx.tree, ctx.self
 	local ARITHMETIC = ctx.arithmetic
-	for _, node in ipairs(ctx.nodesOf("binary")) do
-		if not reused(ctx, node.start, node.stop) then
-		if ARITHMETIC[node.op] then
-			local op = node.op
-			---@cast op string
-			local left = infer.at(inferCtx, node.left)
-			local right = infer.at(inferCtx, node.right)
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.binary)) do
+		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+		if not reused(ctx, nodeStart, nodeStop) then
+		local op = tree:op(node)
+		if op and ARITHMETIC[op] then
+			local leftIdx, rightIdx = tree:left(node), tree:right(node)
+			local left = typeOfNode(ctx, leftIdx)
+			local right = typeOfNode(ctx, rightIdx)
 			-- A type that answers this operator with a metamethod decides what the operands may be, so the
 			-- metamethod's parameters are what is checked.
 			local metamethod = left and right and types.metamethodFor(op, left, right)
@@ -590,34 +1004,35 @@ local function arithmeticChecks(ctx)
 				-- `---@operator add(number): number` is `self + number` or `number + self`, so the
 				-- operand that declared the operator is the class itself and the parameter is what
 				-- the operand written beside it has to be.
-				local single = #metamethod.params == 1
+				local single = metamethod:paramCount() == 1
 				local name = types.metamethodName(op)
 				local onLeft = name ~= nil and left ~= nil and types.metamethod(left, name) == metamethod
-				for position, operandIdx in ipairs({ node.left, node.right }) do
-					local operand = parsed.nodes[operandIdx]
-					---@type lye.doc.Type?
+				for position = 1, 2 do
+					local operand = position == 1 and leftIdx or rightIdx
+					---@type lye.Type?
 					local wanted
 					if single then
 						local other = onLeft and 2 or 1
-						if position == other then wanted = metamethod.params[1] end
+						if position == other then wanted = metamethod:paramAt(1) end
 					else
-						wanted = metamethod.params[position]
+						wanted = metamethod:paramAt(position)
 					end
-					---@type lye.doc.Type?
+					---@type lye.Type?
 					local actual = position == 1 and left or right
 					if operand and wanted and actual and types.mismatch(wanted, actual, op) then
-						diagnostic.add(self, string.format("'%s' takes %s on the %s, but this is %s", node.op,
+						diagnostic.add(self, string.format("'%s' takes %s on the %s, but this is %s", op,
 								types.display(wanted), position == 1 and "left" or "right",
-								types.display(actual)), operand.start, operand.stop, 1, "operator")
+								types.display(actual)), tree:start(operand), tree:stop(operand), 1, "operator")
 					end
 				end
 			else
-				for _, operandIdx in ipairs({ node.left, node.right }) do
-					local operand = parsed.nodes[operandIdx]
-					local operandType = operand and infer.at(inferCtx, operandIdx)
+				for position = 1, 2 do
+					local operand = position == 1 and leftIdx or rightIdx
+					local operandType = operand and typeOfNode(ctx, operand)
 					if operandType and isNeverNumeric(operandType) then
 						diagnostic.add(self, string.format("'%s' needs numbers, but this is a %s",
-								node.op, types.display(operandType)), operand.start, operand.stop, 1, "operator")
+								op, types.display(types.widenLiteral(operandType))),
+							tree:start(operand), tree:stop(operand), 1, "operator")
 					end
 				end
 			end
@@ -631,27 +1046,29 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function indexedReads(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local inferCtx = ctx.inferCtx
-	for _, node in ipairs(ctx.nodesOf("index")) do
-		if not reused(ctx, node.start, node.stop) then
-		if node.isDynamic == true and node.target and node.key then
-			local base = infer.at(inferCtx, node.target)
-			local key = infer.at(inferCtx, node.key)
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do
+		if not reused(ctx, tree:start(node), tree:stop(node)) then
+		local target = tree:target(node)
+		local keyIdx = tree:key(node)
+		if tree:is(node, NODE_FLAG.DYNAMIC) and target and keyIdx then
+			local base = infer.at(inferCtx, target)
+			local key = infer.at(inferCtx, keyIdx)
 			-- A value whose metatable answers `__index`/`__newindex` can be indexed whatever its
 			-- class declares: `lua.Table` is written `argTbl[0] = v` for that very reason, and the
 			-- metamethod is the class saying it holds things at keys.
-			local parent = node.parent and parsed.nodes[node.parent]
-			local isWrite = parent and parent.kind == "assignment" and parent.target == node.index
+			local parent = tree:parent(node)
+			local isWrite = parent and tree:kind(parent) == NODE_KIND.assignment
+				and tree:target(parent) == node
 			local answers = base and types.metamethod(base, isWrite and "__newindex" or "__index")
 			-- C memory is read with a number: `int[2][1]` and `p[0]` are what the pointers and
 			-- arrays a cdef declares are for, and the engine allows the index.
-			if base and base.variant == "class" and not base.indexed and not answers
+			if base and base:kind() == KIND.class and not base:indexed() and not answers
 				and not types.isCData(base)
-				and key and key.variant == "number" then
-				local at = parsed.nodes[node.key]
+				and key and key:kind() == KIND.number then
 				diagnostic.add(self, string.format("%s cannot be indexed by a number", types.describe(base)),
-					at.start, at.stop, nil, "index")
+					tree:start(keyIdx), tree:stop(keyIdx), nil, "index")
 			end
 		end
 		end
@@ -663,7 +1080,7 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function globalNames(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local signatures = ctx.signatures
 	local scopeAt, lookupIn = ctx.scopeAt, ctx.lookupIn
 	local prepared = ctx.prepared
@@ -686,20 +1103,26 @@ local function globalNames(ctx)
 	-- The definitions declare globals of their own: `arg`, `_VERSION`, and whatever else the
 	-- standard library puts in the environment.
 	for name in pairs(prepared and prepared.globalNames or {}) do globals[name] = true end
-	for _, node in ipairs(parsed.nodes) do
-		local name = node.kind == "prefix" and node.callee
+	-- Every name read is recorded, including one inside an item whose result was reused: an unused
+	-- local is judged by all of its readers, and the reading items may be different ones. The
+	-- incremental node list holds only the dirty items, so it cannot be the walk here; the
+	-- parser's list of name nodes covers the whole document and needs no arena-wide scan.
+	for at = 1, tree:kindCount(NODE_KIND.prefix) do
+		local node = tree:kindAt(NODE_KIND.prefix, at)
+		local name = tree:callee(node)
 		if name then
-			local found = lookupIn(scopeAt(self, node.start), name, node.start)
+			local start = tree:start(node)
+			local found = lookupIn(scopeAt(self, start), name, start)
 			if found then
-				found.references[#found.references + 1] = node.start
-				self.byStart[node.start] = found
-			elseif not globals[name] and not reused(ctx, node.start, node.start + #name - 1) then
+				found.references[#found.references + 1] = start
+				self.byStart[start] = found
+			elseif not globals[name] and not reused(ctx, start, start + #name - 1) then
 				-- A name nothing declares and nothing in the definitions declares either: the reader is asking
 				-- for a global that is not there. A global assigned in this file is in `self.variables`.
 				-- The reference is recorded whether or not the item is reused: an unused local is
 				-- judged by all of its readers, and the reading items may be different ones.
 				diagnostic.add(self, string.format("undefined global `%s`", name),
-					node.start, node.start + #name - 1, 2, "undefined-global")
+					start, start + #name - 1, 2, "undefined-global")
 			end
 		end
 	end
@@ -716,17 +1139,21 @@ end
 --- signature describing a parameter the body does not have.
 ---@param ctx lye.analyzer.CheckContext
 local function paramNames(ctx)
-	local parsed, self = ctx.parsed, ctx.self
-	for _, declaration in ipairs(parsed.declarations) do
-		local signature = ctx.signatures[declaration.name]
+	local tree, self = ctx.tree, ctx.self
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		local declarationName = declaration:name()
+		local signature = declarationName and ctx.signatures[declarationName] or nil
 		-- The signature records which declaration its annotations were read from, and a name
 		-- declared twice keeps only the last: checking the others would report their annotations
 		-- against the wrong body.
-		if signature and signature.declaration == declaration and #signature.params > 0 then
-			local body = declaration.valueIdx and parsed.nodes[declaration.valueIdx]
-			if body and body.kind == "function" then
+		if signature and sameDeclaration(signature.declaration, declaration) and #signature.params > 0 then
+			local body = declaration:valueIndex()
+			if body and tree:kind(body) == NODE_KIND["function"] then
 				local taken = {}
-				for _, param in ipairs(body.params or {}) do taken[param.name] = true end
+				for paramIndex = 1, tree:parameterCount(body) do
+					taken[tree:declaration(tree:parameterIdAt(body, paramIndex)):name()] = true
+				end
 				for _, annotation in ipairs(signature.params) do
 					local name = annotation.name
 					-- `...` is how the variadic parameter is annotated, and it has no name of its own.
@@ -755,7 +1182,7 @@ local function unusedLocals(ctx)
 			local declaration = variable.declaration
 			if not ctx.self.isDefinition then
 				diagnostic.add(ctx.self, string.format("unused local `%s`", variable.name),
-					declaration.start, declaration.stop, 2, "unused-local")
+					declaration:start(), declaration:stop(), 2, "unused-local")
 			end
 		end
 	end
@@ -766,35 +1193,35 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local function callbackReturns(ctx)
-	local parsed, self = ctx.parsed, ctx.self
+	local tree, self = ctx.tree, ctx.self
 	local callbackReturns = ctx.callbackReturns
 	local inferredReturnOf = ctx.inferredReturnOf
 	local annotatedBodies = ctx.annotatedBodies
 	for index, promised in pairs(callbackReturns) do
 		---@cast index integer
-		local node = parsed.nodes[index]
-		if node and not reused(ctx, node.start, node.stop) then
+		if not reused(ctx, tree:start(index), tree:stop(index)) then
 		local inferred = inferredReturnOf(index)
 		local gives = inferred and inferred ~= types.VOID
-		if not gives and promised.variant ~= "nil" and promised.variant ~= "void" then
+		local promisedKind = promised:kind()
+		if not gives and promisedKind ~= KIND["nil"] and promisedKind ~= KIND.void then
 			if not annotatedBodies[index] then
 				self.diagnostics[#self.diagnostics + 1] = {
 					message = string.format(
 						"the C signature says this returns %s, but nothing is returned",
 						types.display(promised)),
 					severity = 1,
-					start = parsed.nodes[index].start, stop = parsed.nodes[index].stop,
+					start = tree:start(index), stop = tree:stop(index),
 				}
 			end
-		elseif gives and promised.variant ~= "nil" and promised.variant ~= "void" then
+		elseif gives and promisedKind ~= KIND["nil"] and promisedKind ~= KIND.void then
 			-- A callback the C says returns nothing may still return a value: the engine discards
 			-- it, so there is nothing to be wrong about.
-			---@cast inferred lye.doc.Type
+			---@cast inferred lye.Type
 			local message = types.strictMismatch(promised, inferred, "the result")
 			if message then
 				self.diagnostics[#self.diagnostics + 1] = {
 					message = message, severity = 1,
-					start = parsed.nodes[index].start, stop = parsed.nodes[index].stop,
+					start = tree:start(index), stop = tree:stop(index),
 				}
 			end
 		end
@@ -812,30 +1239,19 @@ end
 --- is what `require("this.file")` means elsewhere. Read after typing, so its names are settled.
 ---@param ctx lye.analyzer.CheckContext
 local function moduleExport(ctx)
-	for _, node in ipairs(ctx.parsed.byKind["return"] or {}) do
+	local tree = ctx.tree
+	for index = 1, tree:kindCount(NODE_KIND.returnStmt) do
+		local node = tree:kindAt(NODE_KIND.returnStmt, index)
 		-- Top level means the scope it is written in is the file's own: `parent` says which node was
 		-- being built, which a statement inside a function body also answers with the root.
-		if node.kind == "return" and ctx.scopeAt(ctx.self, node.start) == ctx.self.root and not ctx.self.module then
-			---@type integer[]?
-			local children = node.children
-			local firstIdx
-			if children ~= nil then
-				---@cast children integer[]
-				firstIdx = children[1]
-			end
+		if ctx.scopeAt(ctx.self, tree:start(node)) == ctx.self.root and not ctx.self.module then
+			local firstIdx = tree:childCount(node) >= 1 and tree:childAt(node, 1) or nil
 			if firstIdx ~= nil then
-				---@cast firstIdx integer
 				-- A definition file returns the table it declares, and that table is the class the
 				-- annotations describe: `bit = {}` followed by `return bit` is `bitlib`. The
 				-- analyzer's own typing of a global declaration is an object it grows from
 				-- assignments, not the class, so the definitions' answer is asked first.
-				local firstNode = ctx.parsed.nodes[firstIdx]
-				---@type string?
-				local name
-				if firstNode ~= nil then
-					if firstNode.kind == "prefix" then name = firstNode.callee
-					elseif firstNode.kind == "name" then name = firstNode.name end
-				end
+				local name = tree:kind(firstIdx) == NODE_KIND.prefix and tree:callee(firstIdx) or nil
 				-- Only a definition file's global backing table is the class: a document's own
 				-- `local bit = {}` shadows the library and must answer as the value it built.
 				local className = ctx.self.isDefinition and name
@@ -846,17 +1262,19 @@ local function moduleExport(ctx)
 				-- in the callable the body built. The table the body grew holds the inferred one,
 				-- and a caller requiring this file read the body's type as the contract: a
 				-- `---@return boolean` over a body returning `1 + 1` became `2` on the other side.
-				if classType == nil and name ~= nil and held ~= nil and held.variant == "object" then
+				-- `className` is `false` rather than nil when the file declares no class, so a
+				-- `classType == nil` test here skipped every ordinary document.
+				if not classType and name ~= nil and held ~= nil and held:kind() == KIND.object then
 					---@cast name string
-					---@cast held lye.doc.Type
+					---@cast held lye.Type
 					local fields, rewritten = {}, false
-					for field, fieldType in pairs(held.fields) do
+					for field, fieldType in pairs(held:fields() or {}) do
 						---@cast field string
 						fields[field] = fieldType
 						local signature = ctx.signatures[name .. "." .. field]
 							or ctx.signatures[name .. ":" .. field]
 						local declaration = signature and signature.declaration
-						local variable = declaration and ctx.byDeclaration[declaration]
+						local variable = declaration and ctx.byDeclaration[declaration:index()]
 						local declared = variable and variable.declared
 						if declared == nil and signature ~= nil and declaration ~= nil
 							and (#signature.params > 0 or signature.returns ~= nil) then
@@ -864,15 +1282,59 @@ local function moduleExport(ctx)
 							-- not only what its body happened to do: another file reads these values.
 							declared = ctx.signatureTypeOf(declaration, signature)
 						end
-						if declared ~= nil then
-							---@cast declared lye.doc.Type
-							if types.isFn(declared) then
-								fields[field] = declared
-								rewritten = true
+						-- A field function the annotations name only parameters for has no declared
+						-- callable of its own; the body's settled one is the contract then. Its
+						-- result still has to cross the module boundary: a body that always raises
+						-- exports `never`, not the unknown the field was written as.
+						if declared == nil and signature ~= nil and declaration ~= nil
+							and signature.returns == nil and types.isFn(fieldType) then
+							declared = fieldType
+						end
+						-- The block above the field function is its contract, `@param` and
+						-- `@return` both: a caller in another file reads these values. A signature
+						-- that names parameters but no result promises nothing about one, so the
+						-- body's settled result is published in a copy of the callable.
+						local hasResult = signature ~= nil and signature.returns ~= nil
+						if declared ~= nil and types.isFn(declared) then
+							local settled = declared:returns()
+							if not hasResult
+							and (settled == nil or types.isMutable(settled) or settled:kind() == KIND.unknown) then
+								local valueIdx = declaration and declaration:valueIndex()
+								local values = valueIdx and ctx.inferredValuesOf(valueIdx) or nil
+								local inferred = values and values[1] or nil
+								if inferred ~= nil and not types.isMutable(inferred) then
+									local published = types.copy(declared)
+									if published ~= nil then
+										published:setReturns(inferred)
+										if values ~= nil and #values > 1 then
+											local list = {}
+											for index, value in ipairs(values) do list[index] = value end
+											published:setValues(list)
+										end
+										declared = published
+									end
+								end
 							end
+							fields[field] = declared
+							rewritten = true
 						end
 					end
-					if rewritten then held = types.object(fields, held.indexed) end
+					if rewritten then
+						-- A rewritten contract is still the shape the module's table constructor
+						-- built: the write map and the learned-field set are what say which fields a
+						-- value is guaranteed to have, and a fresh object without them reads every
+						-- module field as possibly nil.
+						local isInferred = held:isInferred()
+						local added, writes = held:addedFields(), held:fieldWrites()
+						local literals, widened = held:literalFields(), held:widenedFields()
+						local rebuilt = types.object(fields, held:indexed())
+						rebuilt:setFlag(FLAG.INFERRED, isInferred)
+						if type(added) == "table" then rebuilt:setAddedFields(added) end
+						if type(writes) == "table" then rebuilt:setFieldWrites(writes) end
+						if type(literals) == "table" then rebuilt:setLiteralFields(literals) end
+						if type(widened) == "table" then rebuilt:setWidenedFields(widened) end
+						held = rebuilt
+					end
 				end
 				ctx.self.module = held
 			end
@@ -883,42 +1345,44 @@ end
 
 checks.moduleExport = moduleExport
 
---- A value nothing is known about. `any` is the same promise from the other side: it names no
---- operation either, so indexing it, operating on it or passing it to a concrete parameter is a
---- use the analysis cannot check. Returning or storing it is not.
----@param held lye.doc.Type?
+--- A value nothing is known about, or `any`. Both may be used by the type rules, but a use the
+--- analysis cannot check is what `unknownUses` reports: an error for `unknown`, and `unsafe-any`
+--- for `any`. Returning or storing either is not a use.
+---@param held lye.Type?
 local function settledUnknown(held)
 	if not held then return false end
-	---@cast held lye.doc.Type
-	if held.variant == "union" then
-		for _, member in ipairs(held.types) do
-			if settledUnknown(member) then return true end
+	---@cast held lye.Type
+	local kind = held:kind()
+	if kind == KIND.union then
+		for index = 1, held:memberCount() do
+			if settledUnknown(held:memberAt(index)) then return true end
 		end
 		return false
 	end
-	if held.variant == "any" then return true end
-	if held.variant ~= "unknown" then return false end
-	---@cast held lye.doc.Type
+	if kind == KIND.any then return true end
+	if kind ~= KIND.unknown then return false end
 	return not types.isMutable(held)
 end
 
 --- The values a type can be when it is written as one or more string literals, or nil when it
 --- names a wider family. `type()` returns such a union, and comparing it with anything outside it
 --- cannot be true.
----@param held lye.doc.Type?
+---@param held lye.Type?
 ---@return table<string, boolean>?
 local function literalStrings(held)
 	if not held then return nil end
-	---@param member lye.doc.Type
+	---@param member lye.Type
 	local function one(member)
-		if member.variant ~= "extern" or type(member.name) ~= "string" then return nil end
-		local first, last = member.name:sub(1, 1), member.name:sub(-1)
+		if member:kind() ~= KIND.extern then return nil end
+		local name = member:name()
+		if type(name) ~= "string" then return nil end
+		local first, last = name:sub(1, 1), name:sub(-1)
 		if (first == '"' or first == "'") and last == first then return types.display(member) end
 	end
-	if held.variant == "union" then
+	if held:kind() == KIND.union then
 		local out = {}
-		for _, member in ipairs(held.types) do
-			local written = one(member)
+		for index = 1, held:memberCount() do
+			local written = one(held:memberAt(index))
 			if not written then return nil end
 			out[written] = true
 		end
@@ -933,32 +1397,81 @@ end
 --- is a mistake rather than a test that is simply false.
 ---@param ctx lye.analyzer.CheckContext
 local function comparisonChecks(ctx)
-	local parsed, self, inferCtx = ctx.parsed, ctx.self, ctx.inferCtx
-	for _, node in ipairs(ctx.nodesOf("binary")) do
-		if not reused(ctx, node.start, node.stop) then
-		if node.op == "==" or node.op == "~=" or node.op == "!=" then
-			local left = parsed.nodes[node.left]
-			local right = parsed.nodes[node.right]
+	local tree, self, inferCtx = ctx.tree, ctx.self, ctx.inferCtx
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.binary)) do
+		if not reused(ctx, tree:start(node), tree:stop(node)) then
+		local op = tree:op(node)
+		if op == "==" or op == "~=" or op == "!=" then
+			local left, right = tree:left(node), tree:right(node)
 			local literal, other, otherIdx
-			if left and left.kind == "string" then
-				literal, other, otherIdx = left, right, node.right
-			elseif right and right.kind == "string" then
-				literal, other, otherIdx = right, left, node.left
+			if left and tree:kind(left) == NODE_KIND.string then
+				literal, other, otherIdx = left, right, right
+			elseif right and tree:kind(right) == NODE_KIND.string then
+				literal, other, otherIdx = right, left, left
 			end
-			if literal and literal.value and other and otherIdx then
-				---@cast literal lye.parser.Node
-				---@cast other lye.parser.Node
-				---@cast otherIdx integer
-				local allowed = literalStrings(infer.at(inferCtx, otherIdx))
+			if literal and tree:value(literal) and other and otherIdx then
+				-- A name is read through its variable: inference may have cached the placeholder it
+				-- had before the variable settled, and an earlier pass saw only one of its writes.
+				---@type lye.Type?
+				local held
+				if tree:kind(other) == NODE_KIND.prefix then
+					local callee = tree:callee(other)
+					if callee then
+						local start = tree:start(other)
+						local variable = ctx.lookupIn(ctx.scopeAt(self, start), callee, start)
+						if variable then held = ctx.typeAt(self, variable, start) end
+					end
+				end
+				local allowed = literalStrings(held or infer.at(inferCtx, otherIdx))
+				-- A guard around the read narrows the value in this branch, and the comparison then
+				-- asks whether the literal is one the *field* can be, not one this branch left of
+				-- it: after `if x.variant == "number"` the other members are gone from the narrowed
+				-- union, and comparing against one of them is dead code rather than a type error.
+				-- The declared type of the base answers it, and a field of a union is the union of
+				-- that field over its members — `fieldOf` stops at the first member that has it.
+				local otherField = tree:kind(other) == NODE_KIND.index and tree:field(other) or nil
+				local otherTarget = otherField and tree:target(other) or nil
+				if allowed and otherField and otherTarget then
+					local named = tree:kind(otherTarget) == NODE_KIND.prefix and tree:callee(otherTarget) or nil
+					local variable = named and (function()
+						local start = tree:start(otherTarget)
+						return ctx.lookupIn(ctx.scopeAt(self, start), named, start)
+					end)() or nil
+					local declared = variable and variable.declared
+					-- An optional base still has the field on the values it does hold; the nil is
+					-- the absent value, and what the comparison asks about is what a reader has.
+					local present = declared and (types.excludeType(declared, types.NIL_TYPE) or declared)
+					local fieldType = present and types.indexResult(present, otherField)
+					local every = fieldType and literalStrings(fieldType)
+					if every then
+						for value in pairs(every) do allowed[value] = true end
+					end
+				end
 				if allowed then
-					local value = literal.value
+					local value = tree:value(literal)
 					---@cast value string
 					local written = types.display(types.stringValue(value))
-					if not allowed[written] then
-						local message = other.kind == "call" and other.callee == "type"
+					-- Every spelling the value can be is one the target narrowed an expression to:
+					-- the value is the analysis target's answer, and comparing it against another
+					-- platform's spelling guards the targets this analysis is not reading.
+					local isFoldedSpelling = false
+					local folded = inferCtx.foldedLiterals
+					if folded and next(folded) ~= nil then
+						isFoldedSpelling = true
+						for spelling in pairs(allowed) do
+							if not folded[spelling] then
+								isFoldedSpelling = false
+								break
+							end
+						end
+					end
+					if not allowed[written] and not isFoldedSpelling then
+						local isTypeCall = tree:kind(other) == NODE_KIND.call
+							and tree:calleeId(other) == STR.type
+						local message = isTypeCall
 							and string.format("%s is not a type `type` can return", written)
 							or string.format("%s is not one of the values this comparison allows", written)
-						diagnostic.add(self, message, literal.start, literal.stop, 1, "type")
+						diagnostic.add(self, message, tree:start(literal), tree:stop(literal), 1, "type")
 					end
 				end
 			end
@@ -969,148 +1482,453 @@ end
 
 --- Whether a type can be nil. `void` is the absence of a value in the same way, and a union may
 --- hold either member.
----@param held lye.doc.Type?
+---@param held lye.Type?
 ---@return boolean
 local function mayBeNil(held)
 	if not held then return false end
-	if held.variant == "nil" or held.variant == "void" then return true end
-	if held.variant == "union" then
-		for _, member in ipairs(held.types) do
-			if mayBeNil(member) then return true end
+	local kind = held:kind()
+	if kind == KIND["nil"] or kind == KIND.void then return true end
+	if kind == KIND.union then
+		for index = 1, held:memberCount() do
+			if mayBeNil(held:memberAt(index)) then return true end
 		end
 	end
 	return false
 end
 
 --- Whether every value of a type is nil, so an access cannot be guarded by a value being there.
----@param held lye.doc.Type?
+---@param held lye.Type?
 local function isNil(held)
-	return held ~= nil and (held.variant == "nil" or held.variant == "void")
+	if held == nil then return false end
+	local kind = held:kind()
+	return kind == KIND["nil"] or kind == KIND.void
+end
+
+--- Whether a type is a string: the `string` family or one string value, which is what a literal is.
+---@param held lye.Type?
+local function isStringish(held)
+	return held ~= nil and (held:kind() == KIND.string or types.stringValueOf(held) ~= nil)
+end
+
+-- The values each operator takes when no metamethod answers for it. `..` and the comparisons
+-- accept numbers and strings, `#` takes a length, and unary `-` converts a numeric string.
+local CONCAT_KINDS = { [KIND.number] = true, [KIND.string] = true }
+local COMPARE_KINDS = { [KIND.number] = true, [KIND.string] = true }
+local LENGTH_KINDS = { [KIND.string] = true, [KIND.table] = true, [KIND.object] = true, [KIND.array] = true }
+local NEGATE_KINDS = { [KIND.number] = true, [KIND.string] = true }
+local COMPARISONS = { ["<"] = true, ["<="] = true, [">"] = true, [">="] = true }
+local NUMBER_KINDS = { [KIND.number] = true }
+local PASSES_NIL = { ["and"] = true, ["or"] = true, ["=="] = true, ["~="] = true, ["!="] = true, ["??"] = true }
+
+--- Whether a value can never be what an operator takes. A union is only never when every member
+--- is; `any`, an unsettled unknown, a named external and a class may stand for a metamethod, and
+--- nothing is claimed about them.
+---@param held lye.Type
+---@param kinds table<integer, boolean> the kind ids the operator takes
+local function neverOneOf(held, kinds)
+	local kind = held:kind()
+	if kind == KIND.union then
+		local count = held:memberCount()
+		if count == 0 then return false end
+		for index = 1, count do
+			if not neverOneOf(held:memberAt(index), kinds) then return false end
+		end
+		return true
+	end
+	-- A string value is a string, and one that spells a number is also what arithmetic coerces.
+	local value = types.stringValueOf(held)
+	if value ~= nil then
+		return kinds[KIND.string] ~= true and not (kinds[KIND.number] and tonumber(value) ~= nil)
+	end
+	if kind == KIND.any or kind == KIND.unknown or kind == KIND.extern
+		or kind == KIND.class or kind == KIND.intersection or kind == KIND.never then
+		return false
+	end
+	return kinds[kind] ~= true
+end
+
+--- The kind a comparison decides between, when the value has one: `<` compares two numbers or
+--- two strings, and any other pairing needs a metamethod.
+---@param held lye.Type
+---@return string?
+local function compareKind(held)
+	if held:kind() == KIND.number then return "number" end
+	if isStringish(held) then return "string" end
+end
+
+--- What a value is, for an operator message: "a number", "a table", "nil". A literal type
+--- prints as its own value, which reads wrong in "this is 5".
+---@param held lye.Type
+---@return string
+local function operatorKind(held)
+	local kind = held:kind()
+	if kind == KIND["nil"] or kind == KIND.void then return "nil" end
+	if kind == KIND.table or kind == KIND.object or kind == KIND.array then return "a table" end
+	if isStringish(held) then return "a string" end
+	if kind == KIND.number then return "a number" end
+	if kind == KIND.boolean then return "a boolean" end
+	if kind == KIND.fn then return "a function" end
+	return types.display(held)
+end
+
+--- Operators on values that can never take them, and operands that may be absent. Arithmetic
+--- has its own check; this covers concatenation, the comparisons, the unary operators and the
+--- compound assignments, all of which can fail before a value is ever read.
+---@param ctx lye.analyzer.CheckContext
+local function operatorChecks(ctx)
+	local tree, self = ctx.tree, ctx.self
+	local ARITHMETIC = ctx.arithmetic
+
+	---@param op string
+	---@param operand integer
+	---@param held lye.Type
+	---@param takes string
+	local function reportOperand(op, operand, held, takes)
+		if reused(ctx, tree:start(operand), tree:stop(operand)) then return end
+		diagnostic.add(self, string.format("'%s' needs %s, but this is %s", op, takes, operatorKind(held)),
+			tree:start(operand), tree:stop(operand), 1, "operator")
+	end
+
+	--- A value that may be absent fails the operator before it computes anything. The nil-read
+	--- diagnostic is the one a field read on an optional already uses.
+	---@param operandIdx integer?
+	---@param held lye.Type?
+	local function reportOptional(operandIdx, held)
+		if not held or not mayBeNil(held) or isNil(held) or types.isOpaque(held) then return end
+		local operand = operandIdx
+		if not operand or tree:is(operand, NODE_FLAG.SAFE) then return end
+		-- A read on an optional base is reported by `nilReads`, which owns the target as well.
+		local kind = tree:kind(operand)
+		if kind == NODE_KIND.index or kind == NODE_KIND.call then
+			local target = tree:target(operand)
+			local base = target and typeOfNode(ctx, target)
+			if base and mayBeNil(base) and not types.isOpaque(base) then return end
+		end
+		if reused(ctx, tree:start(operand), tree:stop(operand)) then return end
+		diagnostic.add(self, "this value may be nil", tree:start(operand), tree:stop(operand), 1, "nil-read")
+	end
+
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.binary)) do
+		local op = tree:op(node)
+		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+		if op and not reused(ctx, nodeStart, nodeStop) then
+			local leftIdx, rightIdx = tree:left(node), tree:right(node)
+			local left = typeOfNode(ctx, leftIdx)
+			local right = typeOfNode(ctx, rightIdx)
+			if left and right then
+				if not PASSES_NIL[op] then
+					reportOptional(leftIdx, left)
+					reportOptional(rightIdx, right)
+				end
+				local metamethod
+				if op == ".." then
+					metamethod = types.metamethodFor("..", left, right)
+				elseif COMPARISONS[op] then
+					metamethod = types.metamethodFor(op, left, right)
+					-- `a > b` is `b < a` and `a >= b` is `b <= a`: Lua asks the right operand's
+					-- metamethod first, so the operands swap for those spellings.
+					if metamethod == nil and op == ">" then metamethod = types.metamethodFor("<", right, left) end
+					if metamethod == nil and op == ">=" then metamethod = types.metamethodFor("<=", right, left) end
+				end
+				if metamethod == nil then
+					if op == ".." then
+						local leftNode, rightNode = leftIdx, rightIdx
+						local leftBad = leftNode and neverOneOf(left, CONCAT_KINDS)
+						local rightBad = rightNode and neverOneOf(right, CONCAT_KINDS)
+						if leftBad then
+							reportOperand(op, leftNode, left, "strings or numbers")
+						elseif rightBad then
+							reportOperand(op, rightNode, right, "strings or numbers")
+						end
+					elseif COMPARISONS[op] then
+						local leftKind, rightKind = compareKind(left), compareKind(right)
+						local bad
+						if leftKind and rightKind then
+							bad = leftKind ~= rightKind
+						elseif leftKind then
+							bad = neverOneOf(right, COMPARE_KINDS)
+						elseif rightKind then
+							bad = neverOneOf(left, COMPARE_KINDS)
+						else
+							bad = neverOneOf(left, COMPARE_KINDS) and neverOneOf(right, COMPARE_KINDS)
+						end
+						if bad then
+							diagnostic.add(self, string.format(
+								"'%s' needs two numbers or two strings, but this compares %s with %s",
+								op, types.display(types.widenLiteral(left)), types.display(types.widenLiteral(right))),
+								nodeStart, nodeStop, 1, "operator")
+						end
+					end
+				end
+			end
+		end
+	end
+
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.unary)) do
+		local op = tree:op(node)
+		if (op == "#" or op == "-") and not reused(ctx, tree:start(node), tree:stop(node)) then
+			---@cast op string
+			local operandIdx = tree:operand(node)
+			local held = typeOfNode(ctx, operandIdx)
+			local operand = operandIdx
+			if held and operand then
+				local metamethod = types.metamethodFor(op == "-" and "unary-" or "#", held, held)
+				if not metamethod then
+					if mayBeNil(held) and not isNil(held) then
+						reportOptional(operandIdx, held)
+					elseif neverOneOf(held, op == "#" and LENGTH_KINDS or NEGATE_KINDS) then
+						reportOperand(op, operand, held, op == "#" and "a table or a string" or "a number")
+					end
+				end
+			end
+		end
+	end
+
+	-- `x += y` computes `x + y` and stores it back, so the operator's rules are the ones the
+	-- binary form has. The parser writes the assignment with the operator it names, and the
+	-- target is the left operand.
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.assignment)) do
+		local written = tree:op(node)
+		if written and written ~= "=" and not reused(ctx, tree:start(node), tree:stop(node)) then
+			local op = written:sub(1, -2)
+			---@cast op string
+			local targetIdx, valueIdx = tree:target(node), tree:valueIndex(node)
+			local target, value = targetIdx, valueIdx
+			if target and value and (ARITHMETIC[op] or op == "..") then
+				local left, right = typeOfNode(ctx, targetIdx), typeOfNode(ctx, valueIdx)
+				if left and right then
+					reportOptional(targetIdx, left)
+					reportOptional(valueIdx, right)
+					local metamethod = types.metamethodFor(op, left, right)
+					if not metamethod then
+						if op == ".." then
+							if neverOneOf(left, CONCAT_KINDS) then
+								reportOperand(op, target, left, "strings or numbers")
+							elseif neverOneOf(right, CONCAT_KINDS) then
+								reportOperand(op, value, right, "strings or numbers")
+							end
+						elseif neverOneOf(right, NUMBER_KINDS) then
+							reportOperand(op, value, right, "numbers")
+						elseif neverOneOf(left, NUMBER_KINDS) then
+							reportOperand(op, target, left, "numbers")
+						end
+					end
+				end
+			end
+		end
+	end
 end
 
 --- Reading a field of a value that may be absent, or calling one, fails at runtime. The checker
---- has always known the type was optional — this is what reports the read that forgot to narrow
---- it. `?.` is the access that says the absence is allowed, and its result is optional in turn.
----@param ctx lye.analyzer.CheckContext
+--- reads the type the value has there: a name narrowed by a guard or a write is not optional at
+--- the read. `?.` is the access that says the absence is allowed, and its result is optional in turn.
 ---@param ctx lye.analyzer.CheckContext
 local function nilReads(ctx)
-	local parsed, self, inferCtx = ctx.parsed, ctx.self, ctx.inferCtx
+	local tree, self = ctx.tree, ctx.self
 
-	---@param index integer?
-	---@return lye.doc.Type?
-	local function typeOfNode(index)
-		local node = index and parsed.nodes[index]
-		if node and node.kind == "prefix" and node.callee then
-			local variable = ctx.lookupIn(ctx.scopeAt(self, node.start), node.callee, node.start)
-			if variable then return ctx.typeAt(self, variable, node.start) end
+	---@param node integer
+	---@param target lye.Type
+	local function report(node, target)
+		if reused(ctx, tree:start(node), tree:stop(node)) then return end
+		local message = isNil(target) and "this value is nil" or "this value may be nil"
+		diagnostic.add(self, message, tree:start(node), tree:stop(node), 1, "nil-read")
+	end
+
+	---@param node integer
+	local function check(node)
+		local targetIdx = tree:target(node)
+		if not tree:inSafeChain(node) and targetIdx then
+			local target = typeOfNode(ctx, targetIdx)
+			if target and mayBeNil(target) and not types.isOpaque(target) then report(node, target) end
 		end
-		return index and infer.at(inferCtx, index) or nil
 	end
 
-	---@param node lye.parser.Node
-	---@param target lye.doc.Type
-	---@param what string
-	local function report(node, target, what)
-		if reused(ctx, node.start, node.stop) then return end
-		local message = isNil(target)
-			and string.format("%s is nil", what)
-			or string.format("%s may be nil", what)
-		diagnostic.add(self, message, node.start, node.stop, 1, "nil-read")
+	-- A target read is an index or a call; the parser lists both kinds, so the walk is over them
+	-- rather than over every node in the document.
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do check(node) end
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.call)) do check(node) end
+end
+
+--- A value that is not a function and answers no `__call` cannot be called; a value with no
+--- `__index` cannot be indexed. A class, a named external, an `any` and an unknown may carry the
+--- metamethod or stand for anything, so only the primitives and the plain tables are reported.
+---@param held lye.Type
+local function notCallable(held)
+	if types.isFn(held) or types.metamethod(held, "__call") then return false end
+	local kind = held:kind()
+	return kind == KIND["nil"] or kind == KIND.void or kind == KIND.number or isStringish(held)
+		or kind == KIND.boolean or kind == KIND.table or kind == KIND.object or kind == KIND.array
+end
+
+---@param held lye.Type
+local function notIndexable(held)
+	if types.metamethod(held, "__index") or types.metamethod(held, "__newindex") then return false end
+	local kind = held:kind()
+	return kind == KIND["nil"] or kind == KIND.void or kind == KIND.number or kind == KIND.boolean
+end
+
+--- The type named in a message: "nil", "a number", "a table".
+---@param held lye.Type
+local function accessKind(held)
+	local kind = held:kind()
+	if kind == KIND["nil"] or kind == KIND.void then return "nil" end
+	if kind == KIND.object or kind == KIND.array or kind == KIND.table then return "a table" end
+	if isStringish(held) then return "a string" end
+	if kind == KIND.number then return "a number" end
+	if kind == KIND.boolean then return "a boolean" end
+	local name = KIND_NAME[kind]
+	return name and ("a " .. name) or types.display(held)
+end
+
+--- `5()`, `false.x`, `local a = nil; a()`: an operation the value cannot answer. A method call
+--- is not checked against its receiver, because the callable is the field the receiver answers
+--- with, and calling a value of an unknown type is `unknownUses`'s report.
+---@param ctx lye.analyzer.CheckContext
+local function accessChecks(ctx)
+	local tree, self, inferCtx = ctx.tree, ctx.self, ctx.inferCtx
+
+	---@param node integer
+	---@param message string
+	local function report(node, message)
+		if reused(ctx, tree:start(node), tree:stop(node)) then return end
+		local code = tree:kind(node) == NODE_KIND.call and "call" or "index"
+		diagnostic.add(self, message, tree:start(node), tree:stop(node), 1, code)
 	end
 
-	-- A field the document writes a value to before the read is not read as absent at that
-	-- point: `self.cache = self.cache or {}` is how a lazy field is opened, and the declared `?`
-	-- describes the value before the write. This is flow-insensitive — it asks whether a non-nil
-	-- write happened anywhere above — which is what keeps the lazy-field idiom out of the report.
-	---@type table<string, { at: integer, valueIdx: integer? }[]>
-	local assigned = {}
-	for _, node in ipairs(parsed.nodes) do
-		if node.kind == "assignment" then
-			local name = names.writtenNameOf(parsed, node.target)
-			---@cast name string?
-			if name ~= nil then
-				---@type { at: integer, valueIdx: integer? }[]?
-				local list = assigned[name]
-				if not list then
-					list = {}
-					assigned[name] = list
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.call)) do
+		local targetIdx = tree:target(node)
+		if not tree:is(node, NODE_FLAG.SAFE) and targetIdx then
+			-- A field call is the field the target answers with; a plain call is the target
+			-- itself, which `calleeTypeOf` reports as nil when it is not callable at all.
+			local field = tree:field(node)
+			local callee
+			if field then
+				local base = typeOfNode(ctx, targetIdx)
+				-- A string answers fields through the library, not through a value: without the
+				-- definitions nothing is known about them, and with them the missing-field check
+				-- names the one that is not there.
+				if isStringish(base) then callee = nil
+				else
+					callee = infer.calleeTypeOf(inferCtx, node)
+					-- A field the receiver does not have is the missing-field check's report, and
+					-- calling the nil it reads as says the same thing a second time.
+					if callee and isNil(callee) and base and types.fieldOf(base, field) == nil then
+						callee = nil
+					end
 				end
-				list[#list + 1] = { at = node.start, valueIdx = node.valueIdx }
+			else
+				callee = typeOfNode(ctx, targetIdx)
+			end
+			if callee and notCallable(callee) then
+				report(node, string.format("cannot call %s", accessKind(callee)))
 			end
 		end
-	end
-	---@param node lye.parser.Node
-	---@return boolean
-	local function writtenNonNil(node)
-		local target = node.target and parsed.nodes[node.target]
-		local name = target and names.writtenNameOf(parsed, node.target)
-		---@cast name string?
-		local writes = assigned[name] or {}
-		for _, write in ipairs(writes) do
-			if write.at < node.start and write.valueIdx then
-				local held = infer.at(inferCtx, write.valueIdx)
-				if held and not mayBeNil(held) and not types.isOpaque(held) then return true end
-			end
-		end
-		return false
 	end
 
-	for _, node in ipairs(ctx.nodes or parsed.nodes) do
-		if not node.isSafe and (node.kind == "index" or node.kind == "call") and node.target then
-			local targetNode = parsed.nodes[node.target]
-			-- A local whose type holds nil because of one initializer is not an optional name:
-			-- the branches that assign a value before the read are not joined by the typing pass,
-			-- and reporting `if not x then x = {} end; x.y` would be a false positive. A declared
-			-- optional, a parameter that says so, or a field is a promise the reader can see.
-			local variable = targetNode and targetNode.kind == "prefix" and targetNode.callee
-				and ctx.lookupIn(ctx.scopeAt(self, targetNode.start), targetNode.callee, targetNode.start)
-			local checked = not variable or variable.declaredExplicit or variable.qualifier == "param"
-			if checked and not writtenNonNil(node) then
-				local target = typeOfNode(node.target)
-				if target and mayBeNil(target) and not types.isOpaque(target) then
-					report(node, target, node.kind == "call" and "this value" or "this value")
-				end
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do
+		local targetIdx = tree:target(node)
+		if not tree:is(node, NODE_FLAG.SAFE) and targetIdx then
+			local target = typeOfNode(ctx, targetIdx)
+			local parent = tree:parent(node)
+			local isWrite = parent ~= nil and tree:kind(parent) == NODE_KIND.assignment
+				and tree:target(parent) == node
+			-- A read through a name that may be absent is the nil-read check's report; a write (or
+			-- a value that is not a name) has no such check.
+			local named = tree:kind(targetIdx) == NODE_KIND.prefix and tree:calleeId(targetIdx) ~= 0
+			local nilHandled = isNil(target) and not isWrite and named
+			local nilReported = target ~= nil and notIndexable(target)
+				and (not isNil(target) or not nilHandled)
+			if nilReported then
+				report(node, string.format("cannot index %s", accessKind(target --[[@as lye.Type]])))
+			elseif isStringish(target) and isWrite then
+				-- A string's metatable answers reads; it has no `__newindex`, so a write fails.
+				report(node, "cannot index a string")
 			end
 		end
+	end
+end
+
+--- The table a string's metatable sends a field read to. A document may be read with definitions
+--- that do not declare it, and then nothing is known about the fields a string has.
+---@param ctx lye.analyzer.CheckContext
+local function stringLibrary(ctx)
+	local library = ctx.resolve("string")
+	if library then
+		local kind = library:kind()
+		if kind == KIND.class or kind == KIND.object then return library end
 	end
 end
 
 --- Whether an object-shaped member declares the field a read asks for. An index signature of
 --- string keys answers for every name, and `nil` is not a shape that can answer.
----@param member lye.doc.Type
+---@param member lye.Type
 ---@param field string
----@return boolean? known nil when the member is a class or a name the checker cannot see into
-local function fieldKnown(member, field)
-	if member.variant == "nil" then return nil end
+---@param depth integer? how many metatables were followed already
+local function fieldKnown(member, field, depth)
+	depth = depth or 0
+	if depth > 8 then return nil end
+	local kind = member:kind()
+	if kind == KIND["nil"] then return nil end
 	-- A table literal with no shape yet is a table being built: a read of a field it does not
 	-- name says nothing about the field not existing.
 	if types.isUnknownShape(member) then return nil end
-	if member.variant == "intersection" then
+	if kind == KIND.intersection then
 		local unknown
-		for _, one in ipairs(member.types) do
-			local known = fieldKnown(one, field)
+		for index = 1, member:memberCount() do
+			local known = fieldKnown(member:memberAt(index), field, depth + 1)
 			if known == true then return true end
 			if known == nil then unknown = true end
 		end
 		return unknown and nil or false
 	end
-	if member.variant == "object" then
-		if member.fields[field] then return true end
-		return (member.indexed and member.indexed.key == "string") == true
-	end
-	if member.variant == "class" then
-		if member.fields[field] then return true end
-		-- A parent declared in another file is a type beside this class, not a field of it.
-		for _, parent in ipairs(member.parents or {}) do
-			if fieldKnown(parent, field) == true then return true end
+	if kind == KIND.object then
+		if member:field(field) then return true end
+		-- A map is a lookup, not a shape: a name read from it is one of the keys it holds.
+		local indexed = member:indexed()
+		if indexed ~= nil then return true end
+		-- A read the object does not carry goes to its metatable's `__index`; a function there
+		-- answers with a value nothing here can know, so only a table can be followed.
+		local metatable = member:metatable()
+		if metatable then
+			local metatableKind = metatable:kind()
+			local index
+			if metatableKind == KIND.object or metatableKind == KIND.class then
+				local fields = metatable:fields()
+				index = fields and fields.__index
+			end
+			if not index then return fieldKnown(metatable, field, depth + 1) end
+			if index:kind() ~= KIND.fn then return fieldKnown(index, field, depth + 1) end
+			return nil
 		end
-		-- An index signature or a metatable can answer a name the class did not declare.
-		if (member.indexed and member.indexed.key == "string") or member.metatable then return nil end
+		return false
+	end
+	if kind == KIND.class then
+		if member:field(field) then return true end
+		-- A parent declared in another file is a type beside this class, not a field of it.
+		for index = 1, member:parentCount() do
+			if fieldKnown(member:parentAt(index), field, depth + 1) == true then return true end
+		end
+		-- An index signature can answer a name the class did not declare.
+		local indexed = member:indexed()
+		if indexed and indexed.key == "string" then return nil end
+		-- A class carries the metatable a `setmetatable` gave it. Reading through its `__index`
+		-- is how an instance finds the class's methods, and the answer is as knowable as the
+		-- table it lands in — a metatable naming this class is the class itself.
+		local metatable = member:metatable()
+		if metatable and metatable ~= member then
+			local metatableKind = metatable:kind()
+			local index
+			if metatableKind == KIND.object or metatableKind == KIND.class then
+				local fields = metatable:fields()
+				index = fields and fields.__index
+			end
+			if not index then return fieldKnown(metatable, field, depth + 1) end
+			if index:kind() ~= KIND.fn then return fieldKnown(index, field, depth + 1) end
+			return nil
+		end
 		-- A class with no fields at all is a marker or a build target; leave it open. One with a
 		-- declared shape is a promise, and a write to a missing field is already reported.
-		local count = 0
-		for _ in pairs(member.fields) do count += 1 end
-		if count > 0 then return false end
+		if member:fieldCount() > 0 then return false end
 		return nil
 	end
 	return nil
@@ -1119,12 +1937,10 @@ end
 --- Whether a shape is a plain object literal small enough to reason about. The analyzer's own
 --- type descriptions are wide tagged unions; a missing-field report there is a narrowing question,
 --- not a shape question, and it is left to the branch checks.
----@param member lye.doc.Type
+---@param member lye.Type
 local function simpleShape(member)
-	if member.variant ~= "object" or member.fields.variant then return false end
-	local count = 0
-	for _ in pairs(member.fields) do count += 1 end
-	return count <= 3
+	if member:kind() ~= KIND.object or member:field("variant") then return false end
+	return member:fieldCount() <= 3
 end
 
 --- A field read on a shape that never declared it is a mistake, and so is a read on a union where
@@ -1134,56 +1950,82 @@ end
 --- alone. A bare `table` says nothing about its members.
 ---@param ctx lye.analyzer.CheckContext
 local function missingFieldReads(ctx)
-	local parsed, self, inferCtx = ctx.parsed, ctx.self, ctx.inferCtx
-	for _, node in ipairs(ctx.nodesOf("index")) do
-		if not reused(ctx, node.start, node.stop) then
-		if node.field and node.target and not node.isSafe then
-			local parent = node.parent and parsed.nodes[node.parent]
-			local isWrite = parent and parent.kind == "assignment" and parent.target == node.index
+	local tree, self, inferCtx = ctx.tree, ctx.self, ctx.inferCtx
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do
+		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+		local targetIdx = tree:target(node)
+		if not reused(ctx, nodeStart, nodeStop) then
+		local field = tree:field(node)
+		if field and targetIdx and not tree:is(node, NODE_FLAG.SAFE) then
+			local parent = tree:parent(node)
+			local isWrite = parent and tree:kind(parent) == NODE_KIND.assignment
+				and tree:target(parent) == node
 			if not isWrite then
-				local target = infer.at(inferCtx, node.target)
-				local field = node.field
+				local target = infer.at(inferCtx, targetIdx)
 				---@cast field string
-				if target ~= nil and not types.isOpaque(target) and not types.isUnknownShape(target) then
-					---@cast target lye.doc.Type
+				if isStringish(target) then
+					-- A string reads its metatable's `__index` table, which is the `string` library.
+					-- A name the library does not declare reads nil, so it is not a method.
+					local library = stringLibrary(ctx)
+					if library ~= nil and field:sub(1, 2) ~= "__" and not types.fieldOf(library, field) then
+						diagnostic.add(self, string.format("`%s` is not a field of string", field),
+							nodeStart, nodeStop, 1, "missing-field")
+					end
+				elseif target ~= nil and not types.isOpaque(target) and not types.isUnknownShape(target) then
+					---@cast target lye.Type
 					local has, missing, checkable = false, false, true
-					local isUnion = target.variant == "union"
-					if isUnion then
-						for _, member in ipairs(target.types) do
-							if member.variant == "class" then
+					local targetKind = target:kind()
+					local isUnion = targetKind == KIND.union
+					-- A union of shapes read from table constructors is a list of object literals:
+					-- one member may carry a field the others do not, and a read of it is nil on
+					-- the rest rather than a mistake. This is how a program builds a heterogeneous
+					-- list, and TypeScript normalizes an object literal the same way. A declared
+					-- union stays strict, because its members were written down as the alternatives.
+					local isInferredUnion = isUnion and types.isInferredUnion(target)
+					if isUnion and not isInferredUnion then
+						for index = 1, target:memberCount() do
+							local member = target:memberAt(index)
+							local memberKind = member:kind()
+							if memberKind == KIND.class then
 								-- A class can grow a field from a method at runtime, and a union read
 								-- is a discriminant question for the branch checks, not a shape check.
 								checkable = false
 								break
 							end
-							if member.variant ~= "object" and member.variant ~= "nil" then
+							if memberKind ~= KIND.object and memberKind ~= KIND["nil"] then
 								-- A union of callable, array, conditional, extern and object members
 								-- is a description of a value, not a shape: the field may belong to
 								-- whichever member the branch narrowed to.
 								checkable = false
 								break
 							end
-							if not simpleShape(member) and member.variant ~= "nil" then
+							if not simpleShape(member) and memberKind ~= KIND["nil"] then
 								checkable = false
 								break
 							end
 						end
 					end
-					if checkable and isUnion then
-						for _, member in ipairs(target.types) do
-							local known = fieldKnown(member, field)
-							if known == true then has = true elseif known == false then missing = true end
+					if isUnion then
+						if checkable and not isInferredUnion then
+							for index = 1, target:memberCount() do
+								local member = target:memberAt(index)
+								local known = fieldKnown(member, field)
+								if known == true then has = true elseif known == false then missing = true end
+							end
 						end
 					else
 						local known = fieldKnown(target, field)
-						if known == false and (simpleShape(target) or target.variant == "class") then missing = true end
+						local mapped = targetKind == KIND.object and target:metatable() ~= nil
+						if known == false and (simpleShape(target) or targetKind == KIND.class or mapped) then
+							missing = true
+						end
 					end
 					if missing and has then
 						diagnostic.add(self, string.format("`%s` is not a field of every member of this union",
-							node.field), node.start, node.stop, 1, "missing-field")
-					elseif missing and (target.variant == "object" or target.variant == "class") then
+							field), nodeStart, nodeStop, 1, "missing-field")
+					elseif missing and (targetKind == KIND.object or targetKind == KIND.class) then
 						diagnostic.add(self, string.format("`%s` is not a field of %s",
-							node.field, types.display(target)), node.start, node.stop, 1, "missing-field")
+							field, types.display(target)), nodeStart, nodeStop, 1, "missing-field")
 					end
 				end
 			end
@@ -1195,96 +2037,193 @@ local function missingFieldReads(ctx)
 	-- class's field table the same way a read does. A class may answer through `__index`, and a
 	-- method another file declares is in the table the class was seeded with, so only a class
 	-- whose table is complete and has no answer is reported.
-	for _, node in ipairs(ctx.nodesOf("call")) do
-		if not reused(ctx, node.start, node.stop) and node.field and node.target and not node.isSafe then
-			local target = infer.at(inferCtx, node.target)
-			if self.methodsComplete and target and target.variant == "class"
-				and not types.isOpaque(target)
-				and (target.fromDocument or target.hasWorkspaceMethods) then
-				local known = fieldKnown(target, node.field)
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.call)) do
+		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
+		local callField = tree:field(node)
+		local callTarget = tree:target(node)
+		if not reused(ctx, nodeStart, nodeStop) and callField and callTarget
+			and not tree:is(node, NODE_FLAG.SAFE) then
+			local target = infer.at(inferCtx, callTarget)
+			if isStringish(target) then
+				local field = callField
+				local library = stringLibrary(ctx)
+				if library ~= nil and field:sub(1, 2) ~= "__" and not types.fieldOf(library, field) then
+					diagnostic.add(self, string.format("`%s` is not a field of string", field),
+						nodeStart, nodeStop, 1, "missing-field")
+				end
+			-- A value built from a table literal answers through the metatable it was given, and
+			-- this document holds that table's fields: no workspace method index is needed. A
+			-- class's methods may live in another file, so that half waits for the index.
+			elseif target ~= nil and not types.isOpaque(target)
+				and (target:kind() == KIND.object and target:metatable() ~= nil
+					or (self.methodsComplete and target:kind() == KIND.class
+						and (target:isFromDocument() or target:hasWorkspaceMethods()))) then
+				local known = fieldKnown(target, callField)
 				if known == false then
 					diagnostic.add(self, string.format("`%s` is not a field of %s",
-						node.field, types.display(target)), node.start, node.stop, 1, "missing-field")
+						callField, types.display(target)), nodeStart, nodeStop, 1, "missing-field")
 				end
 			end
 		end
 	end
 end
 
---- Reading, operating on or calling an unknown answer is an error. Passing one on, returning it or
---- storing it is not: an editor asking what a value is may legitimately get `unknown`, and the
---- program has not used the answer for anything yet.
+--- Reading, operating on or calling an answer the analysis cannot see into is a use. `unknown`
+--- is an error: nothing is known about it, so no operation can be checked. `any` names every
+--- operation, so the type rules allow the use and `unsafe-any` reports it instead — off unless a
+--- workspace asks. Passing one on, returning it or storing it is not one of these uses; the
+--- destination's own check reports an `any` stored in a typed place.
 ---@param ctx lye.analyzer.CheckContext
 local function unknownUses(ctx)
 	-- A definition file is a declaration, not a program: its bodies are stubs and its unannotated
 	-- values say nothing about a running program.
 	if ctx.self.isDefinition then return end
-	local parsed, inferCtx, self = ctx.parsed, ctx.inferCtx, ctx.self
+	local tree, inferCtx, self = ctx.tree, ctx.inferCtx, ctx.self
 
-	---@param node lye.parser.Node
+	---@param node integer
 	---@param message string
 	local function reportUnknown(node, message)
-		if reused(ctx, node.start, node.stop) then return end
-		diagnostic.add(self, message, node.start, node.stop, 1, "unknown")
+		if reused(ctx, tree:start(node), tree:stop(node)) then return end
+		diagnostic.add(self, message, tree:start(node), tree:stop(node), 1, "unknown")
 	end
 
-	-- The type of an expression as the analysis now has it. A name is read through its variable,
-	-- because inference may have cached the placeholder it had before the variable settled.
+	---@param node integer
+	local function reportUnsafe(node)
+		if reused(ctx, tree:start(node), tree:stop(node)) then return end
+		diagnostic.add(self, diagnostic.UNSAFE_ANY, tree:start(node), tree:stop(node), 3, "unsafe-any")
+	end
+
+	--- The finding one use of an opaque value gets. `unknown` is the loud one even when the other
+	--- operand is `any`: a value that may be unknown cannot be used at all.
+	---@param node integer
+	---@param held lye.Type?
+	---@param message string the finding an `unknown` would get
+	local function reportUse(node, held, message)
+		if types.isSettledUnknown(held) then
+			reportUnknown(node, message)
+		elseif settledAny(held) then
+			reportUnsafe(node)
+		end
+	end
+
+	-- Whether the value at a node came out of a `require` that found nothing. The import itself is
+	-- reported where it is written, by the caller that knows which module paths exist; reporting
+	-- every read of it as a use of an unknown value buries the file in duplicates of that one
+	-- problem, for a name whose type has been answered already.
 	---@param index integer?
-	---@return lye.doc.Type?
-	local function typeOfNode(index)
-		local node = index and parsed.nodes[index]
-		if node and node.kind == "prefix" and node.callee then
-			local variable = ctx.lookupIn(ctx.scopeAt(self, node.start), node.callee, node.start)
-			if variable then return ctx.typeAt(self, variable, node.start) end
+	---@param seen table<lye.analyzer.Variable, boolean>?
+	local function fromMissingModule(index, seen)
+		if not index then return false end
+		local node = index
+		local kind = tree:kind(node)
+		if kind == NODE_KIND.call then
+			local callee = tree:callee(node)
+			-- A bare `require` that found nothing is reported where it is written, so its every
+			-- read is not one more use to report. `pcall(require, "x")` is different: the caller
+			-- asked for the failure to be caught, so the import is not a fault and using the
+			-- answer without checking the status is a use of an `unknown` like any other.
+			return callee == "require"
 		end
-		return index and infer.at(inferCtx, index) or nil
+		if kind == NODE_KIND.index then return fromMissingModule(tree:target(node), seen) end
+		if kind == NODE_KIND.prefix then
+			local callee = tree:callee(node)
+			if not callee then return false end
+			local start = tree:start(node)
+			local variable = ctx.lookupIn(ctx.scopeAt(self, start), callee, start)
+			if not variable then return false end
+			seen = seen or {}
+			if seen[variable] then return false end
+			seen[variable] = true
+			local valueIdx = variable.declaration:valueIndex()
+			-- A name whose declaration gave it something already known is not a missing module
+			-- however it is used later; only the chain of values that came out unknown is.
+			if valueIdx == nil or not settledUnknown(typeOfNode(ctx, valueIdx)) then return false end
+			return fromMissingModule(valueIdx, seen)
+		end
+		return false
 	end
 
-	for _, node in ipairs(ctx.nodes or parsed.nodes) do
-		if node.kind == "index" and node.target then
-			if settledUnknown(typeOfNode(node.target)) then
-				reportUnknown(node, "cannot index a value of unknown type")
-			end
-		elseif node.kind == "call" then
-			local targetNode = node.target and parsed.nodes[node.target]
-			local field = node.field or (targetNode and targetNode.field)
-			local name = node.callee or (targetNode and targetNode.callee)
-			local known = name and (ctx.signatures[name]
-				or (ctx.prepared and ctx.prepared.globalNames and ctx.prepared.globalNames[name]))
-			if field then
-				-- A field call reads a method from the value it targets.
-				if settledUnknown(typeOfNode(node.target)) then
-					reportUnknown(node, "cannot index a value of unknown type")
-				end
-			elseif not known and node.target then
-				-- A call with no field and no signature calls the value itself: `v()` where `v` is
-				-- an unknown is a use; `ipairs(...)` is a declared function and is not.
-				if settledUnknown(typeOfNode(node.target)) then
-					reportUnknown(node, "cannot call a value of unknown type")
-				end
-			elseif not known and node.callee then
-				if settledUnknown(infer.calleeTypeOf(inferCtx, node)) then
-					reportUnknown(node, "cannot call a value of unknown type")
-				end
-			end
-		elseif node.kind == "binary" then
-			-- `and`/`or` are control flow and pass a value through; equality is how a value nothing
-			-- is known about is narrowed, so it is a use the analysis can follow. Every other
-			-- operator turns its operands into a result, which nothing can say about an unknown one.
-			if node.op ~= "and" and node.op ~= "or" and node.op ~= "==" and node.op ~= "~="
-				and node.op ~= "!=" then
-				if settledUnknown(typeOfNode(node.left))
-					or settledUnknown(typeOfNode(node.right)) then
-					reportUnknown(node, string.format("cannot use an unknown value with `%s`", node.op or "an operator"))
-				end
-			end
-		elseif node.kind == "unary" then
-			if node.op ~= "not" and settledUnknown(typeOfNode(node.operand)) then
-				reportUnknown(node, string.format("cannot use an unknown value with `%s`", node.op or "an operator"))
+	---@param node integer
+	local function checkIndex(node)
+		local targetIdx = tree:target(node)
+		if targetIdx then
+			local held = typeOfNode(ctx, targetIdx)
+			if settledUnknown(held) and not fromMissingModule(targetIdx) then
+				reportUse(node, held, "cannot index a value of unknown type")
 			end
 		end
 	end
+
+	---@param node integer
+	local function checkCall(node)
+		local targetIdx = tree:target(node)
+		local targetNode = targetIdx
+		local field = tree:field(node)
+		if not field and targetNode then field = tree:field(targetNode) end
+		local name = tree:callee(node)
+		if not name and targetNode then name = tree:callee(targetNode) end
+		local known = name and (ctx.signatures[name]
+			or (ctx.prepared and ctx.prepared.globalNames and ctx.prepared.globalNames[name]))
+		if field then
+			-- A field call reads a method from the value it targets.
+			local held = typeOfNode(ctx, targetIdx)
+			if settledUnknown(held) and not fromMissingModule(targetIdx) then
+				reportUse(node, held, "cannot index a value of unknown type")
+			end
+		elseif not known and targetIdx then
+			-- A call with no field and no signature calls the value itself: `v()` where `v` is
+			-- an unknown is a use; `ipairs(...)` is a declared function and is not.
+			local held = typeOfNode(ctx, targetIdx)
+			if settledUnknown(held) then
+				reportUse(node, held, "cannot call a value of unknown type")
+			end
+		elseif not known and tree:callee(node) then
+			local held = infer.calleeTypeOf(inferCtx, node)
+			if settledUnknown(held) then
+				reportUse(node, held, "cannot call a value of unknown type")
+			end
+		end
+	end
+
+	---@param node integer
+	local function checkBinary(node)
+		-- `and`/`or` are control flow and pass a value through; equality is how a value nothing
+		-- is known about is narrowed, so it is a use the analysis can follow. Every other
+		-- operator turns its operands into a result, which nothing can say about an unknown one.
+		local op = tree:op(node)
+		if op ~= "and" and op ~= "or" and op ~= "==" and op ~= "~="
+			and op ~= "!=" then
+			local left, right = typeOfNode(ctx, tree:left(node)), typeOfNode(ctx, tree:right(node))
+			if settledUnknown(left) or settledUnknown(right) then
+				-- The unknown operand is the one the message is about; `any` is reported only when
+				-- neither operand is an unknown.
+				local held
+				if types.isSettledUnknown(left) then held = left
+				elseif types.isSettledUnknown(right) then held = right
+				elseif settledAny(left) then held = left
+				else held = right end
+				reportUse(node, held, string.format("cannot use an unknown value with `%s`", op or "an operator"))
+			end
+		end
+	end
+
+	---@param node integer
+	local function checkUnary(node)
+		local op = tree:op(node)
+		if op ~= "not" then
+			local held = typeOfNode(ctx, tree:operand(node))
+			if settledUnknown(held) then
+				reportUse(node, held, string.format("cannot use an unknown value with `%s`", op or "an operator"))
+			end
+		end
+	end
+
+	-- Each report is about a node of one of four kinds; the parser's lists of them are the walk.
+	-- Walking every node in the document asked the kind of every node and allocated the list.
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do checkIndex(node) end
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.call)) do checkCall(node) end
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.binary)) do checkBinary(node) end
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.unary)) do checkUnary(node) end
 end
 
 --- A field the class marks `---@deprecated` is reported where it is read. A read that is the
@@ -1292,16 +2231,207 @@ end
 --- field name it is written through.
 ---@param ctx lye.analyzer.CheckContext
 local function deprecatedReads(ctx)
-	local parsed, inferCtx, self = ctx.parsed, ctx.inferCtx, ctx.self
-	for _, node in ipairs(ctx.nodesOf("index")) do
-		if node.field and node.target and not reused(ctx, node.start, node.stop) then
-			local parent = node.parent and parsed.nodes[node.parent]
-			local called = parent ~= nil and parent.kind == "call" and parent.target == node.index
+	local tree, inferCtx, self = ctx.tree, ctx.inferCtx, ctx.self
+	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do
+		local field = tree:field(node)
+		local targetIdx = tree:target(node)
+		if field and targetIdx and not reused(ctx, tree:start(node), tree:stop(node)) then
+			local parent = tree:parent(node)
+			local called = parent ~= nil and tree:kind(parent) == NODE_KIND.call
+				and tree:target(parent) == node
 			if not called then
-				local target = infer.at(inferCtx, node.target)
-				if target and types.deprecatedField(target, node.field) then
-					diagnostic.add(self, string.format("`%s` is deprecated", node.field),
-						node.start, node.stop, 3, "deprecated")
+				local target = infer.at(inferCtx, targetIdx)
+				if target and types.deprecatedField(target, field) then
+					diagnostic.add(self, string.format("`%s` is deprecated", field),
+						tree:start(node), tree:stop(node), 3, "deprecated")
+				end
+			end
+		end
+	end
+end
+
+--- The statements of one block node as a Lua list.
+---@param tree lye.Tree
+---@param node integer
+---@return integer[]
+local function blockStatements(tree, node)
+	local count = tree:bodyCount(node)
+	local list = {}
+	for index = 1, count do list[index] = tree:bodyAt(node, index) end
+	return list
+end
+
+--- Every `return` written in one function body, not counting the bodies declared inside it.
+---@param tree lye.Tree
+---@param statements integer[]?
+---@param out integer[]
+local function collectReturns(tree, statements, out)
+	for _, node in ipairs(statements or {}) do
+		local kind = tree:kind(node)
+		if kind == NODE_KIND.returnStmt then
+			out[#out + 1] = node
+		elseif kind == NODE_KIND["if"] then
+			local thenList = {}
+			for index = 1, tree:thenBodyCount(node) do thenList[index] = tree:thenBodyAt(node, index) end
+			collectReturns(tree, thenList, out)
+			for clause = 1, tree:elseIfCount(node) do
+				local body = {}
+				for index = 1, tree:elseIfBodyCount(node, clause) do
+					body[index] = tree:elseIfBodyAt(node, clause, index)
+				end
+				collectReturns(tree, body, out)
+			end
+			local elseList = {}
+			for index = 1, tree:elseBodyCount(node) do elseList[index] = tree:elseBodyAt(node, index) end
+			collectReturns(tree, elseList, out)
+		elseif kind == NODE_KIND["while"] or kind == NODE_KIND["repeat"]
+			or kind == NODE_KIND.forLoop or kind == NODE_KIND.doBlock then
+			collectReturns(tree, blockStatements(tree, node), out)
+		end
+	end
+end
+
+--- Whether a statement always leaves the body before the end. `error(...)` is a `never` call and
+--- an `if` needs every clause to do it, so a body ending in one cannot fall through.
+---@param tree lye.Tree
+---@param inferCtx lye.infer.Context
+---@param node integer?
+local function endsInReturn(tree, inferCtx, node)
+	if not node then return false end
+	local kind = tree:kind(node)
+	if kind == NODE_KIND.returnStmt then return true end
+	if kind == NODE_KIND.doBlock then
+		local list = blockStatements(tree, node)
+		local last = list[#list]
+		return last ~= nil and endsInReturn(tree, inferCtx, last)
+	end
+	if kind == NODE_KIND["if"] then
+		if tree:elseBodyCount(node) < 0 then return false end
+		local thenList = {}
+		for index = 1, tree:thenBodyCount(node) do thenList[index] = tree:thenBodyAt(node, index) end
+		local thenLast = thenList[#thenList]
+		if thenLast == nil or not endsInReturn(tree, inferCtx, thenLast) then return false end
+		for clause = 1, tree:elseIfCount(node) do
+			local body = {}
+			for index = 1, tree:elseIfBodyCount(node, clause) do
+				body[index] = tree:elseIfBodyAt(node, clause, index)
+			end
+			local last = body[#body]
+			if last == nil or not endsInReturn(tree, inferCtx, last) then return false end
+		end
+		local elseList = {}
+		for index = 1, tree:elseBodyCount(node) do elseList[index] = tree:elseBodyAt(node, index) end
+		local elseLast = elseList[#elseList]
+		return elseLast ~= nil and endsInReturn(tree, inferCtx, elseLast)
+	end
+	if kind == NODE_KIND.call then return infer.at(inferCtx, node):kind() == KIND.never end
+	return false
+end
+
+--- Whether the last statement of a body is one whose fall-through cannot be decided: a loop may
+--- run forever, return from inside it or break, and none of that is a missing return.
+---@param tree lye.Tree
+---@param statements integer[]?
+local function endsInLoop(tree, statements)
+	local last = statements and statements[#statements]
+	if not last then return false end
+	local kind = tree:kind(last)
+	return kind == NODE_KIND["while"] or kind == NODE_KIND["repeat"] or kind == NODE_KIND.forLoop
+end
+
+--- The return annotations promise values the body has to give back. A value typed optional, `any`
+--- or `unknown` may be left out, so only the last required position is measured against.
+---@param ctx lye.analyzer.CheckContext
+---@param signature lye.analyzer.Signature
+local function requiredReturnCount(ctx, signature)
+	---@type string[]
+	local values = signature.values or {}
+	if #values == 0 then
+		local written = signature.returns and signature.returns.type
+		if written then values[1] = written end
+	end
+	local required = 0
+	for index, text in ipairs(values) do
+		local written = ((text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+		-- `T...` is zero or more values, so there is no count to demand. An unknown name is the
+		-- annotation validation's report; the body is not another.
+		if written:sub(-3) == "..." then break end
+		local trimmed = (written:gsub("%.%.%.$", ""))
+		local held = trimmed ~= "" and memo.parse(trimmed, ctx.resolve) or nil
+		if held == nil then break end
+		local heldKind = held:kind()
+		if heldKind == KIND.extern and held:name() == trimmed and trimmed:match("^[%w_%.]+$")
+			and not (signature.generics and signature.generics[trimmed] ~= nil) then break end
+		-- `never` is a body that cannot come back, so there is no value to demand.
+		if heldKind ~= KIND.any and heldKind ~= KIND.unknown and heldKind ~= KIND.never
+			and not mayBeNil(held) then required = index end
+	end
+	return required
+end
+
+--- A `---@return` line is a promise about the body: it has to return, it has to return on every
+--- path, and it has to return as many values as the line names.
+---@param ctx lye.analyzer.CheckContext
+local function returnChecks(ctx)
+	if ctx.self.isDefinition then return end
+	local tree, self, inferCtx = ctx.tree, ctx.self, ctx.inferCtx
+	for index = 1, tree:declarationCount() do
+		local declaration = tree:declarationAt(index)
+		local declarationName = declaration:name()
+		local signature = declarationName and ctx.signatures[declarationName] or nil
+		if signature ~= nil and sameDeclaration(signature.declaration, declaration)
+			and signature.returns ~= nil
+			and not reused(ctx, declaration:start(), declaration:stop()) then
+			local body = declaration:valueIndex()
+			if body ~= nil and tree:kind(body) == NODE_KIND["function"] then
+				---@cast signature lye.analyzer.Signature
+				local annotation = signature.returns
+				local required = annotation and requiredReturnCount(ctx, signature) or 0
+				if annotation and required > 0 then
+					local promised = types.display(memo.parse(annotation.type or "", ctx.resolve) or types.UNKNOWN_TYPE)
+					if signature.values and #signature.values > 1 then promised = table.concat(signature.values, ", ") end
+					---@type integer[]
+					local returns = {}
+					local statements = blockStatements(tree, body)
+					collectReturns(tree, statements, returns)
+					local last = statements[#statements]
+					local lastNode = last
+					local fallsThrough = lastNode ~= nil
+						and not endsInLoop(tree, statements)
+						and not endsInReturn(tree, inferCtx, lastNode)
+					local endsNowhere = lastNode == nil
+					if (fallsThrough or endsNowhere) and not endsInLoop(tree, statements) then
+						local message
+						if #returns == 0 then
+							message = string.format("the annotation says this returns %s, but nothing is returned", promised)
+						else
+							message = string.format("the annotation says this returns %s, but not every path does", promised)
+						end
+						diagnostic.add(self, message, tree:start(body), tree:stop(body), 1, "missing-return")
+					end
+					for _, node in ipairs(returns) do
+						local count = tree:childCount(node)
+						if count >= 0 then
+							local lastValue = count >= 1 and tree:childAt(node, count) or nil
+							-- A call or `...` last in the list hands back as many values as it has:
+							-- the count is not known from the call written here.
+							local spread = lastValue ~= nil and (tree:kind(lastValue) == NODE_KIND.call
+								or (tree:kind(lastValue) == NODE_KIND.literal
+									and tree:text(lastValue) == "..."))
+							if lastValue ~= nil and not spread then
+								if count < required then
+									diagnostic.add(self, string.format(
+										"the annotation says this returns %s, but this return gives %d %s",
+										promised, count, count == 1 and "value" or "values"),
+										tree:start(node), tree:stop(node), 1, "missing-return")
+								end
+							end
+						elseif required > 0 then
+							diagnostic.add(self, string.format(
+								"the annotation says this returns %s, but this return gives nothing", promised),
+								tree:start(node), tree:stop(node), 1, "missing-return")
+						end
+					end
 				end
 			end
 		end
@@ -1310,16 +2440,18 @@ end
 
 ---@param ctx lye.analyzer.CheckContext
 local CHECK_LIST = {
-	{ "returnHints", returnHints }, { "anyFunctionHints", anyFunctionHints },
+	{ "returnHints", returnHints }, { "anyFunctionHints", anyFunctionHints }, { "looseTypes", looseTypes },
 	{ "constWrites", constWrites }, { "declaredMismatches", declaredMismatches },
 	{ "fieldWrites", fieldWrites }, { "metatableChecks", metatableChecks },
 	{ "deadCode", deadCode }, { "arithmeticChecks", arithmeticChecks },
+	{ "operatorChecks", operatorChecks },
 	{ "comparisonChecks", comparisonChecks }, { "indexedReads", indexedReads },
 	{ "globalNames", globalNames }, { "paramNames", paramNames },
 	{ "unusedLocals", unusedLocals }, { "callbackReturns", callbackReturns },
-	{ "nilReads", nilReads }, { "missingFieldReads", missingFieldReads },
-	{ "deprecatedReads", deprecatedReads },
-	{ "unknownUses", unknownUses }, { "moduleExport", moduleExport },
+	{ "nilReads", nilReads }, { "accessChecks", accessChecks },
+	{ "missingFieldReads", missingFieldReads },
+	{ "deprecatedReads", deprecatedReads }, { "returnChecks", returnChecks },
+	{ "unknownUses", unknownUses },
 }
 
 ---@param ctx lye.analyzer.CheckContext

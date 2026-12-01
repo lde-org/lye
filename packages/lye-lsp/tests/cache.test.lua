@@ -1,9 +1,9 @@
 --[[
 	Tests for the between-runs cache.
 
-	Each drives the real entry point — a check of a small package written under `target/` — so the
-	contract being tested is the one a build step sees: the same findings for an unchanged tree, and
-	findings that follow the code when it changes.
+	Each drives the real entry point — a check of a small package written in the scratch directory —
+	so the contract being tested is the one a build step sees: the same findings for an unchanged
+	tree, and findings that follow the code when it changes.
 ]]
 
 local test = require("lde-test")
@@ -11,15 +11,16 @@ local fs = require("fs")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local ROOT = PACKAGE_DIR .. "/target/cache-fixture"
-local CACHE = PACKAGE_DIR .. "/target/cache-entries"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local ROOT = SCRATCH .. "/cache-fixture"
+local CACHE = SCRATCH .. "/cache-entries"
 local MAIN = PACKAGE_DIR .. "/src/main.lua"
 
 ---@param path string
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
@@ -29,7 +30,8 @@ end
 --- they can `require` linked into `target/`.
 ---@param files table<string, string> by relative path under the package
 local function fixture(files)
-	os.execute("rm -rf " .. string.format("%q", ROOT) .. " && mkdir -p " .. string.format("%q", ROOT))
+	fs.rmdir(ROOT)
+	fs.mkdirAll(ROOT)
 	write(ROOT .. "/lde.json", "{ \"name\": \"cache-fixture\", \"version\": \"0.1.0\" }\n")
 	for relative, content in pairs(files) do
 		---@cast relative string
@@ -75,7 +77,7 @@ end
 -- A check in a process of its own, which is the only way to tell a persisted answer from one this
 -- process still holds in memory: the probe prints the check's counters, and `seconds` is the CPU
 -- the check itself took.
-local PROBE = PACKAGE_DIR .. "/target/cache-probe.lua"
+local PROBE = SCRATCH .. "/cache-probe.lua"
 
 local function writeProbe()
 	local handle = assert(io.open(PROBE, "wb"))
@@ -97,7 +99,7 @@ end
 
 ---@param paths string[]
 ---@param cacheDir string
----@return table counters
+---@return table<string, string> counters
 local function probe(paths, cacheDir)
 	writeProbe()
 	local named = {}
@@ -108,7 +110,7 @@ local function probe(paths, cacheDir)
 	local output = pipe:read("*a")
 	pipe:close()
 	local line = output:match("CHECK ([^\n]+)")
-	test.truthy(line, "the probe should report what it did: " .. output)
+	assert(line, "the probe should report what it did: " .. output)
 	local counters = {}
 	for key, value in line:gmatch("(%a+)=(%S+)") do counters[key] = value end
 	counters.output = output
@@ -124,7 +126,7 @@ end
 
 -- Rewrite half of the interface entries as an older version would have left them, and the rest as
 -- rubbish: both are answers a run must refuse.
-local MUTATE = PACKAGE_DIR .. "/target/cache-mutate.lua"
+local MUTATE = SCRATCH .. "/cache-mutate.lua"
 
 ---@param cacheDir string
 local function mutate(cacheDir)
@@ -132,14 +134,18 @@ local function mutate(cacheDir)
 	handle:write(table.concat({
 		'local fs = require("fs")\n',
 		'local serial = require("lye-doc.serial")\n',
+		'local cache = require("lye-lsp.cache")\n',
+		'local rapidhash = require("rapidhash")\n',
 		"local count, stale, corrupt = 0, 0, 0\n",
 		'for path in fs.scan(arg[1], "**/*.entry", { absolute = true }) do\n',
-		"\tlocal ok, entry = pcall(serial.read, fs.read(path))\n",
-		"\tif ok and type(entry) == \"table\" and entry.module ~= nil then\n",
+		"\tlocal body = cache.verified(fs.read(path) or \"\")\n",
+		"\tlocal ok, entry = pcall(serial.read, body)\n",
+		"\tif body and ok and type(entry) == \"table\" and entry.module ~= nil then\n",
 		"\t\tcount = count + 1\n",
 		"\t\tif count % 2 == 1 then\n",
 		'\t\t\tentry.key = "an older version"\n',
-		"\t\t\tfs.write(path, assert(serial.write(entry)))\n",
+		"\t\t\tlocal text = assert(serial.write(entry))\n",
+		'\t\t\tfs.write(path, "LYEC" .. rapidhash.hex(text) .. text)\n',
 		"\t\t\tstale = stale + 1\n",
 		"\t\telse\n",
 		'\t\t\tfs.write(path, "not an entry this reads")\n',
@@ -259,9 +265,10 @@ test.it("keeps what it worked out in .lye beside the project, by default", funct
 end)
 
 test.it("keeps them where the command line says instead", function()
-	local told = PACKAGE_DIR .. "/target/cache-told"
+	local told = SCRATCH .. "/cache-told"
 	local beside = PACKAGE_DIR .. "/.lye"
-	os.execute("rm -rf " .. string.format("%q", told) .. " " .. string.format("%q", beside))
+	fs.rmdir(told)
+	os.execute("rm -rf " .. string.format("%q", beside))
 	fixture({ ["src/one.lua"] = "local x = 1\nreturn x\n" })
 
 	local output = check({ "src" }, nil, "--cache " .. string.format("%q", told))
@@ -271,8 +278,8 @@ test.it("keeps them where the command line says instead", function()
 end)
 
 test.it("--cold checks again and keeps nothing", function()
-	local told = PACKAGE_DIR .. "/target/cache-cold"
-	os.execute("rm -rf " .. string.format("%q", told))
+	local told = SCRATCH .. "/cache-cold"
+	fs.rmdir(told)
 	fixture({ ["src/one.lua"] = "local x = 1\nreturn x\n" })
 
 	local cold = check({ "src" }, nil, "--cold --cache " .. string.format("%q", told))
@@ -307,8 +314,8 @@ test.it("a module interface an earlier run kept is answered without analysing it
 		["target/z_dep.lua"] = "local function value() return 1 end\nreturn value\n",
 		["target/z_empty.lua"] = "local x = 1\n",
 	})
-	local cacheDir = PACKAGE_DIR .. "/target/interface-entries"
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local cacheDir = SCRATCH .. "/interface-entries"
+	fs.rmdir(cacheDir)
 
 	local first = probe({ ROOT .. "/src/uses.lua" }, cacheDir)
 	test.equal(first.loaded, "0", "a first run reads no interface back: " .. first.output)
@@ -340,8 +347,8 @@ test.it("an interface from an older version, or a corrupt one, is a miss", funct
 		["target/z_dep.lua"] = "local function value() return 1 end\nreturn value\n",
 		["target/z_empty.lua"] = "local x = 1\n",
 	})
-	local cacheDir = PACKAGE_DIR .. "/target/interface-stale"
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local cacheDir = SCRATCH .. "/interface-stale"
+	fs.rmdir(cacheDir)
 
 	local first = probe({ ROOT .. "/src/uses.lua" }, cacheDir)
 	test.equal(first.analyses, "3", "the first run works the answers out: " .. first.output)
@@ -357,6 +364,63 @@ test.it("an interface from an older version, or a corrupt one, is a miss", funct
 	test.equal(second.loaded, "0", "no stale or corrupt interface is read back: " .. second.output)
 	test.equal(second.analyses, "3", "so every module is analysed again: " .. second.output)
 	test.equal(beforeProbe(second.output), beforeProbe(first.output), "the findings are what they were")
+end)
+
+test.it("one budget covers every kind of entry and every version directory", function()
+	local cache = require("lye-lsp.cache")
+	local dir = SCRATCH .. "/cache-one-budget"
+	fs.rmdir(dir)
+
+	local previousRoot = cache.root()
+	local wasEnabled = cache.enabled()
+	cache.setEnabled(true)
+	cache.setRoot(dir)
+	cache.setVersion("one-budget")
+
+	-- An entry a build of other code left: no run of this one reads it, so a sweep removes it
+	-- rather than charging it to this version's room.
+	local oldDir = dir .. "/0123456789abcdef"
+	write(oldDir .. "/deadbeefdeadbeef.entry", "LYE2 an older build was here")
+
+	-- The kinds a check and a session write, each over the size that makes the total matter.
+	local payload = string.rep("x", 600 * 1024)
+	local kinds = {
+		prepass = { version = "one-budget", text = "a", analysis = "b", annotations = { payload } },
+		interface = { text = "a", key = "one-budget", module = { variant = "class", payload } },
+		findings = { text = "a", key = "one-budget", diagnostics = { { message = payload } } },
+		index = { schema = 1, root = "/x", codeVersion = "one-budget", files = { ["/x/a.lua"] = { payload } } },
+		module = { text = "a", key = "one-budget", typeHash = "c", requires = { payload } },
+	}
+	local keys = {}
+	for kind, value in pairs(kinds) do
+		local key = cache.key("one-budget", kind)
+		keys[kind] = key
+		test.equal(cache.save(key, value), true, "the " .. kind .. " entry is written")
+	end
+
+	local budget = 2 * 1024 * 1024
+	local function held()
+		local bytes = 0
+		for _, entry in ipairs(cache.entries()) do bytes = bytes + entry.size end
+		return bytes
+	end
+	test.truthy(held() > budget, "the entries of every kind together are over the budget")
+
+	local result = assert(cache.sweep(budget), "the sweep runs")
+	test.equal(result.versions, 1, "one older build's directory was removed")
+	test.equal(fs.isdir(oldDir), false, "an older build's directory is gone, not kept")
+	test.truthy(held() <= budget, "and what this version kept fits the one budget: " .. tostring(held()))
+
+	local kept = 0
+	for _, key in pairs(keys) do
+		if cache.load(key) ~= nil then kept = kept + 1 end
+	end
+	test.truthy(kept > 0, "the newest entries are kept")
+	test.truthy(kept < 5, "the oldest are the ones dropped")
+
+	cache.setVersion(nil)
+	cache.setEnabled(wasEnabled)
+	cache.setRoot(previousRoot)
 end)
 
 return true

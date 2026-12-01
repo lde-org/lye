@@ -1,10 +1,9 @@
 {
 	"dependencies": {
 		"lde-test": {
-			"commit": "a479bc62a66c567d90087225aa5035ca2b29ceb8",
-			"git": "https://github.com/lde-org/lde"
+			"path": "../../../lde/packages/lde-test"
 		}
 	},
-	"manifestHash": "ac453b9f2226896f",
+	"manifestHash": "a4329a55c4629b96",
 	"version": "1"
 }

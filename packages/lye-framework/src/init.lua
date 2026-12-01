@@ -81,7 +81,27 @@ server.LOG = {
 	log = 4,
 }
 
----@param params table
+---@class lye.framework.TextDocument
+---@field uri string
+---@field text string
+---@field version integer?
+
+--- What a client says it can do, as far as this server reads it.
+---@class lye.framework.ClientCapabilities
+---@field general { positionEncodings: string[]? }?
+
+--- The parameters a notification or request carries. The protocol gives each method its own
+--- shape, and a handler is registered by method name rather than by type, so the bag is read here
+--- as the fields this server understands and is otherwise opaque.
+---@class lye.framework.HandlerParams
+---@field textDocument lye.framework.TextDocument?
+---@field contentChanges lye.framework.Change[]?
+---@field capabilities lye.framework.ClientCapabilities?
+---@field workspaceFolders { uri: string }[]?
+---@field rootUri string?
+---@field [string] unknown
+
+---@param params lye.framework.HandlerParams
 local function negotiateEncoding(params)
 	local offered = params.capabilities?.general?.positionEncodings
 	if type(offered) ~= "table" or #offered == 0 then return position.UTF16 end
@@ -98,16 +118,16 @@ end
 ---@class lye.framework.Server
 ---@field connection lye.rpc.Connection
 ---@field documents lye.framework.DocumentStore
----@field capabilities table
+---@field capabilities table<string, unknown>
 ---@field encoding string
 ---@field isInitialized boolean
 ---@field isShutdown boolean
 ---@field rootPath string? the first folder the client opened, as a path
 ---@field rootPaths string[]? every folder the client opened, in the order it sent them
----@field clientCapabilities table the `capabilities` the client sent with `initialize`
----@field handlers table<string, fun(self: lye.framework.Server, params: table?, id: any)>
----@field answered table<any, boolean> the requests a handler answered itself
----@field pending table<any, boolean> the outbound requests whose responses are still ignored
+---@field clientCapabilities lye.framework.ClientCapabilities the `capabilities` the client sent with `initialize`
+---@field handlers table<string, fun(self: lye.framework.Server, params: unknown, id: unknown): unknown>
+---@field answered table<integer|string, boolean> the requests a handler answered itself
+---@field pending table<integer|string, boolean> the outbound requests whose responses are still ignored
 ---@field options { name: string?, version: string? }
 local Server = {}
 Server.__index = Server
@@ -119,36 +139,40 @@ function Server.new(connection, options)
 	return setmetatable({ connection = connection, documents = DocumentStore.new(), capabilities = caps, encoding = position.UTF16, isInitialized = false, isShutdown = false, handlers = {}, answered = {}, pending = {}, clientCapabilities = {}, options = options or {} }, Server)
 end
 
+--- The params a handler is written for are its own: the dispatch passes the message's decoded
+--- params (a table, or nil for a notification without any), and each handler narrows what it
+--- reads. `P` says exactly that, so a handler that declares `HandlerParams?` is not made to
+--- accept every value `unknown` stands for.
+---@generic P
 ---@param self lye.framework.Server
 ---@param method string
----@param handler fun(self: lye.framework.Server, params: table?, id: any?)
+---@param handler fun(self: lye.framework.Server, params: P, id: unknown): unknown
 function Server:on(method, handler)
 	self.handlers[method] = handler
 end
 
 ---@param self lye.framework.Server
 ---@param method string
----@return fun(self: lye.framework.Server, params: table?, id: any)?
+---@return fun(self: lye.framework.Server, params: unknown, id: unknown): unknown?
 function Server:handlerFor(method)
 	return self.handlers[method]
 end
 
 ---@param self lye.framework.Server
 ---@param key string
----@param value any
+---@param value unknown
 function Server:capability(key, value)
 	self.capabilities[key] = value
 end
 
----@param message table
----@return boolean
+---@param message lye.rpc.Message
 local function isRequest(message)
 	return message.id ~= nil
 end
 
 ---@param self lye.framework.Server
 ---@param id integer|string|lye.json.null|nil
----@param result any
+---@param result unknown
 function Server:respond(id, result)
 	self.answered[id] = true
 	self.connection:respond(id, result)
@@ -164,7 +188,7 @@ end
 
 ---@param self lye.framework.Server
 ---@param method string
----@param params any
+---@param params unknown
 function Server:notify(method, params)
 	self.connection:notify(method, params)
 end
@@ -174,7 +198,7 @@ end
 --- the client answers with an error is no worse than one it never answers.
 ---@param self lye.framework.Server
 ---@param method string
----@param params table?
+---@param params unknown
 ---@return integer? id the request's id, or nil when the handshake has not finished
 function Server:request(method, params)
 	if not self.isInitialized then return nil end
@@ -196,7 +220,7 @@ end
 --- The folder the client opened: `workspaceFolders` when it sends them, and `rootUri` otherwise.
 --- Both are URIs, and a workspace symbol search needs a path to walk.
 ---@param self lye.framework.Server
----@param params table
+---@param params lye.framework.HandlerParams
 local function rememberRoot(self, params)
 	local roots, seen = {}, {}
 	---@param uri string?
@@ -237,7 +261,7 @@ function Server:rootFor(uri)
 end
 
 ---@param self lye.framework.Server
----@param params table
+---@param params lye.framework.HandlerParams
 function Server:onInitialize(params)
 	self.encoding = negotiateEncoding(params)
 	-- Omitting this silently selects the utf-16 default, making every position wrong.
@@ -261,14 +285,14 @@ function Server:onShutdown()
 end
 
 ---@param self lye.framework.Server
----@param params { textDocument: { uri: string, text: string, version: integer? } }
+---@param params lye.framework.HandlerParams
 function Server:onDidOpen(params)
 	local item = params.textDocument
-	if item then self.documents:open(item.uri, item.text, item.version) end
+	if item and item.text then self.documents:open(item.uri, item.text, item.version) end
 end
 
 ---@param self lye.framework.Server
----@param params { textDocument: { uri: string, version: integer? }, contentChanges: lye.framework.Change[]? }
+---@param params lye.framework.HandlerParams
 function Server:onDidChange(params)
 	local item = params.textDocument
 	if not item then return end
@@ -276,7 +300,7 @@ function Server:onDidChange(params)
 end
 
 ---@param self lye.framework.Server
----@param params { textDocument: { uri: string } }
+---@param params lye.framework.HandlerParams
 function Server:onDidClose(params)
 	local item = params.textDocument
 	if item then self.documents:close(item.uri) end
@@ -329,9 +353,10 @@ function Server:handle(message)
 			-- A handler that raises is a bug in this server, not in the document. Say so in the
 			-- output channel before answering, or the only trace is an error on the wire.
 			self:log(string.format("%s: %s", method, tostring(result)))
-			result = nil
-		end
-		if result ~= nil or not self.answered[message.id] then
+			-- The error object is not a result: answer `null` only when the handler had not
+			-- answered for itself.
+			if not self.answered[message.id] then self:respond(message.id, nil) end
+		elseif result ~= nil or not self.answered[message.id] then
 			self:respond(message.id, result)
 		end
 		-- The record is only needed while this request is in flight: leaving it behind would grow
@@ -348,7 +373,7 @@ end
 --- Install a handler only when the language package has not registered one. A default is
 --- a fallback: overwriting an explicit registration replaces the package's behaviour.
 ---@param method string
----@param handler fun(self: lye.framework.Server, params: table?, id: any)
+---@param handler fun(self: lye.framework.Server, params: unknown, id: unknown): unknown
 ---@param self lye.framework.Server
 function Server:installDefault(method, handler)
 	if self.handlers[method] == nil then self:on(method, handler) end

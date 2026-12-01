@@ -7,20 +7,19 @@ local sequel = require("lye-doc.serial")
 
 local types = require("lye-doc.type")
 
----@param value lye.doc.Type
+---@param value lye.Type
 local function roundTrip(value)
 	local text = assert(sequel.write(value))
 	local back = assert(sequel.read(text))
-	---@cast back lye.doc.Type
-	return back
+	return assert(types.isType(back) and back, "round trip did not give a type")
 end
 
 test.it("gives back a type as the type it was", function()
 	local class = types.classType("Vec", {}, { x = types.NUMBER, y = types.NUMBER }, {}, {})
 	local written = roundTrip(class)
 	test.equal(types.display(written), "Vec")
-	test.equal(types.display(written.fields.x), "number")
-	test.equal(written.variant, "class")
+	test.equal(types.display(assert(written:field("x"))), "number")
+	test.equal(written:kind(), types.KIND.class)
 end)
 
 test.it("writes the same graph as the same bytes however it was built", function()
@@ -43,9 +42,9 @@ test.it("keeps a type that holds itself in one piece", function()
 	-- A class with a field of its own type is a cycle, and the chunk has to make every table
 	-- before it points one at another.
 	local node = types.classType("Node", {}, {}, {}, {})
-	node.fields.next = node
+	node:setField("next", node)
 	local written = roundTrip(node)
-	test.equal(written.fields.next, written)
+	test.equal(written:field("next"), written)
 end)
 
 test.it("gives a builtin back as the very table the type system uses", function()
@@ -55,15 +54,15 @@ test.it("gives a builtin back as the very table the type system uses", function(
 	test.equal(roundTrip(types.ANY_TYPE), types.ANY_TYPE)
 	local fn = types.fn({ types.STRING }, types.VOID, false, false)
 	local written = roundTrip(fn)
-	test.equal(written.returns, types.VOID)
-	test.equal(written.params[1], types.STRING)
+	test.equal(written:returns(), types.VOID)
+	test.equal(written:paramAt(1), types.STRING)
 end)
 
 test.it("keeps a shared table shared", function()
 	local point = types.classType("Point", {}, { x = types.NUMBER }, {}, {})
 	local pair = types.classType("Pair", {}, { left = point, right = point }, {}, {})
 	local written = roundTrip(pair)
-	test.equal(written.fields.left, written.fields.right, "one table, not two")
+	test.equal(written:field("left"), written:field("right"), "one table, not two")
 end)
 
 test.it("gives a named table back as the caller's own", function()
@@ -72,10 +71,10 @@ test.it("gives a named table back as the caller's own", function()
 	local held = types.fn({ types.STRING }, types.VOID, false, false)
 	local known = { names = { [held] = "field:ffi.cdef" }, tables = { ["field:ffi.cdef"] = held } }
 	local holder = types.classType("Holder", {}, { cdef = held }, {}, {})
-	local written = assert(sequel.read(assert(sequel.write(holder, known)), known))
-	---@cast written lye.doc.Type
-	test.equal(written.fields.cdef, held, "the caller's own table")
-	test.equal(sequel.SINGLETONS.void, written.fields.cdef.returns, "beside the singletons it knows")
+	local back = assert(sequel.read(assert(sequel.write(holder, known)), known))
+	if not types.isType(back) then error("a named table did not come back as a type") end
+	test.equal(assert(back:field("cdef")), held, "the caller's own table")
+	test.equal(sequel.SINGLETONS.void, assert(back:field("cdef")):returns(), "beside the singletons it knows")
 end)
 
 test.it("reads nothing when a named table is gone", function()
@@ -106,20 +105,59 @@ end)
 
 test.it("keeps a number that is not a whole one, and one below zero", function()
 	local held = types.classType("Held", {}, {
-		negative = { variant = "number", value = -3 },
-		fractional = { variant = "number", value = 1.5 },
-		large = { variant = "number", value = 2 ^ 60 },
+		negative = types.numberValue(-3),
+		fractional = types.numberValue(1.5),
+		large = types.numberValue(2 ^ 60),
 	}, {}, {})
 	local written = roundTrip(held)
-	test.equal(written.fields.negative.value, -3)
-	test.equal(written.fields.fractional.value, 1.5)
-	test.equal(written.fields.large.value, 2 ^ 60)
+	test.equal(assert(written:field("negative")):value(), -3)
+	test.equal(assert(written:field("fractional")):value(), 1.5)
+	test.equal(assert(written:field("large")):value(), 2 ^ 60)
 end)
 
 test.it("keeps text as text", function()
 	local fn = types.fn({}, types.extern("a\\\"b\nc"), false, false)
 	local written = roundTrip(fn)
-	test.equal(written.returns.name, "a\\\"b\nc")
+	test.equal(written:returns():name(), "a\\\"b\nc")
+end)
+
+test.it("keeps the bound of a constrained generic variable", function()
+	-- `---@generic T: Entry` makes a value of `T` an `Entry` wherever one is taken. A signature
+	-- carrying that variable in an interface is read in another process, so the bound has to be
+	-- part of the bytes: without it the variable comes back unconstrained.
+	local held = types.extern("T")
+	held:setBound(types.classType("Entry", {}, {}, {}, {}))
+	local written = roundTrip(held)
+	test.equal(written:name(), "T")
+	local bound = assert(written:bound(), "the bound is part of the entry")
+	test.equal(types.display(bound), "Entry")
+end)
+
+test.it("keeps a module interface's C symbols", function()
+	-- A module's interface carries what a file that requires it needs — the C functions its
+	-- `ffi.cdef` blocks reach — and a threaded check hands that interface to another worker as
+	-- bytes. Without them in the entry, the findings depend on which thread analysed the module.
+	local symbols = types.object({
+		tcgetattr = types.fn({ types.NUMBER, types.extern("termios*") }, types.NUMBER, false),
+	})
+	local moduleType = types.object({}, { key = "string", type = types.UNKNOWN_TYPE })
+	moduleType:setSide("cdefSymbols", symbols)
+	local written = roundTrip(moduleType)
+	local back = assert(written:side("cdefSymbols"), "the symbols are part of the entry")
+	test.equal(types.display(back), types.display(symbols))
+	test.equal(types.display(assert(back:field("tcgetattr"))), "fn(number, termios*) -> number")
+end)
+
+test.it("keeps a tuple literal's written positions", function()
+	-- `{ 1, "x" }` is an array to every later write, and its positions are what a written index
+	-- reads. A module's interface crosses to another worker as bytes, so the positions travel too.
+	local held = types.array(types.NUMBER)
+	held:setPositions({ types.numberValue(1), types.stringValue("x") })
+	local written = roundTrip(held)
+	local positions = assert(written:positions(), "the positions are part of the entry")
+	test.equal(#positions, 2)
+	test.equal(types.display(positions[1]), "1")
+	test.equal(types.display(positions[2]), '"x"')
 end)
 
 return true

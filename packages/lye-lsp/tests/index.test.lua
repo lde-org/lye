@@ -1,9 +1,9 @@
 --[[
 	Tests for the persisted declaration index.
 
-	Each drives the module's own entry points over a root written under `target/`: a build and a
-	load have to answer the same declarations, a load must not read files whose metadata did not
-	move, and a corrupt or older entry has to be a miss rather than an error.
+	Each drives the module's own entry points over a root written in the scratch directory: a build
+	and a load have to answer the same declarations, a load must not read files whose metadata did
+	not move, and a corrupt or older entry has to be a miss rather than an error.
 ]]
 
 local test = require("lde-test")
@@ -15,10 +15,12 @@ local types = require("lye-doc.type")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local ROOT = PACKAGE_DIR .. "/target/index-fixture"
-local CACHE = PACKAGE_DIR .. "/target/index-cache"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local ROOT = SCRATCH .. "/index-fixture"
+local CACHE = SCRATCH .. "/index-cache"
 
-os.execute("rm -rf " .. string.format("%q", CACHE) .. " && mkdir -p " .. string.format("%q", CACHE))
+fs.rmdir(CACHE)
+fs.mkdirAll(CACHE)
 cache.setRoot(CACHE)
 cache.setEnabled(true)
 
@@ -26,7 +28,7 @@ cache.setEnabled(true)
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
@@ -35,8 +37,9 @@ end
 --- An empty fixture root, and the directories a fixture writes under.
 ---@param dirs string[]?
 local function reset(dirs)
-	os.execute("rm -rf " .. string.format("%q", ROOT) .. " && mkdir -p " .. string.format("%q", ROOT))
-	for _, dir in ipairs(dirs or {}) do os.execute("mkdir -p " .. string.format("%q", ROOT .. "/" .. dir)) end
+	fs.rmdir(ROOT)
+	fs.mkdirAll(ROOT)
+	for _, dir in ipairs(dirs or {}) do fs.mkdirAll(ROOT .. "/" .. dir) end
 end
 
 ---@param files table<string, string> by relative path under the fixture root
@@ -64,13 +67,13 @@ local function counted()
 end
 
 --- Structural equality that tolerates the cycles a class naming itself gives a type.
----@param left unknown
----@param right unknown
----@param seen table<table, table>?
-local function same(left, right, seen)
-	if left == right then return true end
-	if type(left) ~= "table" or type(right) ~= "table" then return false end
-	seen = seen or {}
+local same
+
+--- The table half of `same`: both values are tables, and their keys are compared one by one.
+---@param left table<unknown, unknown>
+---@param right table<unknown, unknown>
+---@param seen table<unknown, unknown>
+local function sameTable(left, right, seen)
 	if seen[left] ~= nil then return seen[left] == right end
 	seen[left] = right
 	for key, held in pairs(left) do
@@ -80,6 +83,25 @@ local function same(left, right, seen)
 		if left[key] == nil then return false end
 	end
 	return true
+end
+
+---@param left unknown
+---@param right unknown
+---@param seen table<unknown, unknown>?
+function same(left, right, seen)
+	if left == right then return true end
+	if types.isType(left) or types.isType(right) then
+		if not (types.isType(left) and types.isType(right)) then return false end
+		seen = seen or {}
+		local prior = seen[left]
+		if prior ~= nil then return prior == right end
+		seen[left] = right
+		local leftType = assert(types.asType(left))
+		local rightType = assert(types.asType(right))
+		return same(types.snapshot(leftType), types.snapshot(rightType), seen)
+	end
+	if type(left) ~= "table" or type(right) ~= "table" then return false end
+	return sameTable(left, right, seen or {})
 end
 
 ---@param left unknown
@@ -181,7 +203,6 @@ local ALIAS = "---@alias NumberLike number|string\nreturn nil\n"
 --- The file the cache wrote the entry for, so a test can damage it the way a lost write does.
 ---@param root string
 ---@param kind "workspace"|"package"?
----@return string
 local function entryPath(root, kind)
 	local index = Index.new({ kind = kind })
 	return CACHE .. "/" .. cache.codeVersion() .. "/" .. index:key(root) .. ".entry"
@@ -300,7 +321,8 @@ test.it("a corrupt entry is a miss", function()
 	test.truthy(cold:save(cold:build(ROOT)))
 	write(entryPath(ROOT), "not an entry this reads")
 	test.equal(Index.new():load(ROOT), nil, "a corrupt entry is not trusted")
-	test.truthy(Index.new():build(ROOT).known.Point, "and a build still answers")
+	local built = assert(Index.new():build(ROOT))
+	test.truthy(assert(built.known).Point, "and a build still answers")
 end)
 
 test.it("a truncated entry is a miss", function()
@@ -312,7 +334,8 @@ test.it("a truncated entry is a miss", function()
 	test.truthy(#text > 20)
 	write(path, text:sub(1, 20))
 	test.equal(Index.new():load(ROOT), nil, "half an entry is not trusted")
-	test.truthy(Index.new():build(ROOT).known.Point, "and a build still answers")
+	local built = assert(Index.new():build(ROOT))
+	test.truthy(assert(built.known).Point, "and a build still answers")
 end)
 
 test.it("an entry of an older schema is a miss", function()
@@ -328,8 +351,7 @@ test.it("an entry of an older schema is a miss", function()
 	test.equal(Index.new():load(ROOT), nil, "an older schema is not trusted")
 end)
 
----@param value boolean|lye.doc.Type|nil
----@return lye.doc.Type?
+---@param value boolean|lye.Type|nil
 local function declaredType(value)
 	if value == true or value == false or value == nil then return nil end
 	return value
@@ -356,7 +378,7 @@ test.it("a package index follows its links and not the workspace", function()
 	test.truthy(pkg:known().First, "the package reads what it links")
 	local firstClass = declaredType(pkg:known().First)
 	if firstClass == nil then error("the package did not resolve its First class") end
-	local run = firstClass.fields.run
+	local run = firstClass:field("run")
 	if run == nil then error("the package did not read the method First:run") end
 	test.truthy(run, "and the methods its classes declare")
 	test.equal(types.display(run), "fn(First, number) -> string",
@@ -507,7 +529,7 @@ end)
 --- A probe run in its own process, because `LYE_INDEX_PARALLEL` is read once from the environment
 --- this process started with. It prints the same canonical text the tests build, with the number of
 --- processes the build used first.
-local PROBE = PACKAGE_DIR .. "/target/index-parallel-probe.lua"
+local PROBE = SCRATCH .. "/index-parallel-probe.lua"
 
 local PROBE_SOURCE = [==[
 local cache = require("lye-lsp.cache")
@@ -554,8 +576,8 @@ end
 
 ---@param env string
 local function probe(env)
-	local out = PACKAGE_DIR .. "/target/index-parallel-probe.out"
-	os.remove(out)
+	local out = SCRATCH .. "/index-parallel-probe.out"
+	fs.delete(out)
 	local code = os.execute(string.format("cd %q && %s lde run %q %q %q %q 2>/dev/null",
 		PACKAGE_DIR, env or "", PROBE, ROOT, out, CACHE))
 	if code ~= 0 and code ~= true then return nil end
@@ -616,13 +638,13 @@ test.it("LYE_INDEX_PARALLEL=0 builds what the serial build does", function()
 	local expected = canonical(one)
 
 	local off = probe("LYE_INDEX_PARALLEL=0")
-	test.truthy(off, "the off-switch probe ran")
+	assert(off, "the off-switch probe ran")
 	test.equal(off:match("^workers=(%d+)"), "1", "with one process")
 	test.equal(off:gsub("^workers=%d+\n", ""), expected, "and the same entry")
 
 	if parallel.canFork() then
 		local on = probe("")
-		test.truthy(on, "the default probe ran")
+		assert(on, "the default probe ran")
 		local workers = tonumber(on:match("^workers=(%d+)"))
 		test.truthy(workers and workers > 1, "the default build forks: " .. tostring(workers))
 		test.equal(on:gsub("^workers=%d+\n", ""), expected, "and answers the serial entry")
@@ -655,7 +677,7 @@ test.it("many small files stay in one process", function()
 	if parallel.canFork() then
 		writeProbe()
 		local on = probe("LYE_INDEX_PARALLEL=1")
-		test.truthy(on, "the force probe ran")
+		assert(on, "the force probe ran")
 		local workers = tonumber(on:match("^workers=(%d+)"))
 		test.truthy(workers and workers > 1, "LYE_INDEX_PARALLEL=1 forks on file count alone")
 		test.equal(on:gsub("^workers=%d+\n", ""), canonical(entry), "and still answers the serial entry")
@@ -671,5 +693,5 @@ test.it("a machine without fork builds in one process", function()
 	test.equal(index:stats().workers, 1)
 	local one = Index.new({ parallel = false }):build(ROOT)
 	test.equal(canonical(entry), canonical(one), "and the entry is the serial one")
-	sameAs(entry.known, one.known)
+	sameAs(entry.known, one.known, "the known declarations are the same")
 end)

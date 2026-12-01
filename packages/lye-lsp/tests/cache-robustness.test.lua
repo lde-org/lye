@@ -8,16 +8,18 @@
 	the bytes are read by `lye-doc.serial` rather than loaded, so an entry that spells a command is
 	text.
 
-	Each case wipes `target/robustness-cache` and checks once to make the entries it then breaks, so
-	the cases do not depend on each other or on what an earlier run left behind.
+	Each case wipes `robustness-cache` in the scratch directory and checks once to make the entries
+	it then breaks, so the cases do not depend on each other or on what an earlier run left behind.
 ]]
 
 local test = require("lde-test")
+local fs = require("fs")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local ROOT = PACKAGE_DIR .. "/target/robustness-fixture"
-local CACHE = PACKAGE_DIR .. "/target/robustness-cache"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local ROOT = SCRATCH .. "/robustness-fixture"
+local CACHE = SCRATCH .. "/robustness-cache"
 local MAIN = PACKAGE_DIR .. "/src/main.lua"
 local MARKER = CACHE .. "/executed"
 
@@ -25,7 +27,7 @@ local MARKER = CACHE .. "/executed"
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
@@ -48,7 +50,11 @@ local function exists(path)
 end
 
 local function remove(path)
-	os.execute("rm -rf " .. string.format("%q", path))
+	if fs.isdir(path) then
+		fs.rmdir(path)
+	else
+		fs.delete(path)
+	end
 end
 
 --- A package the way lde lays one out: a manifest and the files a check is given.
@@ -127,14 +133,16 @@ fixture()
 test.it("truncating an entry makes it a miss", function()
 	local found = reset()
 	-- Half an entry: the lengths the reader trusts are the first thing that goes.
-	local text = assert(read(found[1]))
+	local text = read(found[1])
+	assert(text, "the first entry is readable")
 	write(found[1], text:sub(1, math.max(1, math.floor(#text / 2))))
 	sameAnswer("truncated entry")
 end)
 
-test.it("an entry whose magic is not LYE1 is a miss", function()
+test.it("an entry whose magic is not this format's is a miss", function()
 	local found = reset()
-	local text = assert(read(found[1]))
+	local text = read(found[1])
+	assert(text, "the first entry is readable")
 	write(found[1], "NOPE" .. text:sub(5))
 	sameAnswer("corrupt magic")
 end)
@@ -143,31 +151,36 @@ test.it("an entry's bytes are read, never run", function()
 	local found = reset()
 	-- Valid magic, then a Lua program. A reader that loaded what it found would run it; the
 	-- serial reader refuses the shape instead.
-	write(found[1], "LYE1" .. string.format("os.execute(%q)\n", "touch " .. MARKER))
+	write(found[1], "LYE2" .. string.format("os.execute(%q)\n", "touch " .. MARKER))
 	-- The other entries get rubbish too, so every path through the cache meets one.
 	for index = 2, #found do
-		local text = assert(read(found[index]))
+		local text = read(found[index])
+		assert(text, "the entry is readable")
 		write(found[index], text:sub(1, 4) .. string.rep("\255", 64))
 	end
 	sameAnswer("executable-looking bytes")
 	test.equal(exists(MARKER), false, "the command in the entry never ran")
 end)
 
-test.it("entries under another version directory are not read", function()
+test.it("entries under another version directory are not read, and go on a sweep", function()
 	local found = reset()
 	local dir = versionOf(found[1])
 	local foreign = CACHE .. "/0000000000000000"
 	os.execute(string.format("cp -r %q %q", dir, foreign))
-	local before = #entries()
 	sameAnswer("foreign version directory")
-	test.equal(#entries(), before, "the current version's entries were used, not the foreign ones")
-	test.truthy(exists(foreign .. "/" .. found[1]:match("([^/]+)$")), "the foreign copy was left alone")
+	local current = 0
+	for _, entry in ipairs(entries()) do
+		if versionOf(entry) == dir then current = current + 1 end
+	end
+	test.truthy(current > 0, "the current version's entries are still there")
+	test.equal(exists(foreign .. "/" .. assert(found[1]:match("([^/]+)$"))), false,
+		"and the copy another build left was removed rather than kept")
 end)
 
 test.it("a version directory of an older build is a miss and is rebuilt", function()
 	local found = reset()
 	local dir = versionOf(found[1])
-	local old = dir .. ".old"
+	local old = CACHE .. "/0000000000000000"
 	os.execute(string.format("mv %q %q", dir, old))
 	local output, status = check()
 	test.truthy(output:find("lye: %d+ files checked"), "the run completes: " .. output)
@@ -178,14 +191,15 @@ test.it("a version directory of an older build is a miss and is rebuilt", functi
 		if versionOf(entry) == dir then rebuilt = rebuilt + 1 end
 	end
 	test.truthy(rebuilt > 0, "a new entry was written under the current version: " .. output)
-	test.truthy(exists(old), "the old version's directory is still there, unread")
+	test.equal(exists(old), false, "the old version's directory is not left behind")
 end)
 
 test.it("a half-written temp beside an entry is ignored", function()
 	local found = reset()
 	local before = #entries()
 	for _, entry in ipairs(found) do
-		local text = assert(read(entry))
+		local text = read(entry)
+		assert(text, "the entry is readable")
 		-- The name `cache.writeWhole` gives its temporary, holding half of it.
 		write(entry .. ".tmp.999-1", text:sub(1, math.max(1, math.floor(#text / 2))))
 	end

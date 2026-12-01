@@ -11,7 +11,7 @@
 ]]
 
 ---@class lye.SweepAnalyzer
----@field analyze fun(source: string, prepared: lye.analyzer.Prelude?, elsewhere?: table<string, boolean|lye.doc.Type>?): lye.analyzer.Result
+---@field analyze fun(source: string, prepared: lye.analyzer.Prelude?, elsewhere?: table<string, boolean|lye.Type>?): lye.analyzer.Result
 ---@field prelude fun(sources: table<string, string>): lye.analyzer.Prelude
 
 ---@class lye.SweepDoc
@@ -19,16 +19,16 @@
 
 ---@class lye.SweepClasses
 ---@field read fun(file: lye.doc.File): lye.doc.Namespace
----@field resolver fun(namespace: lye.doc.Namespace): fun(name: string): lye.doc.Type?
+---@field resolver fun(namespace: lye.doc.Namespace): fun(name: string): lye.Type?
 
-local analyzer = require("lye-analyzer") --[[@as table]]
-local doc = require("lye-doc") --[[@as table]]
-local classes = require("lye-doc.class") --[[@as table]]
-local parse = doc.parse --[[@as fun(source: string, tokens?: lye.lexer.Tokens): lye.doc.File]]
-local readClasses = classes.read --[[@as fun(file: lye.doc.File): lye.doc.Namespace]]
-local resolveClasses = classes.resolver --[[@as fun(namespace: lye.doc.Namespace): fun(name: string): lye.doc.Type?]]
-local analyze = analyzer.analyze --[[@as fun(source: string, prepared: lye.analyzer.Prelude?, elsewhere?: table<string, boolean|lye.doc.Type>?): lye.analyzer.Result]]
-local prelude = analyzer.prelude --[[@as fun(sources: table<string, string>): lye.analyzer.Prelude]]
+local analyzer = require("lye-analyzer") --[[@as lye.SweepAnalyzer]]
+local doc = require("lye-doc") --[[@as lye.SweepDoc]]
+local classes = require("lye-doc.class") --[[@as lye.SweepClasses]]
+local parse = doc.parse
+local readClasses = classes.read
+local resolveClasses = classes.resolver
+local analyze = analyzer.analyze
+local prelude = analyzer.prelude
 
 local ROOT = os.getenv("LYE_ROOT") or "/home/once/Projects/Personal/lye/"
 if ROOT:sub(-1) ~= "/" then ROOT = ROOT .. "/" end
@@ -54,8 +54,8 @@ end
 local paths = {}
 ---@cast paths string[]
 for _, root in ipairs(roots) do
-	local pipe = io.popen(string.format(
-		"find %q -name '*.lua' -not -path '*/target/*' -not -path '*/src/meta/*' 2>/dev/null", root))
+	local pipe = assert(io.popen(string.format(
+		"find %q -name '*.lua' -not -path '*/target/*' -not -path '*/src/meta/*' 2>/dev/null", root)))
 	for line in pipe:lines() do
 		---@cast line string
 		paths[#paths + 1] = line
@@ -74,14 +74,14 @@ end
 
 -- Every name the repository declares, and what it stands for.
 local foreign = {}
----@cast foreign table<string, boolean|lye.doc.Type>
+---@cast foreign table<string, boolean|lye.Type>
 for _, path in ipairs(paths) do
 	local file = parse(read(path))
 	---@cast file lye.doc.File
 	local namespace = readClasses(file)
 	---@cast namespace lye.doc.Namespace
 	local resolve = resolveClasses(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type?
+	---@cast resolve fun(name: string): lye.Type?
 	for _, annotation in ipairs(file.annotations) do
 		if (annotation.tag == "class" or annotation.tag == "alias") and annotation.name then
 			foreign[annotation.name] = resolve(annotation.name) or true

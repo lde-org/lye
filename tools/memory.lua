@@ -25,38 +25,11 @@
 	are the memory numbers for the same work the timing numbers are about.
 ]]
 
--- The packages through root `lye.json`, which the checker does not follow.
----@class lye.MemoryLexer
----@field tokenize fun(source: string): lye.lexer.Tokens
-
----@class lye.MemoryParsed
----@field parse fun(self: lye.MemoryParsed): lye.parser.Result
-
----@class lye.MemoryParser
----@field new fun(source: string): lye.MemoryParsed
-
----@class lye.MemoryAnalyzer
----@field prelude fun(sources: table<string, string>): lye.analyzer.Prelude
----@field analyze fun(source: string, prepared?: lye.analyzer.Prelude, elsewhere?: table<string, boolean|lye.doc.Type>?, modules?: table?, resume?: lye.parser.Resume?, cachedAnnotations?: lye.doc.File?, isModuleOnly?: boolean): lye.analyzer.Result
-
----@class lye.MemorySerial
----@field write fun(value: unknown): string?
----@field read fun(bytes: string): unknown?
-
----@class lye.MemoryIndexEntry
----@field files table<string, boolean>?
-
----@class lye.MemoryIndex
----@field new fun(options: table): lye.MemoryIndex
----@field load fun(self: lye.MemoryIndex, root: string): lye.MemoryIndexEntry?
----@field build fun(self: lye.MemoryIndex, root: string): lye.MemoryIndexEntry?
----@field save fun(self: lye.MemoryIndex, built: lye.MemoryIndexEntry): boolean?
-
-local ffi = require("ffi") --[[@as table]]
-local lexer = require("lye-lexer") --[[@as lye.MemoryLexer]]
-local parser = require("lye-parser") --[[@as lye.MemoryParser]]
-local analyzer = require("lye-analyzer") --[[@as lye.MemoryAnalyzer]]
-local serial = require("lye-doc.serial") --[[@as lye.MemorySerial]]
+local ffi = require("ffi")
+local lexer = require("lye-lexer")
+local parser = require("lye-parser")
+local analyzer = require("lye-analyzer")
+local serial = require("lye-doc.serial")
 
 local SCRIPT = debug.getinfo(1, "S").source:sub(2)
 local TOOLS = assert(SCRIPT:match("^(.*)/[^/]+$"))
@@ -74,7 +47,6 @@ end
 local PATH = os.getenv("FILE") or ROOT .. "/editors/vscode/tests/fixtures/benchmark-lde.lua.txt"
 
 ---@param path string
----@return string?
 local function read(path)
 	local handle = io.open(path, "rb")
 	if not handle then return nil end
@@ -84,13 +56,16 @@ local function read(path)
 end
 
 --- The process id, for the `ps` fallback. `cache.lua` reads it the same way.
-local cdef = ffi.cdef --[[@as fun(declaration: string)]]
-local C = ffi.C --[[@as table]]
+local cdef = ffi.cdef
+local C = ffi.C
 pcall(cdef, [[int getpid(void);]])
 local PID
 do
 	local ok, value = pcall(function()
-		local getpid = C.getpid --[[@as fun(): integer]]
+		-- The cdef above runs at load time, so the checker cannot see the declaration and the
+		-- namespace read is raw cdata: this is where one C function becomes a typed value.
+		local getpid = C.getpid
+		---@cast getpid fun(): integer
 		return tonumber(getpid())
 	end)
 	if ok and value then PID = value end
@@ -102,8 +77,8 @@ local function processRss()
 	local status = io.open("/proc/self/status", "rb")
 	if status then
 		for line in status:lines() do
-			---@cast line string
-			local kib = line:match("^VmRSS:%s*(%d+)%s*kB")
+			local text = assert(line)
+			local kib = text:match("^VmRSS:%s*(%d+)%s*kB")
 			if kib then
 				status:close()
 				return tonumber(kib)
@@ -184,9 +159,9 @@ print(string.format("%-22s %7d", "  tokens", tokens.count))
 -- The parser scans the source itself, so this stage includes a second pass of the lexer.
 local parsed = parser.new(source):parse()
 local afterParse, rssParse = stage("parse", afterLex, rssLex)
-print(string.format("%-22s %7d", "  nodes", #parsed.nodes))
+print(string.format("%-22s %7d", "  nodes", parsed:nodeCount()))
 
-local PRELUDE = analyzer.prelude(require("lye-defs") --[[@as table<string, string>]])
+local PRELUDE = analyzer.prelude(require("lye-defs"))
 local afterPrelude, rssPrelude = stage("definitions", afterParse, rssParse)
 
 local names = analyzer.analyze(source, PRELUDE)
@@ -199,68 +174,72 @@ print(string.format("%-22s %7d variables, %d diagnostics", "  ", #names.variable
 -- a benchmark that guessed at its methods would measure the guess.
 local indexFile = ROOT .. "/packages/lye-lsp/src/index.lua"
 local hasIndex, rawIndex = pcall(require, "lye-lsp.index")
-local Index = rawIndex --[[@as lye.MemoryIndex]]
+-- The entry's file work moved into `lye-lsp.index.lifecycle` when the index was split; the
+-- class table no longer carries `load` and `save` as its own fields.
+local hasLifecycle, lifecycle = pcall(require, "lye-lsp.index.lifecycle")
 if not exists(indexFile) then
 	print(string.format("%-22s %s", "index load",
 		"skipped (packages/lye-lsp/src/index.lua is absent; A2 has not landed)"))
 	print(string.format("%-22s %s", "index build", "skipped (same)"))
-elseif not hasIndex or type(Index) ~= "table" or type(Index.new) ~= "function" then
-	print(string.format("%-22s %s", "index load", "skipped (lye-lsp.index did not load: " .. tostring(Index) .. ")"))
+elseif not hasIndex or type(rawIndex) ~= "table" then
+	print(string.format("%-22s %s", "index load", "skipped (lye-lsp.index did not load: " .. tostring(rawIndex) .. ")"))
+	print(string.format("%-22s %s", "index build", "skipped (same)"))
+elseif not hasLifecycle or type(lifecycle) ~= "table" then
+	print(string.format("%-22s %s", "index load",
+		"skipped (lye-lsp.index.lifecycle did not load: " .. tostring(lifecycle) .. ")"))
 	print(string.format("%-22s %s", "index build", "skipped (same)"))
 else
-	local okNew, rawNew = pcall(Index.new, {
+	---@type lye.lsp.Index
+	local IndexClass = rawIndex
+	local okNew, rawNew = pcall(IndexClass.new, {
 		log = function(message) print(string.format("%-22s %s", "  index", message)) end,
 	})
-	local index = rawNew --[[@as lye.MemoryIndex?]]
-	if not okNew then
-		print(string.format("%-22s %s", "index load", "skipped (Index.new failed: " .. tostring(index) .. ")"))
+	if not okNew or type(rawNew) ~= "table" then
+		print(string.format("%-22s %s", "index load", "skipped (Index.new failed: " .. tostring(rawNew) .. ")"))
 		print(string.format("%-22s %s", "index build", "skipped (same)"))
 	else
-		local instance = index --[[@as lye.MemoryIndex]]
+		---@type lye.lsp.Index
+		local instance = rawNew
 		local was, wasRss = heap(), processRss()
 		local started = os.clock()
-		local okLoad, rawLoaded = pcall(function() return instance:load(ROOT) end)
-		local loaded = rawLoaded --[[@as lye.MemoryIndexEntry?]]
+		local okLoad, rawLoaded = pcall(lifecycle.load, instance, ROOT)
 		local loadMs = (os.clock() - started) * 1000
 		if not okLoad then
-			print(string.format("%-22s %s", "index load", "skipped (load failed: " .. tostring(loaded) .. ")"))
-			loaded = nil
-		elseif loaded then
-			---@cast loaded lye.MemoryIndexEntry
+			print(string.format("%-22s %s", "index load", "skipped (load failed: " .. tostring(rawLoaded) .. ")"))
+		elseif type(rawLoaded) ~= "table" then
+			print(string.format("%-22s %s", "index load",
+				"miss (no usable entry for this root and version; the build below is what a first run pays)"))
+		else
+			---@type lye.lsp.IndexEntry
+			local loaded = rawLoaded
 			local files = 0
 			for _ in pairs(loaded.files or {}) do files = files + 1 end
 			local afterLoad = stage("index load", was, wasRss)
 			print(string.format("%-22s %7.1f ms, %d files, %.2f MiB held", "  ", loadMs, files,
 				(afterLoad - was) / 1024))
-		else
-			print(string.format("%-22s %s", "index load",
-				"miss (no usable entry for this root and version; the build below is what a first run pays)"))
 		end
 
 		local buildWas, buildRss = heap(), processRss()
 		local buildStarted = os.clock()
-		local okBuild, rawBuilt = pcall(function() return instance:build(ROOT) end)
-		local built = rawBuilt --[[@as lye.MemoryIndexEntry?]]
+		local okBuild, rawBuilt = pcall(instance.build, instance, ROOT)
 		local buildMs = (os.clock() - buildStarted) * 1000
-		if not okBuild then
-			print(string.format("%-22s %s", "index build", "skipped (build failed: " .. tostring(built) .. ")"))
-			built = nil
+		if not okBuild or type(rawBuilt) ~= "table" then
+			print(string.format("%-22s %s", "index build", "skipped (build failed: " .. tostring(rawBuilt) .. ")"))
 		else
-			---@cast built lye.MemoryIndexEntry
+			---@type lye.lsp.IndexEntry
+			local built = rawBuilt
 			local afterBuild = stage("index build", buildWas, buildRss)
 			local files = 0
 			for _ in pairs(built.files or {}) do files = files + 1 end
 			print(string.format("%-22s %7.1f ms, %d files, %.2f MiB held", "  ", buildMs, files,
 				(afterBuild - buildWas) / 1024))
 			if os.getenv("INDEX_SAVE") == "1" then
-				local okSaved, saved = pcall(function() return instance:save(built) end)
-				---@cast okSaved boolean
-				---@cast saved boolean?
+				local okSaved, saved = pcall(lifecycle.save, instance, built)
 				print(string.format("%-22s %s", "  index saved", okSaved and saved and "yes" or "no"))
 			end
 		end
 		cost("  index dropped", function()
-			loaded, built, index = nil, nil, nil
+			rawNew = nil
 		end)
 	end
 end
@@ -309,28 +288,27 @@ do
 	end
 end
 
--- What the tree holds, measured by taking it apart. Done last, since it destroys it.
-local fields, lists = 0, 0
-for _, node in ipairs(parsed.nodes) do
-	for _, value in pairs(node) do
-		fields += 1
-		if type(value) == "table" then lists += 1 end
-	end
+-- What the tree holds, measured as the arena it is. A tree is columns of C values, not one Lua
+-- table per node, so the number worth reporting is the FFI bytes it occupies; the collector's
+-- count does not see those at all, and the resident set only sees them once they are touched.
+-- Done last, since dropping it releases the arena.
+---@param tree lye.Tree
+local function arenaBytes(tree)
+	return ffi.sizeof(tree.columns) + ffi.sizeof(tree.values) + ffi.sizeof(tree.ids)
+		+ ffi.sizeof(tree.sliceHeads) + ffi.sizeof(tree.sliceLengths)
+		+ ffi.sizeof(tree.kindNodes) + ffi.sizeof(tree.statements)
+		+ ffi.sizeof(tree.spans) + ffi.sizeof(tree.inlines) + ffi.sizeof(tree.elseIfs)
+		+ ffi.sizeof(tree.fields) + ffi.sizeof(tree.mapEntries)
+		+ ffi.sizeof(tree.declarations) + ffi.sizeof(tree.scopes)
 end
-local nodes = #parsed.nodes
-cost("  child lists", function()
-	for _, node in ipairs(parsed.nodes) do
-		for key, value in pairs(node) do
-			if type(value) == "table" then node[key] = nil end
-		end
-	end
-end)
-local nodeTables = heap()
-for index = 1, nodes do parsed.nodes[index] = nil end
-local freed = (nodeTables - heap()) / 1024
-print(string.format("%-22s %7.2f MiB", "  node tables", freed))
-print(string.format("%-22s %7.0f bytes each, %.1f fields, %d of them lists",
-	"  ", nodes > 0 and freed * 1048576 / nodes or 0, fields / math.max(nodes, 1), lists))
+local nodes = parsed:nodeCount()
+local arena = arenaBytes(parsed) + parsed.stringCount * 24
+print(string.format("%-22s %7d", "  nodes", nodes))
+print(string.format("%-22s %7d names, %d declarations, %d scopes", "  ", parsed.stringCount,
+	parsed:declarationCount(), parsed:scopeCount()))
+print(string.format("%-22s %7.2f MiB, %7.0f bytes each", "  arena", arena / 1048576,
+	nodes > 0 and arena / nodes or 0))
+cost("  tree dropped", function() parsed = nil end)
 
 local total, totalRss = heap(), processRss()
 print(string.format("%-22s %7.2f MiB  rss %s", "total", total / 1024,

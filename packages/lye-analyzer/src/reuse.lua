@@ -20,7 +20,7 @@ local reuse = {}
 
 -- The version of the reuse model itself. A cached result from another one is a miss even when
 -- every source hash happens to agree.
-reuse.VERSION = "lye-analyzer/reuse:3"
+reuse.VERSION = "lye-analyzer/reuse:4"
 
 ---@param list string[]
 local function sorted(list)
@@ -28,7 +28,7 @@ local function sorted(list)
 	return list
 end
 
----@param map table<string, any>?
+---@param map table<string, unknown>?
 local function keys(map)
 	local out = {}
 	for name in pairs(map or {}) do out[#out + 1] = name end
@@ -76,7 +76,7 @@ end
 --- tree is no longer the previous text by the time the new one exists. An annotation is attached
 --- to the declaration only while whitespace is the whole gap after it, so an ordinary comment
 --- between the two is part of the digest; one inside a body is not.
----@param parsed lye.parser.Result?
+---@param parsed lye.Tree? the parse whose tokens describe the code
 ---@return string
 function reuse.codeDigest(parsed)
 	local tokens = parsed and parsed.tokens
@@ -174,10 +174,34 @@ function reuse.pluginsDigest(specs)
 	return rapidhash.hex(table.concat(sorted(parts), "\0"))
 end
 
+--- What a reuse decision reads of an analysis. The analyzer builds it once per run; the digests
+--- and lookups are the only views of the world a cached item's key is allowed to depend on.
+---@class lye.reuse.Context
+---@field source string
+---@field parsed lye.Tree the parse this decision is about
+---@field annotations lye.doc.File? what this document writes, when it was read
+---@field tree lye.analyzer.ItemTree the items of this text
+---@field sameCode boolean? the code digest agrees with the previous analysis's
+---@field digestResolve (fun(text: string): lye.Type?)?
+---@field namespaceDigest string? every class and alias this document writes, as one hash
+---@field pluginsDigest string? the plugins the document is read with, as one hash
+---@field worldStable boolean? everything outside the items was the same in the previous run
+---@field previous lye.analyzer.Result? the analysis this one continues
+---@field nameToItem table<string, lye.analyzer.Item>? the function items, by the name they declare
+---@field declarationDigest (fun(name: string): string?)?
+---@field writeDigest (fun(name: string): string?)?
+---@field globalDigest (fun(name: string): string?)?
+---@field moduleDigest (fun(name: string): string?)?
+---@field assignedGlobals table<string, boolean>? globals this file assigns at the module level
+---@field moduleAssignDigest string? what those assignments say, as one hash
+---@field forceDirty boolean? the parse or declaration set moved in a way reuse does not follow
+---@field allowRebase boolean? items after the edit may be shifted by its delta
+---@field changedWrites table<string, boolean>? names the edit's region writes
+
 --- The annotations written inside an item, resolved through the declaration namespace and the
 --- other files the analysis can see. The text itself is already in the signature or body hash;
 --- what this adds is that `Remote` may mean something different today.
----@param ctx table
+---@param ctx lye.reuse.Context
 ---@param item lye.analyzer.Item
 local function resolvedAnnotations(ctx, item)
 	local list = (ctx.annotations and ctx.annotations.annotations) or {}
@@ -204,7 +228,7 @@ local function resolvedAnnotations(ctx, item)
 				if held == nil then
 					local found = ctx.digestResolve and ctx.digestResolve(word) or nil
 					if found ~= nil then
-						---@cast found lye.doc.Type
+						---@cast found lye.Type
 						held = types.display(found) or ""
 					else
 						held = ""
@@ -220,7 +244,7 @@ end
 
 --- What an item can observe, as one hash. Two analyses that agree on this agree on everything
 --- the item's cached result was computed from.
----@param ctx table
+---@param ctx lye.reuse.Context
 ---@param item lye.analyzer.Item
 function reuse.depsHash(ctx, item, signature)
 	local parts = {
@@ -270,6 +294,14 @@ end
 ---@field splitRel integer? relative offsets at or after this one move by `shift`
 ---@field shift integer?
 
+--- The one contiguous replacement an edit made: what it replaced and what stands there now.
+---@class lye.reuse.Region
+---@field oldStart integer
+---@field oldStop integer
+---@field newStart integer
+---@field newStop integer
+---@field delta integer inserted bytes minus replaced bytes
+
 ---@class lye.reuse.Meta
 ---@field signatureDigest string?
 ---@field depsHash string?
@@ -279,12 +311,12 @@ end
 ---@field dirty table<string, boolean>
 ---@field meta table<string, lye.reuse.Meta>
 ---@field conservative integer
----@field region table
+---@field region lye.reuse.Region
 
 --- Which items may be reused, and which have to be looked at again.
----@param ctx table
+---@param ctx lye.reuse.Context
 ---@param previous lye.analyzer.Result?
----@param region table
+---@param region lye.reuse.Region
 ---@return lye.reuse.Plan
 function reuse.plan(ctx, previous, region)
 	local plan = { clean = {}, dirty = {}, meta = {}, conservative = 0, region = region }
@@ -405,19 +437,32 @@ end
 --- What an item gives anyone outside it: its signature and what its body returns, as one hash.
 --- A dirty item whose hash did not move leaves its dependents' cached results valid.
 ---@param item lye.analyzer.Item
----@param fnType lye.doc.Type?
+---@param fnType lye.Type?
 ---@param exports table<string, string>?
 function reuse.resultHash(item, fnType, exports)
 	local parts = { reuse.signatureDigest(item) }
 	if fnType then
-		local returns = fnType.returns
+		local returns = fnType:returns()
 		if returns ~= nil then
 			parts[#parts + 1] = "r:" .. types.display(returns)
 		else
 			parts[#parts + 1] = "r:?"
 		end
-		for _, value in ipairs(fnType.values or {}) do
-			parts[#parts + 1] = "v:" .. types.display(value)
+		for index = 1, fnType:valueCount() do
+			parts[#parts + 1] = "v:" .. types.display(fnType:valueAt(index))
+		end
+		-- A correlated caller reads one of these answers whole, so a change that leaves the
+		-- position-wise values alone can still change what it sees: each list is part of the
+		-- answer the item hands out.
+		---@type lye.Type[][]?
+		local alternatives = types.typeListsOf(fnType:alternatives())
+		for _, values in ipairs(alternatives or {}) do
+			local shown = {}
+			for position, value in ipairs(values) do
+				shown[position] = types.display(value)
+			end
+			parts[#parts + 1] = "a:" .. (values.spread and (values.spread .. "/") or "")
+				.. table.concat(shown, ",")
 		end
 	end
 	---@type table<string, string>
@@ -429,15 +474,13 @@ end
 --- A shallow copy of a settled type. A reused result must not hand a mutable type object to the
 --- new analysis: a check that promotes a constraint in place would then change the previous
 --- result's answer, and the next edit would read something the old text never said.
----@param held lye.doc.Type?
+---@param held lye.Type?
 function reuse.copyType(held)
-	if type(held) ~= "table" then return held end
-	local copy = {}
-	for key, value in pairs(held) do copy[key] = value end
-	local metatable = getmetatable(held)
-	if metatable then setmetatable(copy, metatable) end
-	---@cast copy lye.doc.Type
-	return copy
+	if not types.isType(held) then return held end
+	-- A shallow row copy: the child slices are shared, which is what copying the table shared.
+	-- A later field write on the copy allocates a fresh field slice for the copy, so the previous
+	-- analysis's answer is not rewritten.
+	return types.copy(held)
 end
 
 --- Do two tables of names share one?

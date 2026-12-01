@@ -9,7 +9,6 @@ local classes = doc.classes
 local doctype = require("lye-doc.type")
 
 ---@param source string
----@return lye.doc.Namespace
 local function read(source)
 	local file = doc.parse(source)
 	---@cast file lye.doc.File
@@ -31,6 +30,15 @@ local function fields(namespace, text)
 	end
 	table.sort(out)
 	return out
+end
+
+--- The operator types a class carries, read through a typed parameter: the arena keeps a row's
+--- operators as `unknown`, and the test knows this class declared them.
+---@param value unknown
+---@return table<string, lye.Type>
+local function operatorTypes(value)
+	assert(type(value) == "table")
+	return value
 end
 
 test.it("reads a class and its fields", function()
@@ -171,7 +179,7 @@ test.it("reads an enum as a number and a table on the class that holds it", func
 	test.equal(table.concat(fields(namespace, "Enums"), ", "),
 	"Format: table<string, number>, PresentMode: table<string, number>")
 	local resolve = classes.resolver(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type
+	---@cast resolve fun(name: string): lye.Type
 	test.equal(doctype.display(resolve("Enums.Format")), "number",
 	"the enum's own type is the value it holds")
 end)
@@ -185,7 +193,7 @@ test.it("reads the default marker on the first alias member", function()
 		'---| "w" # Write mode.\n',
 	}, ""))
 	local resolve = classes.resolver(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type
+	---@cast resolve fun(name: string): lye.Type
 	test.equal(doctype.display(resolve("openmode")), '"r"|"w"')
 end)
 
@@ -199,7 +207,7 @@ test.it("substitutes the arguments of a generic alias", function()
 	local namespace = read("---@alias ArrayOfNumberLike<T: number> T[]\n")
 	test.equal(namespace.aliases.ArrayOfNumberLike.body, "T[]", "the limit is not part of the body")
 	local resolve = classes.resolver(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type
+	---@cast resolve fun(name: string): lye.Type
 	test.equal(doctype.display(resolve("ArrayOfNumberLike<number>")), "number[]")
 	test.equal(doctype.display(resolve("ArrayOfNumberLike<string>")), "string[]")
 	test.equal(doctype.display(resolve("ArrayOfNumberLike")), "unknown[]",
@@ -211,11 +219,10 @@ test.it("substitutes a class's parameters into a method added after it was built
 	-- already had its fields read. The method has to arrive as `number`, not as the raw `T`.
 	local namespace = read("---@class Box<T>\nlocal Box = {}\n")
 	local resolve = classes.resolver(namespace)
-	local built = resolve("Box<number>")
-	---@cast built lye.doc.Type
+	local built = assert(resolve("Box<number>"))
 	classes.evolve(namespace, "Box", "get", doctype.fn({}, doctype.extern("T")))
-	local get = built.fields.get
-	test.equal(doctype.display(get.returns), "number")
+	local get = assert(built:field("get"))
+	test.equal(doctype.display(get:returns()), "number")
 end)
 
 test.it("uses a generic parameter's default when none is written", function()
@@ -223,8 +230,8 @@ test.it("uses a generic parameter's default when none is written", function()
 	local resolve = classes.resolver(namespace)
 	local box = resolve("Box")
 	local boxedBoolean = resolve("Box<boolean>")
-	---@cast box lye.doc.Type
-	---@cast boxedBoolean lye.doc.Type
+	---@cast box lye.Type
+	---@cast boxedBoolean lye.Type
 	test.equal(doctype.display(assert(doctype.fieldOf(box, "value"))), "number")
 	test.equal(doctype.display(assert(doctype.fieldOf(boxedBoolean, "value"))), "boolean")
 end)
@@ -237,7 +244,7 @@ test.it("reads an alias that names a class declared below it", function()
 		"local Point = {}\n",
 	}, ""))
 	local resolve = classes.resolver(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type
+	---@cast resolve fun(name: string): lye.Type
 	test.equal(doctype.display(resolve("Ids")), "Point[]",
 	"the body is resolved where it is used, so a class below it is found")
 end)
@@ -257,15 +264,15 @@ test.it("resolves every name a run of files declares against the whole run", fun
 	local aliases = doc.parse("---@alias Points Point[]\n")
 	---@cast aliases lye.doc.File
 	local declared = classes.declare({ point, aliases })
-	---@cast declared table<string, lye.doc.Type>
+	---@cast declared table<string, lye.Type>
 	local classType = declared.Point
-	---@cast classType { variant: string, fields: table<string, lye.doc.Type> }
-	test.equal(classType.variant, "class", "the class is the class")
-	test.equal(doctype.display(classType.fields.x), "number", "with the field it declares")
+	---@cast classType { variant: string, fields: table<string, lye.Type> }
+	test.equal(classType:kind(), doctype.KIND.class, "the class is the class")
+	test.equal(doctype.display(classType:field("x")), "number", "with the field it declares")
 	local aliasType = declared.Points
 	---@cast aliasType { type: { variant: string, name: string } }
-	test.equal(aliasType.type.variant, "class", "and the alias read the other file's class")
-	test.equal(aliasType.type.name, "Point")
+	test.equal(aliasType:element():kind(), doctype.KIND.class, "and the alias read the other file's class")
+	test.equal(aliasType:element():name(), "Point")
 end)
 
 test.it("keeps the name of a parameter that carries a limit", function()
@@ -275,8 +282,8 @@ test.it("keeps the name of a parameter that carries a limit", function()
 	"the limit is not part of the parameter's name")
 	local resolve = classes.resolver(namespace)
 	local boxType = resolve("Box<string>")
-	---@cast boxType { fields: table<string, lye.doc.Type> }
-	test.equal(doctype.display(boxType.fields.item), "string")
+	---@cast boxType { fields: table<string, lye.Type> }
+	test.equal(doctype.display(boxType:field("item")), "string")
 end)
 
 test.it("reads a class whose name carries the internal marker", function()
@@ -301,7 +308,7 @@ end)
 test.it("substitutes an argument into arithmetic in a type", function()
 	local namespace = read("---@alias F<A, const B: number> { x: A[], y: B + 2 }\n")
 	local resolve = classes.resolver(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type
+	---@cast resolve fun(name: string): lye.Type
 	local types = doctype
 	test.equal(types.display(resolve("F<string, 5>")), "{ x: string[], y: 7 }",
 	"the arithmetic is worked out where the type is used")
@@ -321,12 +328,11 @@ test.it("reads the operators a class declares", function()
 	---@cast vecClass { operators: table<string, string> }
 	test.equal(vecClass.operators.add, "(number): number")
 	local resolve = classes.resolver(namespace)
-	---@cast resolve fun(name: string): lye.doc.Type
-	local vec = resolve("Vec")
-	---@cast vec { operators: table<string, lye.doc.Type> }
-	test.equal(doctype.display(assert(vec.operators.add)), "fn(number) -> number",
+	local vec = assert(resolve("Vec"))
+	local operators = operatorTypes(vec:operators())
+	test.equal(doctype.display(assert(operators.add)), "fn(number) -> number",
 	"the signature is read as the callable the operator is")
-	test.equal(doctype.display(assert(vec.operators.unm)), "fn() -> Vec")
+	test.equal(doctype.display(assert(operators.unm)), "fn() -> Vec")
 end)
 
 test.it("marks a field the annotation above it deprecates", function()
@@ -367,8 +373,31 @@ test.it("reads another file's generic class with the arguments this file writes"
 	local declared = classes.declare({ base, state })
 	local use = read("---@class Menu\n---@field slot Slot<MenuState>\nlocal Menu = {}\n")
 	local resolve = classes.resolver(use, declared)
-	local slot = resolve("Slot<MenuState>")
-	---@cast slot { fields: table<string, lye.doc.Type> }
-	test.equal(doctype.display(slot.fields.state), "MenuState",
-	"the argument is the class this file names")
+	local slot = assert(resolve("Slot<MenuState>"))
+	local fields = slot:fields()
+	test.equal(doctype.display(assert(fields.state)), "MenuState",
+		"the argument is the class this file names")
+end)
+
+test.it("merges two declarations of one class", function()
+	-- A build declares the part of a class it uses and the library it links declares the rest.
+	-- Both field sets are the class, whichever file the run read first.
+	local minimal = assert(doc.parse("---@class Dup\n---@field load fun(self: Dup, code: string): string\nlocal A = {}\n"))
+	local full = assert(doc.parse("---@class Dup\n---@field L number?\n---@field eval fun(self: Dup, code: string): string\nlocal B = {}\n"))
+	local classType = assert(doctype.asType(classes.declare({ minimal, full }).Dup))
+	test.equal(doctype.display(assert(classType:field("load"))), "fn(Dup, string) -> string")
+	test.equal(doctype.display(assert(classType:field("L"))), "number?")
+	test.equal(doctype.display(assert(classType:field("eval"))), "fn(Dup, string) -> string")
+end)
+
+test.it("merges a class declared again in the same file", function()
+	-- LuaLS-style augmentation: a second `---@class Same` adds fields; it does not replace the
+	-- declaration above it.
+	local namespace = read(table.concat({
+		"---@class Same\n",
+		"---@field a number\n",
+		"---@class Same\n",
+		"---@field b number\n",
+	}))
+	test.equal(table.concat(fields(namespace, "Same"), ", "), "a: number, b: number")
 end)

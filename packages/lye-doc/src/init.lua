@@ -24,7 +24,7 @@ local doc = {}
 ---@field values string[]? every value a `@return` names
 ---@field extras table<string, string>? trailing `key value` pairs, as in `---@param x string # note`
 ---@field comment string?
----@field visibility string? what a member annotation says about who may read it
+---@field visibility lye.doc.Visibility? what a member annotation says about who may read it
 ---@field start integer byte offset of the comment
 ---@field stop integer
 ---@field nameStart integer? byte offset of the name, so an editor can mark it as one
@@ -80,13 +80,6 @@ local BINDS = {
 	["("] = true, ["["] = true, ["{"] = true, ["<"] = true, ["&"] = true,
 }
 
---- The type expression at the front of `text`, with any prose written after it dropped. Brackets
---- `()` `{}` `<>` `[]` nest, and a quoted string holds anything, so a space inside one of those is
---- part of the type. At the top level the first space that is neither bound to the word before it
---- nor followed by a continuation ends the type; everything past it is prose, as in
---- `---@param x string a sentence about it`.
----@param text string
----@return string
 --- Split a leading `<...>` parameter list from what follows it. A class or an alias writes its
 --- parameters first, and the body after them is read on its own. The two halves are the source's
 --- own slices, so the offsets a reader finds in them still point at the text.
@@ -108,6 +101,11 @@ local function splitParams(text)
 	return "", text
 end
 
+--- The type expression at the front of `text`, with any prose written after it dropped. Brackets
+--- `()` `{}` `<>` `[]` nest, and a quoted string holds anything, so a space inside one of those is
+--- part of the type. At the top level the first space that is neither bound to the word before it
+--- nor followed by a continuation ends the type; everything past it is prose, as in
+--- `---@param x string a sentence about it`.
 ---@param text string
 local function cutType(text)
 	text = trim(text)
@@ -175,11 +173,6 @@ doc.TAG_PATTERN = "%-%-%-[ \t]*@"
 ---@param comment string
 ---@param text string
 ---@param from integer
----@param comment string
----@param text string
----@param from integer
----@return integer?
----@return integer?
 local function spanOf(comment, text, from)
 	local at = comment:find(text, from, true)
 	if not at then return nil end
@@ -190,7 +183,6 @@ end
 --- written over several `---` lines — the spelling LuaLS reads — is one type, and the lines below
 --- the tag are its continuation until the brackets balance.
 ---@param text string
----@return integer
 local function openDepth(text)
 	local depth, quote, template, at, length = 0, nil, false, 1, #text
 	while at <= length do
@@ -236,6 +228,9 @@ local function parse(comment, start, stop)
 	if not tag or TAGS[tag] == nil then
 		return { tag = "unknown", text = "", start = start, stop = stop }
 	end
+	-- `TAGS` answered for this name, so it is one of the tags the language has: a string that
+	-- reached the table is a tag, which is what the annotation promises and a bare string is not.
+	---@cast tag lye.doc.Tag
 
 	local rest, commentText = splitBody(trim(body:sub(#tag + 2)))
 	-- A tag cannot be part of a type, so a second annotation sharing the line is where this one

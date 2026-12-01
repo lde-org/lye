@@ -6,18 +6,20 @@
 ]]
 
 local test = require("lde-test")
+local fs = require("fs")
 
 local SOURCE = debug.getinfo(1, "S").source or ""
 local TESTS_DIR = SOURCE:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local ROOT = PACKAGE_DIR .. "/target/require-fixture"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local ROOT = SCRATCH .. "/require-fixture"
 local PKG = ROOT .. "/pkg"
 
 ---@param path string
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
@@ -25,7 +27,7 @@ end
 
 ---@param withLde boolean? write an lde manifest and its target links
 local function fixture(withLde)
-	os.execute("rm -rf " .. string.format("%q", ROOT))
+	fs.rmdir(ROOT)
 	write(ROOT .. "/lye.json", '{ "requirePaths": ["./lib/?.lua"] }\n')
 	write(ROOT .. "/lib/thing.lua", "return {}\n")
 	write(ROOT .. "/lib/nested/init.lua", "return {}\n")
@@ -39,8 +41,8 @@ local function fixture(withLde)
 end
 
 ---@param prefix string
----@return table<string, table>
 local function complete(prefix)
+	---@type table<string, lye.plugin.Completion>
 	local found = {}
 	for _, entry in ipairs(require("lye-plugin-require").complete({
 		uri = "file://" .. PKG .. "/main.lua",

@@ -41,8 +41,6 @@
 ---@field root_dir string|fun(...: any): string?
 ---@field [string] any any other field of a `vim.lsp.Config`: `on_attach`, `capabilities`, and the rest.
 
--- `vim.lsp.config` is both a table — `vim.lsp.config["lye"]` reads a config — and a function:
--- `vim.lsp.config("lye", {...})` writes one.
 ---@class VimSystemResult
 ---@field code integer
 ---@field signal integer
@@ -55,6 +53,8 @@
 ---@class VimFiletype
 ---@field add fun(mapping: table): nil
 
+-- `vim.lsp.config` is both a table — `vim.lsp.config["lye"]` reads a config — and a function:
+-- `vim.lsp.config("lye", {...})` writes one.
 ---@class VimLspConfigMap
 ---@field [string] VimLspConfig?
 ---@field __call fun(self: VimLspConfigMap, name: string, config?: table): VimLspConfig?

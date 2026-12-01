@@ -32,11 +32,33 @@ backports and needs no Lua runtime, no `lde`, and no packages to install.
 [^4]: LuaLS has plugin hooks for text/AST transforms and require resolution, but no unified lower/tokens/types/completion pipeline.
 [^5]: LuaLS parses cdefs through the manual `Lua: Reload luajit ffi meta` command and maps 64-bit scalars to `integer`; lye parses every block automatically and keeps the C types.
 
+## Design principles
+
+- **Inference first.** Most types come from the code itself: what a function returns, what a table holds,
+  the fields a class's constructor and methods write. Annotations describe what inference cannot see, such
+  as a library's API or a value from outside the program. They are not needed to keep the checker quiet.
+- **General rules, not special cases.** A library function is typed by its definition: overloads and
+  generics carry everything the checker needs, so `table.insert(list, value)` gives an empty `{}` its
+  element type through its generic signature, not through code written for `table.insert`. The analyzer
+  special-cases only what a signature cannot express: the FFI's C declarations, Lua patterns, format
+  strings. Each special case is code to maintain and a rule a user's own function cannot follow.
+- **`unknown` is strict, `any` is a choice.** A value nothing is known about is `unknown` and must be
+  narrowed before use. `any` is the explicit escape hatch, as in TypeScript, and a bare `table` is a table.
+  Both are accepted by default; `"strict": true` in `lye.json` forbids writing them (`no-any`,
+  `plain-table`) and reports each use of an `any` value (`unsafe-any`).
+- **Correct before fast, and fast without shortcuts.** A change that makes the checker faster must keep
+  every answer the same. A diagnostic on code that is correct is a bug in the checker; it is fixed in the
+  checker, not silenced in the code it checks.
+- **Bounded resources.** The language server's memory stays flat however long it runs, and a workspace's
+  `.lye` cache stays within its budget.
+
 ## Types
 
 `lye`'s type system is built for LuaJIT:
 
-- inference from assignments, calls, tables and returns; a local's type evolves as it is reassigned
+- inference from assignments, calls, tables and returns; a read sees the writes that can reach it,
+  with a branch's write joined against the path that skips it (and that path's negated condition),
+  and a loop's write joined with the value the loop may never have changed
 - flow narrowing for truthiness, `nil` comparisons, `type(x)` guards, discriminated unions and
   early returns
 - generic classes and functions with constraints; overloads are checked at the call site and
@@ -162,16 +184,61 @@ For a project not laid out that way, `lye.json` can name search paths the way `p
 { "requirePaths": ["lib/?.lua", "vendor/?/init.lua"] }
 ```
 
+## Platform target
+
+`jit.os` and `ffi.os` are the host's platform, and `jit.arch`/`ffi.arch` its processor. A
+comparison of one against a string literal is known before the program runs, so a branch guarded
+by it is read the way Rust reads a `cfg` branch: the branch that cannot run is not analysed — no
+diagnostics inside it, no `require` resolved from it, and its writes do not reach a later read —
+while the branch that can run is checked as usual. A branch left out this way is not reported as
+unreachable code; it simply belongs to another platform.
+
+```lua
+if jit.os == "Windows" then
+	loadWindowsOnlyThing() -- checked when the target is Windows
+else
+	loadPosixOnlyThing()   -- checked when the target is Linux, OSX, BSD or POSIX
+end
+```
+
+The comparison also works through a constant (`local isWindows = jit.os == "Windows"`, `const` on
+a declaration), and inside `and`, `or` and `not`. By default the target is the host LuaJIT runs
+on; a workspace names another one in `lye.json`, which is what checking a Windows build from a
+Linux machine needs:
+
+```json
+{ "target": { "os": "Windows", "arch": "x64" } }
+```
+
+`os` is one of `Windows`, `Linux`, `OSX`, `BSD`, `POSIX` and `Other`; `arch` is whatever LuaJIT
+reports (`x86`, `x64`, `arm64`, …). Either may be omitted, and the host's value is used for it.
+
 ## Diagnostics
 
 A diagnostic has a stable code — `unused-local`, `type`, `missing-field`, `operator`,
 `redundant-return`, `deprecated`, `discard`, and so on. A workspace can set a code's severity or
-turn it off in `lye.json`, and a file can control a line or a range with a directive:
+turn it off in `lye.json`, and a file can control a line or a range with a directive.
+
+Three codes are off unless a workspace turns them on, because the type rules already accept what
+they report — `any` is assignable everywhere and a bare `table` is a table, TypeScript's defaults:
+
+- `no-any` reports `any` written in a type;
+- `plain-table` reports a bare `table` written in a type;
+- `unsafe-any` reports each use of an `any` value — indexing it, calling it, an operator, or
+  writing it where a type was named.
+
+`"strict": true` turns all three on as errors. A code named in `severity` keeps the severity
+written there, `off` included:
 
 ```json
 {
+	"strict": true,
 	"diagnostics": {
-		"severity": { "redundant-return": "off", "undefined-global": "warning" },
+		"severity": {
+			"redundant-return": "off",
+			"undefined-global": "warning",
+			"unsafe-any": "warning"
+		},
 		"disable": ["visibility"]
 	}
 }

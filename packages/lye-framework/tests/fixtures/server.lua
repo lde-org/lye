@@ -29,7 +29,7 @@ server:on("test/noResult", function() end)
 -- `installDefaults`, or a language package's behaviour is replaced by the no-op default.
 server:on(framework.METHOD.didOpen, function(self, params)
 	---@cast self lye.framework.Server
-	---@cast params { textDocument: { uri: string } }
+	---@cast params lye.framework.HandlerParams
 	self:onDidOpen(params or {})
 	self:notify("test/didOpenOverride", { uri = params.textDocument?.uri })
 end)

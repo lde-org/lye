@@ -9,20 +9,25 @@ local doctype = require("lye-doc.type")
 --- Parse a type that is written in a test and must be one: every text here is a type, so the
 --- optional `nil` `doctype.parse` returns for an empty one would only be a lie about the fixture.
 ---@param text string
----@param resolve? fun(text: string): lye.doc.Type?
+---@param resolve? fun(text: string): lye.Type?
 local function parse(text, resolve)
-	local held = doctype.parse(text, resolve)
-	---@cast held lye.doc.Type
-	return held
+	return assert(doctype.parse(text, resolve))
 end
 
 ---@param source string
----@param tag string
----@return lye.doc.Annotation?
+---@param tag lye.doc.Tag
 local function annotation(source, tag)
 	local file = doc.parse(source)
-	---@cast file lye.doc.File
-	return doc.first(file, tag)
+	return assert(doc.first(file, tag), "the source has the @" .. tag .. " annotation")
+end
+
+--- The generic names a signature declares, read through a typed parameter: the arena keeps them
+--- as `unknown`, and a test that wrote `fun<T>` knows T is there.
+---@param value unknown
+---@return table<string, boolean>
+local function genericNames(value)
+	assert(type(value) == "table")
+	return value
 end
 
 test.it("reads an index signature as a key type and a value type", function()
@@ -113,7 +118,7 @@ test.it("cuts the prose written after a parameter's type", function()
 	local found = annotation(source, "param")
 	test.equal(found.typeText, "string")
 	test.equal(found.type, "string")
-	test.equal(found.typeStop, source:find("string", 1, true) + #"string" - 1,
+	test.equal(found.typeStop, assert(source:find("string", 1, true)) + #"string" - 1,
 		"the span still ends on the `g` of `string`")
 	test.equal(source:sub(assert(found.typeStart), assert(found.typeStop)), "string")
 end)
@@ -166,8 +171,7 @@ end)
 test.it("reports spans that point at the annotation", function()
 	local source = "---@type string\nlocal x = 5"
 	local file = doc.parse(source)
-	---@cast file lye.doc.File
-	local found = doc.first(file, "type")
+	local found = assert(doc.first(file, "type"), "the source has a @type annotation")
 	test.equal(source:sub(found.start, found.stop), "---@type string")
 end)
 
@@ -204,12 +208,12 @@ test.it("decides a union by its members", function()
 end)
 
 test.it("keeps the members a narrowing rule allows", function()
-	test.equal(doctype.display(doctype.narrowTruthiness(parse("string?"), true) --[[@as lye.doc.Type]]), "string")
-	test.equal(doctype.display(doctype.narrowTo(parse("string|number"), "number") --[[@as lye.doc.Type]]), "number")
-	test.equal(doctype.display(doctype.exclude(parse("string|number"), "string") --[[@as lye.doc.Type]]), "number")
-	test.equal(doctype.display(doctype.narrowTo(doctype.UNKNOWN_TYPE, "table") --[[@as lye.doc.Type]]), "table",
+	test.equal(doctype.display(doctype.narrowTruthiness(parse("string?"), true) --[[@as lye.Type]]), "string")
+	test.equal(doctype.display(doctype.narrowTo(parse("string|number"), "number") --[[@as lye.Type]]), "number")
+	test.equal(doctype.display(doctype.exclude(parse("string|number"), "string") --[[@as lye.Type]]), "number")
+	test.equal(doctype.display(doctype.narrowTo(doctype.UNKNOWN_TYPE, "table") --[[@as lye.Type]]), "table",
 		"a type test is the information an unknown lacks")
-	test.equal(doctype.display(doctype.narrowTo(doctype.ANY_TYPE, "table") --[[@as lye.doc.Type]]), "table",
+	test.equal(doctype.display(doctype.narrowTo(doctype.ANY_TYPE, "table") --[[@as lye.Type]]), "table",
 		"and the same for any")
 end)
 
@@ -220,13 +224,13 @@ test.it("reads a field of a union as the union of the fields its members hold", 
 	local node = parse('{ type: "ident", value: string } | { type: "bool", value: boolean }'
 		.. ' | { type: "number", value: number }')
 	local heldType = doctype.indexResult(node, "type")
-	---@cast heldType lye.doc.Type
+	---@cast heldType lye.Type
 	test.equal(doctype.display(heldType), '"bool"|"ident"|"number"')
 	local heldValue = doctype.indexResult(node, "value")
-	---@cast heldValue lye.doc.Type
+	---@cast heldValue lye.Type
 	test.equal(doctype.display(heldValue), "boolean|number|string")
 	local heldFoo = doctype.indexResult(parse('{ foo: number } | { bar: string }'), "foo")
-	---@cast heldFoo lye.doc.Type
+	---@cast heldFoo lye.Type
 	test.equal(doctype.display(heldFoo), "number", "a member without the field adds nothing")
 end)
 
@@ -254,13 +258,14 @@ test.it("reads every value a function type gives back", function()
 	-- `boolean, T` rather than only the status. The parser has to keep the values after the
 	-- first, and the generic that the return names.
 	local signature = parse("fun<T>(f: fun(...): T): boolean, T")
-	local first = assert(signature.values and signature.values[1]) --[[@as lye.doc.Type]]
-	local second = assert(signature.values and signature.values[2]) --[[@as lye.doc.Type]]
-	test.equal(#signature.values, 2, "both results are kept")
+	local first = assert(signature:valueAt(1)) --[[@as lye.Type]]
+	local second = assert(signature:valueAt(2)) --[[@as lye.Type]]
+	test.equal(#signature:values(), 2, "both results are kept")
 	test.equal(doctype.display(first), "boolean")
-	test.equal(second.variant, "extern")
-	test.equal(second.name, "T")
-	test.truthy(signature.generics and signature.generics.T, "the overload declares T")
+	test.equal(second:kind(), doctype.KIND.extern)
+	test.equal(second:name(), "T")
+	local generics = genericNames(signature:generics())
+	test.truthy(generics.T, "the overload declares T")
 	test.equal(doctype.display(signature),
 		"fn(fn(...) -> T) -> boolean, T", "and the display names both results")
 end)
@@ -273,9 +278,9 @@ test.it("reads the marker and the bar after a signature as the return they follo
 	test.equal(doctype.display(parse("fun(text: string): string|nil")), "fn(string) -> string?",
 		"the two spellings are one type")
 	test.equal(doctype.display(parse("fun(text: string): string[]")), "fn(string) -> string[]")
-	test.equal(doctype.display(parse("fun()?")), "(fn() -> any)?",
-		"with no return written the marker is the function's own")
-	test.equal(doctype.display(parse("fun()[]")), "(fn() -> any)[]",
+	test.equal(doctype.display(parse("fun()?")), "(fn())?",
+		"with no return written the marker is the function's own, and the function gives nothing")
+	test.equal(doctype.display(parse("fun()[]")), "(fn())[]",
 		"and a list of them is bracketed so it does not read as a function returning a list")
 	local declared = parse("fun(text: string): string?")
 	local inferred = parse("fun(text: string): string|nil")
@@ -306,12 +311,14 @@ test.it("compares two signatures by parameters and return", function()
 		"a variadic accepts the constraint's arguments")
 end)
 
-test.it("claims a number only when both operands are numbers", function()
+test.it("claims a number for number and string operands, and nothing for any", function()
 	local number, any = parse("number"), parse("any")
 	test.equal(doctype.display(doctype.binaryResult("*", number, number)), "number")
 	test.equal(doctype.display(doctype.binaryResult("*", any, number)), "unknown",
 		"an `any` could be a table with a metamethod, so the result is not a number")
-	test.equal(doctype.display(doctype.binaryResult("*", parse("string"), number)), "unknown")
+	test.equal(doctype.display(doctype.binaryResult("*", parse("string"), number)), "number",
+		"Lua converts a numeric string and the sum is a number; a string that is not one raises")
+	test.equal(doctype.display(doctype.binaryResult("+", parse("number|string"), number)), "number")
 end)
 
 test.it("treats C numeric types and their single pointer marker as numbers", function()
@@ -339,8 +346,7 @@ test.it("never reports against a wildcard or an unresolved type", function()
 end)
 
 test.it("describes a mismatch in the message", function()
-	local message = doctype.mismatch(parse("string"), parse("number"), "x")
-	test.truthy(message)
+	local message = assert(doctype.mismatch(parse("string"), parse("number"), "x"))
 	test.truthy(message:match("string"))
 	test.truthy(message:match("number"))
 	test.equal(doctype.mismatch(parse("string"), parse("string"), "x"), nil)
@@ -350,8 +356,11 @@ test.it("keeps an optional name unknown rather than making it nil", function()
 	-- `---@param v? T` on a name nothing is known about says the value may be anything, nil
 	-- included: collapsing it to nil would report every argument passed to it.
 	local unknown = function() return doctype.UNKNOWN_TYPE end
+	doctype.disableDisplayCache()
 	test.equal(doctype.display(parse("T?", unknown)), "unknown")
 	test.equal(doctype.display(parse("number?", unknown)), "number?")
+	local dbg = assert(doctype.parse("T[]?", unknown))
+	print("DBG", doctype.display(dbg), dbg:kind(), dbg:name(), doctype.display(dbg))
 	test.equal(doctype.display(parse("T[]?", unknown)), "unknown[]?")
 	test.equal(doctype.display(parse("nil|string[]")), "string[]?",
 		"a suffix belongs to its own member rather than to the union")
@@ -382,9 +391,9 @@ test.it("narrows to a class or an alias by the parsed type", function()
 	-- A predicate names a type its writer chose: `x is Point` has to narrow to the class, which a
 	-- name parsed without a resolver cannot reach.
 	local point = doctype.classType("Point", nil, { x = doctype.NUMBER })
-	test.equal(doctype.display(doctype.narrowToType(doctype.union({ point, doctype.NIL_TYPE }), point) --[[@as lye.doc.Type]]),
+	test.equal(doctype.display(doctype.narrowToType(doctype.union({ point, doctype.NIL_TYPE }), point) --[[@as lye.Type]]),
 		"Point")
-	test.equal(doctype.display(doctype.excludeType(doctype.union({ point, doctype.NIL_TYPE }), point) --[[@as lye.doc.Type]]),
+	test.equal(doctype.display(doctype.excludeType(doctype.union({ point, doctype.NIL_TYPE }), point) --[[@as lye.Type]]),
 		"nil")
 end)
 
@@ -414,7 +423,7 @@ test.it("reads a field marked optional on its own name", function()
 		local parsed = parse(text, function(called)
 			if called == "string" then return doctype.STRING end
 		end)
-		return (parsed.fields or {})[name]
+		return assert(parsed:field(name))
 	end
 
 	test.equal(doctype.display(field("{ kind?: string }", "kind")), "string?")
@@ -469,14 +478,14 @@ test.it("reads const generic names and folds their result", function()
 		if text == "A" or text == "B" then return doctype.extern(text) end
 	end
 	local signature = parse("fn<const A: string, const B: string>(a: A, b: B) -> A .. B", resolver)
-	local generics = signature.generics or {}
-	local constraints = signature.constraints or {}
+	local generics = signature:generics() or {}
+	local constraints = signature:constraints() or {}
 	test.equal(generics.A, true)
 	test.equal(generics.B, true)
 	test.equal(constraints.A, "string")
 	test.equal(constraints.B, "string")
-	test.equal(doctype.display(signature.returns), "A .. B")
-	local folded = doctype.substitute(signature.returns, {
+	test.equal(doctype.display(signature:returns()), "A .. B")
+	local folded = doctype.substitute(signature:returns(), {
 		A = doctype.stringValue("bar"),
 		B = doctype.stringValue("baz"),
 	})
@@ -491,7 +500,7 @@ test.it("substitutes a const generic into a template literal", function()
 		if text == "A" then return doctype.extern(text) end
 	end
 	local signature = parse("fn<const A: string>(a: A) -> `prefix-${A}`", resolver)
-	local folded = doctype.substitute(signature.returns, { A = doctype.stringValue("x") })
+	local folded = doctype.substitute(signature:returns(), { A = doctype.stringValue("x") })
 	test.equal(doctype.display(folded), '"prefix-x"')
 end)
 
@@ -508,7 +517,7 @@ test.it("folds arithmetic between const generic arguments", function()
 		---@cast written string
 		---@cast expected string
 		local signature = parse("fn<const A: number, const B: number>(a: A, b: B) -> " .. written, resolver)
-		local folded = doctype.substitute(signature.returns, {
+		local folded = doctype.substitute(signature:returns(), {
 			A = doctype.numberValue(3), B = doctype.numberValue(2),
 		})
 		test.equal(doctype.display(folded), expected, written)

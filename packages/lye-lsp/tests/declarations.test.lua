@@ -1,14 +1,15 @@
 --[[
 	Tests for the declarations facade over the persisted index.
 
-	Each drives a real `Lye.new` with a server table of its own over a root written under
-	`target/`: a cold build and a warm load have to answer the same declarations, a warm load may
+	Each drives a real `Lye.new` with a server table of its own over a root written in the scratch
+	directory: a cold build and a warm load have to answer the same declarations, a warm load may
 	read no source file, a watcher event updates only the entry it belongs to, and a view changes
 	with the generation it was built for.
 ]]
 
 local test = require("lde-test")
 local fs = require("fs")
+local doctype = require("lye-doc.type")
 local cache = require("lye-lsp.cache")
 local Index = require("lye-lsp.index")
 local Lye = require("lye-lsp.language")
@@ -16,14 +17,15 @@ local Declarations = require("lye-lsp.declarations")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local ROOT = PACKAGE_DIR .. "/target/declarations-fixture"
-local CACHE = PACKAGE_DIR .. "/target/declarations-cache"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local ROOT = SCRATCH .. "/declarations-fixture"
+local CACHE = SCRATCH .. "/declarations-cache"
 
 ---@param path string
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
@@ -31,15 +33,17 @@ end
 
 --- A cache of its own for one test: an entry an earlier test wrote must not decide this one.
 local function freshCache()
-	os.execute("rm -rf " .. string.format("%q", CACHE) .. " && mkdir -p " .. string.format("%q", CACHE))
+	fs.rmdir(CACHE)
+	fs.mkdirAll(CACHE)
 	cache.setRoot(CACHE)
 	cache.setEnabled(true)
 end
 
 ---@param dirs string[]?
 local function reset(dirs)
-	os.execute("rm -rf " .. string.format("%q", ROOT) .. " && mkdir -p " .. string.format("%q", ROOT))
-	for _, dir in ipairs(dirs or {}) do os.execute("mkdir -p " .. string.format("%q", ROOT .. "/" .. dir)) end
+	fs.rmdir(ROOT)
+	fs.mkdirAll(ROOT)
+	for _, dir in ipairs(dirs or {}) do fs.mkdirAll(ROOT .. "/" .. dir) end
 end
 
 ---@param files table<string, string> by relative path under the fixture root
@@ -70,7 +74,7 @@ local function session(open)
 			end,
 		})
 	end
-	local lye = Lye.new({
+	local lye = Lye.newServer({
 		rootPath = ROOT,
 		log = function() end,
 		documents = {
@@ -85,13 +89,13 @@ local function session(open)
 end
 
 --- Structural equality that tolerates the cycles a class naming itself gives a type.
----@param left unknown
----@param right unknown
----@param seen table<table, table>?
-local function same(left, right, seen)
-	if left == right then return true end
-	if type(left) ~= "table" or type(right) ~= "table" then return false end
-	seen = seen or {}
+local same
+
+--- The table half of `same`: both values are tables, and their keys are compared one by one.
+---@param left table<unknown, unknown>
+---@param right table<unknown, unknown>
+---@param seen table<unknown, unknown>
+local function sameTable(left, right, seen)
 	if seen[left] ~= nil then return seen[left] == right end
 	seen[left] = right
 	for key, held in pairs(left) do
@@ -105,6 +109,25 @@ end
 
 ---@param left unknown
 ---@param right unknown
+---@param seen table<unknown, unknown>?
+function same(left, right, seen)
+	if left == right then return true end
+	if doctype.isType(left) or doctype.isType(right) then
+		if not (doctype.isType(left) and doctype.isType(right)) then return false end
+		seen = seen or {}
+		local prior = seen[left]
+		if prior ~= nil then return prior == right end
+		seen[left] = right
+		local leftType = assert(doctype.asType(left))
+		local rightType = assert(doctype.asType(right))
+		return same(doctype.snapshot(leftType), doctype.snapshot(rightType), seen)
+	end
+	if type(left) ~= "table" or type(right) ~= "table" then return false end
+	return sameTable(left, right, seen or {})
+end
+
+---@param left unknown
+---@param right unknown
 ---@param message string
 local function sameAs(left, right, message)
 	test.truthy(same(left, right), message)
@@ -113,7 +136,6 @@ end
 --- The file the cache wrote the entry for, so a test can damage it the way a lost write does.
 ---@param root string
 ---@param kind "workspace"|"package"?
----@return string
 local function entryPath(root, kind)
 	local index = Index.new({ kind = kind })
 	return CACHE .. "/" .. cache.codeVersion() .. "/" .. index:key(root) .. ".entry"
@@ -136,9 +158,9 @@ test.it("a cold facade build loads warm with no source reads and the same answer
 	test.truthy(coldReads() >= 2, "a cold start reads every file")
 	test.truthy(cold:stats().built >= 1, "and builds an entry")
 	local digest = coldLye.annotationsDigest
-	local locations = coldLye.typeLocations
+	local locations = assert(coldLye.typeLocations)
 	test.truthy(known.Point, "the class is declared")
-	test.truthy(locations.NumberLike, "the alias is written somewhere")
+	test.truthy(locations.NumberLike ~= nil, "the alias is written somewhere")
 	local coldView = cold:view("file://" .. ROOT .. "/src/point.lua")
 
 	local warm, warmLye, warmReads = session()
@@ -270,12 +292,13 @@ test.it("a view reads the open document, then the package, then the workspace", 
 	declarations:workspace()
 	declarations:package(ROOT)
 
-	local openPoint = { marker = true }
-	declarations:declared(uri, { Point = openPoint, OnlyOpen = true, Shared = "open" })
+	local openPoint = assert(doctype.parse("{ marker: boolean }"), "the fixture type parses")
+	local openShared = assert(doctype.parse("string"), "the fixture type parses")
+	declarations:declared(uri, { Point = openPoint, OnlyOpen = true, Shared = openShared })
 	local view = declarations:view(uri)
 	test.equal(view.Point, openPoint, "the open document's declaration wins")
 	test.equal(view.OnlyOpen, true, "a name only the open document has is there")
-	test.equal(view.Shared, "open", "the open document beats the package")
+	test.equal(view.Shared, openShared, "the open document beats the package")
 
 	declarations:documentChanged(uri)
 	local after = declarations:view(uri)
@@ -368,7 +391,8 @@ test.it("invalidate drops every cached view and keeps the open layers", function
 	local uri = "file://" .. ROOT .. "/src/point.lua"
 	local declarations = session({ [uri] = true })
 	declarations:workspace()
-	declarations:declared(uri, { Point = "open" })
+	local openPoint = assert(doctype.parse("string"), "the fixture type parses")
+	declarations:declared(uri, { Point = openPoint })
 	local before = declarations:view(uri)
 	test.truthy(declarations.views[uri], "an open document's view is cached")
 	local generation = declarations.generation
@@ -379,7 +403,7 @@ test.it("invalidate drops every cached view and keeps the open layers", function
 	test.truthy(declarations.open[uri], "the open document's layer does")
 	local after = declarations:view(uri)
 	test.falsy(rawequal(before, after), "the next view is built anew")
-	test.equal(after.Point, "open", "and still reads the open layer")
+	test.equal(after.Point, openPoint, "and still reads the open layer")
 end)
 
 test.it("a view is cached for an open document and dropped when it closes", function()
@@ -387,7 +411,8 @@ test.it("a view is cached for an open document and dropped when it closes", func
 	local uri = "file://" .. ROOT .. "/src/point.lua"
 	local declarations = session({ [uri] = true })
 	declarations:workspace()
-	declarations:declared(uri, { Point = "open" })
+	local openPoint = assert(doctype.parse("string"), "the fixture type parses")
+	declarations:declared(uri, { Point = openPoint })
 	local first = declarations:view(uri)
 	test.truthy(declarations.views[uri], "an open document's view is cached")
 	test.truthy(rawequal(first, declarations:view(uri)), "and a second ask is the same view")

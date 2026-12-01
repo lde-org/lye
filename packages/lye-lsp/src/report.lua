@@ -40,7 +40,6 @@ local PAINT = {
 ---@return boolean
 function report.terminal()
 	local ok, isTerminal = pcall(function() return ffi.C.isatty(1) ~= 0 end)
-	---@cast isTerminal boolean
 	return ok and isTerminal or false
 end
 
@@ -101,7 +100,10 @@ end
 ---@field collect lye.Report.Finding[]
 
 function report.collect()
-	local collector = report.new() ---@type lye.Collector
+	local collector = report.new()
+	-- The table is a report that gains the findings list below; it is not built as a Collector,
+	-- which is a class describing the shape it ends up with.
+	---@cast collector lye.Collector
 	collector.collect = {}
 	return collector
 end
@@ -140,6 +142,21 @@ function report.diagnostic(self, path, line, column, severity, message)
 
 	io.stdout:write(string.format("%s:%d:%d: %s: %s\n",
 		paint(self, "path", path), line, column, paint(self, name, name), message))
+end
+
+--- A file that could not be read: a report that collects findings keeps it beside a diagnostic,
+--- so the process that started a worker can print it in the batch's own order. One that prints
+--- writes it to stderr, where a fault about the run rather than the text has always gone.
+---@param self lye.Report
+---@param path string
+---@param message string
+function report.error(self, path, message)
+	local collected = self.collect
+	if collected then
+		collected[#collected + 1] = { path = path, err = message }
+		return
+	end
+	io.stderr:write(message .. "\n")
 end
 
 --- What was checked and what came of it, where a reader looks for it: last.

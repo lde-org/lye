@@ -13,15 +13,42 @@
 ]]
 
 local Printer = require("lye-lsp.format.printer")
--- The expression methods extend the printer's table; requiring the module installs them.
+-- The statement and expression methods extend the printer's table; requiring the modules
+-- installs them.
+require("lye-lsp.format.comments")
+require("lye-lsp.format.statements")
+require("lye-lsp.format.direct_comments")
 require("lye-lsp.format.expressions")
+require("lye-lsp.format.tables")
+require("lye-lsp.format.functions")
+require("lye-lsp.format.chains")
 
 local format = {}
+---@type lye.Printer
 local shared
-local spaceUnit, spaceSize
+local spaceUnit, spaceSize = "  ", 2
+
+--- What the formatter kept on a tree it laid out, so the same tree is written once. The fields
+--- are absent until the first format, and the source, unit and settings say when the answer
+--- still stands. The tree holds no formatter data itself: the parse result is immutable, so the
+--- answers live beside it, keyed weakly by the tree.
+---@class lye.format.Cache
+---@field text string? the text the last format wrote
+---@field source string? the source it was written from
+---@field unit string? the indentation unit it was written with
+---@field settings table<string, string|number>? the settings it was written under
+---@field max string|number? `max_line_length`, as the settings wrote it
+---@field separator string|number? `table_separator_style`
+---@field trailing string|number? `trailing_table_separator`
+---@field parens string|number? `call_arg_parentheses`
+---@field final string|number? `insert_final_newline`
+---@field seen boolean? the tree has been formatted once
+
+---@type table<lye.Tree, lye.format.Cache>
+local caches = setmetatable({}, { __mode = "k" })
 
 --- The string one indentation level is written with.
----@param settings table?
+---@param settings table<string, string|number>?
 function format.unit(settings)
 	settings = settings or {}
 	if settings.indent_style == "space" then
@@ -37,43 +64,46 @@ end
 
 --- The whole document, laid out.
 ---@param source string
----@param parsed lye.parser.Result
----@param settings table?
+---@param tree lye.Tree
+---@param settings table<string, string|number>?
 ---@return string
-function format.text(source, parsed, settings)
-	if #parsed.diagnostics > 0 then return source end
+function format.text(source, tree, settings)
+	if #tree.diagnostics > 0 then return source end
 	local unit = format.unit(settings)
 	local key = settings or {}
-	---@type table
-	local cache = parsed
-	local same = cache.formatSource == source
-		and cache.formatUnit == unit
-		and cache.formatSettings == key
-		and cache.formatMax == key.max_line_length
-		and cache.formatSeparator == key.table_separator_style
-		and cache.formatTrailing == key.trailing_table_separator
-		and cache.formatParens == key.call_arg_parentheses
-		and cache.formatFinal == key.insert_final_newline
-	if cache.formatText and same then return cache.formatText end
+	local cache = caches[tree]
+	if not cache then
+		cache = {}
+		caches[tree] = cache
+	end
+	local same = cache.source == source
+		and cache.unit == unit
+		and cache.settings == key
+		and cache.max == key.max_line_length
+		and cache.separator == key.table_separator_style
+		and cache.trailing == key.trailing_table_separator
+		and cache.parens == key.call_arg_parentheses
+		and cache.final == key.insert_final_newline
+	if cache.text and same then return cache.text end
 
 	if not shared then
-		shared = Printer.new(source, parsed, settings, unit)
+		shared = Printer.new(source, tree, settings, unit)
 	else
-		shared:reset(source, parsed, settings, unit)
+		shared:reset(source, tree, settings, unit)
 	end
 	local insertNewline = not (settings and settings.insert_final_newline == "false")
 	local text = shared:render(insertNewline)
 	-- Keep the answer only when the same tree is formatted again. A one-shot `lye format`
 	-- should not hold every output string in memory.
-	if cache.formatSeen then cache.formatText = text else cache.formatSeen = true end
-	cache.formatSource = source
-	cache.formatUnit = unit
-	cache.formatSettings = key
-	cache.formatMax = key.max_line_length
-	cache.formatSeparator = key.table_separator_style
-	cache.formatTrailing = key.trailing_table_separator
-	cache.formatParens = key.call_arg_parentheses
-	cache.formatFinal = key.insert_final_newline
+	if cache.seen then cache.text = text else cache.seen = true end
+	cache.source = source
+	cache.unit = unit
+	cache.settings = key
+	cache.max = key.max_line_length
+	cache.separator = key.table_separator_style
+	cache.trailing = key.trailing_table_separator
+	cache.parens = key.call_arg_parentheses
+	cache.final = key.insert_final_newline
 	return text
 end
 
@@ -216,14 +246,14 @@ end
 --- The edits for the lines in a range, and, when `whole` is true, the document-level style: no
 --- run of blank lines and a final newline unless the project turned it off.
 ---@param source string
----@param parsed lye.parser.Result
----@param settings table?
+---@param tree lye.Tree
+---@param settings table<string, string|number>?
 ---@param firstLine integer 0-based
 ---@param lastLine integer 0-based
 ---@param whole boolean?
 ---@return { from: integer, to: integer, text: string }[]
-function format.edits(source, parsed, settings, firstLine, lastLine, whole)
-	local formatted = format.text(source, parsed, settings)
+function format.edits(source, tree, settings, firstLine, lastLine, whole)
+	local formatted = format.text(source, tree, settings)
 	if formatted == source then return {} end
 	local edits = diffLines(source, formatted)
 	if whole then

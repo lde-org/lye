@@ -7,18 +7,20 @@ the whole path from the wire to the parser and back.
 
 local test = require("lde-test")
 local json = require("lye-json")
+local fs = require("fs")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local CACHE = PACKAGE_DIR .. "/target/features-cache"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local CACHE = SCRATCH .. "/features-cache"
 
 -- Every session of the suite reads and writes under one directory of its own, wiped first: the
 -- entries and the definitions are written there rather than beside the workspace the session was
 -- handed, and the first test that reaches a module reads it while the ones after it read the
 -- answer, so the whole file runs the same way every time rather than depending on what an earlier
 -- run — or another session — left behind.
-os.execute("rm -rf " .. string.format("%q", CACHE))
-local INPUT = PACKAGE_DIR .. "/target/features-input.bin"
+fs.rmdir(CACHE)
+local INPUT = SCRATCH .. "/features-input.bin"
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
 
 local SOURCE = table.concat({
@@ -28,7 +30,7 @@ local SOURCE = table.concat({
 	"end\n",
 }, "")
 
----@param value any
+---@param value unknown
 local function frame(value)
 	local body = json.encode(value)
 	return "Content-Length: " .. #body .. "\r\n\r\n" .. body
@@ -66,6 +68,10 @@ end
 ---@field newText string
 ---@field range lye.test.Range
 
+--- One edit of a semantic-token delta: the encoded tokens it replaces the answer with.
+---@class lye.test.SemanticTokensEdit
+---@field data integer[]?
+
 ---@class lye.test.Symbol
 ---@field name string
 ---@field kind integer?
@@ -86,7 +92,15 @@ end
 ---@field id integer|string?
 ---@field result lye.test.RunResult
 
----@param requests table[]
+--- One request the test writes; only its encoding is read here, so its parameters are the
+--- protocol's bag rather than this file's business.
+---@class lye.test.Request
+---@field jsonrpc string
+---@field id integer
+---@field method string
+---@field params table<string, unknown>
+
+---@param requests unknown[]
 ---@param source string?
 ---@param root string? a workspace to open, when what is being tested is where a `require` looks
 ---@param uri string? the document to open, for the same reason
@@ -118,8 +132,8 @@ local function run(requests, source, root, uri, folders)
 	handle:write(frame({ jsonrpc = "2.0", method = "exit" }))
 	handle:close()
 
-	local pipe = assert(io.popen(string.format("LYE_CACHE_DIR=%q cat %q | lde run %q 2>/dev/null",
-	CACHE, INPUT, FIXTURE)))
+	local pipe = assert(io.popen(string.format("cat %q | LYE_CACHE_DIR=%q lde run %q 2>/dev/null",
+	INPUT, CACHE, FIXTURE)))
 	local output = pipe:read("*a")
 	pipe:close()
 
@@ -147,9 +161,9 @@ local TYPES = {
 
 ---@param id integer
 ---@param method string
----@param position table?
----@param range table? for a request asked over a range rather than at a position
----@return table
+---@param position lye.test.Position?
+---@param range lye.test.Range? for a request asked over a range rather than at a position
+---@return lye.test.Request
 local function request(id, method, position, range)
 	local params = { textDocument = { uri = "file:///f.lua" } }
 	if position then params.position = position end
@@ -161,8 +175,6 @@ test.it("reads a module the engine ships from the definitions", function()
 	-- `require("ffi")` names no file in any workspace: the module is a definition, and its text is
 	-- written where a client can open it. `jit` is both that and a global.
 	local source = 'local ffi = require("ffi")\nffi.cdef("int x;")\nffi.\n'
-	---@return table<string, any>
-	---@return table<string, lye.test.Item>
 	local function labels()
 		local results = run({ {
 				jsonrpc = "2.0", id = 2, method = "textDocument/completion",
@@ -644,7 +656,7 @@ test.it("resolves a require a lye.json points at", function()
 			params = { textDocument = { uri = uri }, position = { line = 1, character = 15 } },
 		} }, source, project, uri)
 	local shown = results["2"] and results["2"].contents and results["2"].contents.value or ""
-	test.truthy(shown:match("true"), "the module lye.json names resolves: " .. shown)
+	test.truthy(shown:match("ready: boolean"), "the module lye.json names resolves: " .. shown)
 end)
 
 test.it("reads a collection from the writes to it and a string's methods off the string table", function()
@@ -675,7 +687,7 @@ test.it("reads a collection from the writes to it and a string's methods off the
 	end
 	test.truthy(shown("2"):find("string[]", 1, true),
 	"a name written one past the end makes the table a list: " .. shown("2"))
-	test.truthy(shown("3"):find("table<string, true>", 1, true),
+	test.truthy(shown("3"):find("table<string, boolean>", 1, true),
 	"a true written at a string key makes the table a set: " .. shown("3"))
 	test.truthy(shown("4"):match("string") ~= nil and shown("4"):match("table") == nil,
 	"and a method call on a string is a string, not a table: " .. shown("4"))
@@ -784,7 +796,7 @@ end)
 --- The substrings a semantic-token answer marks with a kind, in order. What a reader sees is which
 --- bytes are marked, so that is what is asked; how many pieces the answer is cut into is the
 --- server's business.
----@param data table the answer's five numbers per token
+---@param data integer[] the answer's five numbers per token
 ---@param text string the document
 ---@param kind integer the kind to collect
 local function marked(data, text, kind)
@@ -1189,13 +1201,13 @@ test.it("jumps to a class from an annotation and to a builtin from code", functi
 	}, source)
 	local target = results["2"]
 	test.truthy(target, "a builtin should answer")
-	test.truthy(target.uri:match("lye/defs/math%.lua"), target.uri)
+	test.truthy(target.uri:match("/defs/math%.lua$"), target.uri)
 end)
 
 test.it("reads a method written on a grouped value", function()
 	-- `(s or ""):lower()` is how a value that may be absent is called on, and the walk back from
 	-- the `:` has to reach through the group. Two things were missing for it: the group was read
-	-- from `result.nodes`, which an analysis does not carry, and a value written as an expression
+	-- from a node arena the analysis did not carry, and a value written as an expression
 	-- was not typed at all — so the whole answer came back empty rather than wrong.
 	local source = table.concat({
 		"---@param query string # already lowercased\n",
@@ -1328,7 +1340,7 @@ test.it("reads a field on a value that may be absent", function()
 	local hover = results["2"]
 	test.truthy(hover and hover.contents.value:match("lower"), "the method is described")
 	local target = results["3"]
-	test.truthy(target and target.uri:match("lye/defs/string%.lua"),
+	test.truthy(target and target.uri:match("/defs/string%.lua$"),
 	"and found in the string library: " .. tostring(target and target.uri))
 	local labels = {}
 	for _, item in ipairs(results["4"] and results["4"].items or {}) do labels[item.label] = true end
@@ -1387,8 +1399,9 @@ test.it("reads bit as the bit library, like ffi", function()
 end)
 
 test.it("offers require paths and the engine's modules", function()
-	local root = PACKAGE_DIR .. "/target/require-completion"
-	os.execute("rm -rf " .. string.format("%q", root) .. " && mkdir -p " .. string.format("%q", root .. "/lib"))
+	local root = SCRATCH .. "/require-completion"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/lib")
 	local function write(path, text)
 		local handle = assert(io.open(path, "wb"))
 		handle:write(text)
@@ -1444,9 +1457,9 @@ end)
 test.it("finds references and renames a method another file declares", function()
 	-- The class and its method live in one file; the call is written in another. The lexical
 	-- workspace index is what lets find-references and rename cross that boundary.
-	local root = PACKAGE_DIR .. "/target/workspace-refs"
-	os.execute("rm -rf " .. string.format("%q", root)
-	.. " && mkdir -p " .. string.format("%q", root))
+	local root = SCRATCH .. "/workspace-refs"
+	fs.rmdir(root)
+	fs.mkdirAll(root)
 	local function write(name, text)
 		local handle = assert(io.open(root .. "/" .. name, "wb"))
 		handle:write(text)
@@ -1509,9 +1522,9 @@ test.it("finds references and renames a method another file declares", function(
 end)
 
 test.it("links a require, edits a module rename, and answers the small protocol extras", function()
-	local root = PACKAGE_DIR .. "/target/workspace-extras"
-	os.execute("rm -rf " .. string.format("%q", root)
-	.. " && mkdir -p " .. string.format("%q", root))
+	local root = SCRATCH .. "/workspace-extras"
+	fs.rmdir(root)
+	fs.mkdirAll(root)
 	local function write(name, text)
 		local handle = assert(io.open(root .. "/" .. name, "wb"))
 		handle:write(text)
@@ -1609,9 +1622,9 @@ test.it("offers fixes for a diagnostic and a reference lens", function()
 end)
 
 test.it("walks the class hierarchy across workspace files", function()
-	local root = PACKAGE_DIR .. "/target/workspace-types"
-	os.execute("rm -rf " .. string.format("%q", root)
-	.. " && mkdir -p " .. string.format("%q", root))
+	local root = SCRATCH .. "/workspace-types"
+	fs.rmdir(root)
+	fs.mkdirAll(root)
 	local function write(name, text)
 		local handle = assert(io.open(root .. "/" .. name, "wb"))
 		handle:write(text)
@@ -1689,10 +1702,12 @@ test.it("answers a semantic-token delta against the answer it held", function()
 			params = { textDocument = { uri = "file:///f.lua" }, previousResultId = id } },
 	}, source)
 	local delta = second["3"] or {}
-	---@cast delta { resultId: string?, edits: table[]?, data: integer[]? }
+	---@cast delta { resultId: string?, edits: lye.test.SemanticTokensEdit[]?, data: integer[]? }
 	test.truthy(delta.resultId, "the delta has an identity")
 	test.truthy(delta.edits and #delta.edits == 1, "it replaces the answer with one edit")
-	test.truthy(delta.edits[1].data and #delta.edits[1].data > 0, "carrying the new tokens")
+	local edits = assert(delta.edits)
+	local edit = assert(edits[1])
+	test.truthy(edit.data and #edit.data > 0, "carrying the new tokens")
 end)
 
 test.it("spaces a formatted line without touching a string", function()
@@ -1752,6 +1767,63 @@ test.it("answers a hover on a table key with the field the expected type declare
 	local id = results["4"] and results["4"].contents and results["4"].contents.value or ""
 	test.truthy(id:find("probe.B.id: number", 1, true), id)
 	test.truthy(id:find("#L11", 1, true), "the same member's other field: " .. id)
+end)
+
+test.it("says why a gated module is missing, and reports nothing from an inactive module", function()
+	-- A package's `lde.json` features decide what a `require` resolves to for the target, in the
+	-- editor session as in `lye check`. The session reports its findings through the same
+	-- analysis, so a module a flag gated is not found with the flag named, and a source file no
+	-- active flag claims is not reported on at all.
+	local root = SCRATCH .. "/feature-session"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/src/raw")
+	fs.mkdirAll(root .. "/target")
+	local function write(name, text)
+		local handle = assert(io.open(root .. "/" .. name, "wb"))
+		handle:write(text)
+		handle:close()
+	end
+	write("lde.json", table.concat({
+		'{"name":"pkg","features":{',
+		'"windows":["winapi"],',
+		'"unix":["pkg.raw.posix"],',
+		'"windows2":["pkg.raw.windows"]}}\n',
+	}))
+	write("target/winapi.lua", "return {}\n")
+
+	local gated = "local winapi = require(\"winapi\")\nreturn winapi\n"
+	write("src/use.lua", gated)
+	local uri = "file://" .. root .. "/src/use.lua"
+	local missing = run({ {
+			jsonrpc = "2.0", id = 2, method = "textDocument/diagnostic",
+			params = { textDocument = { uri = uri } },
+		} }, gated, root, uri)
+	local messages = {}
+	for _, item in ipairs((missing["2"] or {}).items or {}) do
+		messages[#messages + 1] = item.message
+	end
+	local joined = table.concat(messages, "\n")
+	test.truthy(joined:find('only available with feature "windows"', 1, true),
+		"the flag that opens it is named: " .. joined)
+
+	local inactive = "local broken = \"text\" + 1\nreturn broken\n"
+	write("src/raw/windows.lua", inactive)
+	local inactiveUri = "file://" .. root .. "/src/raw/windows.lua"
+	local quiet = run({ {
+			jsonrpc = "2.0", id = 2, method = "textDocument/diagnostic",
+			params = { textDocument = { uri = inactiveUri } },
+		} }, inactive, root, inactiveUri)
+	test.equal(#((quiet["2"] or {}).items or {}), 0,
+		"an inactive module reports nothing: " .. json.encode((quiet["2"] or {}).items or {}))
+
+	-- The active module beside it is still checked.
+	write("src/raw/posix.lua", inactive)
+	local activeUri = "file://" .. root .. "/src/raw/posix.lua"
+	local checked = run({ {
+			jsonrpc = "2.0", id = 2, method = "textDocument/diagnostic",
+			params = { textDocument = { uri = activeUri } },
+		} }, inactive, root, activeUri)
+	test.truthy(#((checked["2"] or {}).items or {}) > 0, "the active module's fault is reported")
 end)
 
 return true

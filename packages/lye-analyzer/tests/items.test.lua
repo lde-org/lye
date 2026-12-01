@@ -13,7 +13,7 @@ local types = require("lye-doc.type")
 local URI = "file:///tmp/items.lua"
 
 ---@param source string
----@param options table?
+---@param options lye.analyzer.Options?
 local function analyze(source, options)
 	return lye.analyze(source, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		options and { uri = URI, incremental = true, counters = options.counters,
@@ -21,7 +21,6 @@ local function analyze(source, options)
 end
 
 ---@param tree lye.analyzer.ItemTree
----@return integer
 local function count(tree)
 	local n = 0
 	for _ in pairs(tree.items) do n += 1 end
@@ -30,14 +29,50 @@ end
 
 ---@param tree lye.analyzer.ItemTree
 ---@param name string
----@return lye.analyzer.Item?
 local function itemNamed(tree, name)
 	for _, item in pairs(tree.items) do
 		if item.name == name then return item end
 	end
 end
 
+--- The fields of one node as the handle API answers them. A resumed parse copies the kept rows
+--- into a new arena, so the node a reader asks for is a different handle in a different tree:
+--- what has to agree is the row it names, field by field. The parent's kind is compared rather
+--- than its id, because the chunk that adopts the kept rows is a new row of the new tree.
+---@param tree lye.Tree
+---@param id integer
+---@return table<string, unknown>
+local function nodeFields(tree, id)
+	local node = tree:node(id)
+	local parent = node:parent()
+	return {
+		id = node:index(), kind = node:kind(), flags = node:flags(),
+		start = node:start(), stop = node:stop(), depth = node:depth(),
+		parentKind = parent and parent:kind() or nil,
+		callee = node:callee(), field = node:field(), op = node:op(), name = node:name(),
+		text = node:text(), value = node:value(),
+		args = node:argCount(), children = node:childCount(),
+		declarations = node:declarationCount(), parameters = node:parameterCount(),
+	}
+end
+
+--- Assert that one node id names the same row in two trees, through the public methods.
+---@param left lye.Tree
+---@param right lye.Tree
+---@param id integer
+---@param label string
+local function assertSameNodeFields(left, right, id, label)
+	local a, b = nodeFields(left, id), nodeFields(right, id)
+	for _, field in ipairs({
+		"id", "kind", "flags", "start", "stop", "depth", "parentKind", "callee", "field",
+		"op", "name", "text", "value", "args", "children", "declarations", "parameters",
+	}) do
+		test.equal(a[field], b[field], label .. ": " .. field .. " agrees")
+	end
+end
+
 test.it("fills the requested counters and leaves them out otherwise", function()
+	---@type table<string, number>
 	local counters = {}
 	local result = analyze("local x = 1\n", { counters = counters })
 	test.equal(result.counters, counters, "the table the caller passed is the one filled")
@@ -70,8 +105,10 @@ test.it("keeps the cold path when incremental is off", function()
 		{ incremental = false, uri = URI, previous = previous, from = 18 })
 	test.equal(#result.diagnostics, #cold.diagnostics, "the cold path parses from the source alone")
 	test.equal(result.parser.source, source)
-	test.falsy(rawequal(result.parser.nodes[1], previous.parser.nodes[1]),
-		"previous and from are ignored, and the resume is dropped")
+	test.equal(result.parser.resumeStats.nodes, 0,
+		"previous and from are ignored, so nothing is kept")
+	test.equal(result.parser.resumeStats.tokens, 0, "and no token is kept either")
+	assertSameNodeFields(result.parser, previous.parser, 1, "the first node the cold path read")
 	test.equal(result.items.skeletonHash, cold.items.skeletonHash, "and still builds the same tree")
 end)
 
@@ -83,10 +120,10 @@ test.it("derives a resume from the previous result and from", function()
 	local from = #("local first = 1\n") + 2
 	local warm = analyze(edited, { previous = previous, from = from })
 	local cold = analyze(edited, {})
-	test.truthy(rawequal(warm.parser.nodes[1], previous.parser.nodes[1]),
-		"the statement before the edit is the node the previous parse made")
-	test.falsy(rawequal(cold.parser.nodes[1], previous.parser.nodes[1]),
-		"a cold parse reads its own nodes")
+	test.truthy(warm.parser.resumeStats.nodes >= 1,
+		"the statement before the edit is kept by the resumed parse")
+	assertSameNodeFields(warm.parser, previous.parser, 1, "the kept first node")
+	test.equal(cold.parser.resumeStats.nodes, 0, "a cold parse keeps nothing and reads its own nodes")
 	test.equal(#warm.diagnostics, #cold.diagnostics, "the derived resume changes no answer")
 	test.equal(warm.items.skeletonHash, cold.items.skeletonHash,
 		"and the manifest is the same either way")
@@ -165,11 +202,13 @@ test.it("puts the annotations above a local function in its signature", function
 		.. "local function add(x) return x end\n"
 		.. "---@param y string\nfunction M:put(y) end\n"
 	local add = itemNamed(analyze(source).items, "add")
+	assert(add, "the local function is an item")
 	test.equal(add.signature.params[1].name, "x")
 	test.equal(add.signature.params[1].type, "number", "the parameter annotation is part of it")
 	test.equal(add.signature.returns, "number", "and so is the return")
 	test.equal(#add.signature.annotations, 2, "and the lines themselves")
 	local put = itemNamed(analyze(source).items, "M:put")
+	assert(put, "the method is an item")
 	test.equal(put.signature.params[2].type, "string", "a method's parameter is read too")
 end)
 
@@ -179,15 +218,16 @@ test.it("keeps a nested function inside the item that holds it", function()
 	local result = analyze(source)
 	test.equal(count(result.items), 1, "the nested function is not an item of its own")
 	local outer = itemNamed(result.items, "outer")
-	test.truthy(outer, "the top-level function is")
-	local innerStart = source:find("function inner", 1, true)
-	local innerStop = source:find("return b", 1, true) + #"return b"
+	assert(outer, "the top-level function is an item")
+	local innerStart = assert(source:find("function inner", 1, true))
+	local innerStop = assert(source:find("return b", 1, true)) + #"return b"
 	test.truthy(outer.start <= innerStart and innerStop <= outer.stop,
 		"the parent's span covers the nested function")
 
 	local edited = source:gsub("return b", "return b + 1")
 	local warm = analyze(edited)
 	local same = itemNamed(warm.items, "outer")
+	assert(same, "the edited source still has the outer function as an item")
 	test.equal(same.id, outer.id, "a nested body edit leaves the parent ID alone")
 	test.falsy(same.bodyHash == outer.bodyHash, "and the parent body hash sees the edit")
 	test.equal(warm.items.skeletonHash, result.items.skeletonHash,
@@ -199,10 +239,10 @@ test.it("makes a class and an alias items of their own", function()
 		.. "---@alias List<T> T[]\n")
 	local class = itemNamed(result.items, "Foo")
 	local alias = itemNamed(result.items, "List")
-	test.truthy(class, "the class annotation is an item")
+	assert(class, "the class annotation is an item")
 	test.equal(class.kind, "class")
 	test.equal(class.signature.generics.T, true, "its parameter is part of the signature")
-	test.truthy(alias, "the alias annotation is an item")
+	assert(alias, "the alias annotation is an item")
 	test.equal(alias.kind, "alias")
 end)
 
@@ -214,6 +254,7 @@ test.it("keeps top-level requires in the module item and body requires with thei
 	test.equal(module.deps.modules["pkg.inner"], nil, "one inside a function does not")
 	test.equal(module.deps.tables.M, true, "the module table is recorded")
 	local run = itemNamed(result.items, "M.run")
+	assert(run, "the method is an item")
 	test.equal(run.deps.modules["pkg.inner"], true, "the body's require belongs to the function")
 	test.equal(run.deps.items, run.deps.items, "deps are a table")
 end)

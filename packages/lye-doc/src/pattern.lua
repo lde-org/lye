@@ -67,7 +67,7 @@ function pattern.values(subject, text)
 	local captures, positions, anchored, malformed = pattern.read(text)
 	if malformed then return nil end
 	local values = {}
-	---@param held lye.doc.Type
+	---@param held lye.Type
 	---@param always boolean? a value this call always gives, whatever the pattern does
 	local function add(held, always)
 		if always or anchored then
@@ -91,6 +91,65 @@ function pattern.values(subject, text)
 		add(types.NUMBER, true)
 	end
 	return values
+end
+
+--- The types a `gsub` replacement function is handed. Lua passes the captures the pattern
+--- makes, or the whole match when it makes none; a position capture is a number, every other
+--- capture a string. Nil when this cannot say, so the declaration's own signature stands.
+---@param subject string
+---@param text string the pattern as written
+---@return lye.Type[]?
+function pattern.parameters(subject, text)
+	if subject ~= "gsub" then return nil end
+	local types = require("lye-doc.type")
+	local captures, positions, _, malformed = pattern.read(text)
+	if malformed then return nil end
+	if captures == 0 then return { types.STRING } end
+	local params = {}
+	for index = 1, captures do
+		params[index] = positions[index] and types.NUMBER or types.STRING
+	end
+	return params
+end
+
+--- The answers a pattern call gives, each a whole result list: a match that succeeds has every
+--- capture, and one that fails has nothing. A position the call's own declaration reads one at a
+--- time cannot express that — `local name, params = s:match(p)` must know the second is present
+--- exactly when the first is. Nil for a call whose values are not decided this way.
+---@param subject string
+---@param text string the pattern as written
+---@return lye.Type[][]?
+function pattern.answers(subject, text)
+	local types = require("lye-doc.type")
+	if subject ~= "find" and subject ~= "match" then return nil end
+	local captures, positions, anchored, malformed = pattern.read(text)
+	if malformed then return nil end
+	local offset = subject == "find" and 2 or 0
+	local count = captures > 0 and captures or 1
+	---@param present boolean
+	local function list(present)
+		local values = {}
+		if subject == "find" then
+			values[1] = present and types.NUMBER or types.NIL_TYPE
+			values[2] = present and types.NUMBER or types.NIL_TYPE
+		end
+		for index = 1, count do
+			---@type lye.Type? what a successful match gives at the position, nil for `find`'s
+			--- non-capture positions
+			local held
+			if subject == "find" and captures == 0 then
+				held = nil
+			elseif captures == 0 then
+				held = types.STRING
+			else
+				held = positions[index] and types.NUMBER or types.STRING
+			end
+			values[offset + index] = present and held or types.NIL_TYPE
+		end
+		return values
+	end
+	if anchored then return { list(true) } end
+	return { list(true), list(false) }
 end
 
 return pattern

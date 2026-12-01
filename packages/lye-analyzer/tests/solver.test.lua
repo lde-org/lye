@@ -34,7 +34,10 @@ local function analyze(source)
 	for _, entry in ipairs(result.diagnostics) do
 		if (entry.severity or 1) <= 2
 			and not entry.message:match("^unused local")
-			and not entry.message:match("^undefined global") then
+			and not entry.message:match("^undefined global")
+			-- `any` and a bare `table` are written here to test how the solver treats them; the rule
+			-- against writing them is tested in loose-types.test.lua.
+			and entry.code ~= "no-any" and entry.code ~= "plain-table" then
 			kept[#kept + 1] = entry
 		end
 	end
@@ -75,15 +78,24 @@ local function messages(result)
 end
 
 test.it("reports a value nothing is known about where a promise is made", function()
-	-- `any` is the lattice's top, so `satisfies` accepts it everywhere; a promise is not a use
-	-- that may be passed along, and storing one in a declared type has to be reported.
+	-- `unknown` is accepted by `satisfies` everywhere, as the lattice's top, but a promise is not
+	-- a use that may be passed along: storing one in a declared type is reported. `any` is the
+	-- other half of that rule and is assignable everywhere, so it is not reported.
 	local result = analyze([[
----@return any
+---@return unknown
 local function nothing() return 1 end
 ---@type number
 local n = nothing()
 ]])
 	test.truthy(messages(result):match("n is declared as number"), messages(result))
+
+	result = analyze([[
+---@return any
+local function nothing() return 1 end
+---@type number
+local n = nothing()
+]])
+	test.equal(#result.diagnostics, 0, messages(result))
 
 	result = analyze([[
 ---@param x any
@@ -92,7 +104,9 @@ local function f(x)
 	return y
 end
 ]])
-	test.truthy(messages(result):match("cannot use an unknown value with `%+`"), messages(result))
+	-- `any` names every operation, so arithmetic on it is allowed; the optional `unsafe-any`
+	-- rule is what reports the use, and it is off unless a workspace asks.
+	test.equal(#result.diagnostics, 0, messages(result))
 end)
 
 test.it("reports a read of a value that may be nil, and lets `?.` through", function()
@@ -287,14 +301,17 @@ local total = counter.count + 1
 	test.equal(#result.diagnostics, 0, messages(result))
 end)
 
-test.it("rejects any against a union or a table", function()
+test.it("hands an any to a union or a table parameter", function()
+	-- `any` is assignable to every type, which is TypeScript's rule: a value whose type the
+	-- analysis was handed, such as the second result of `pcall(require, …)`, is not an argument
+	-- to report. `unknown` is the one that stays a promise the argument has not met.
 	local union = analyze([[
 ---@param x string|number
 local function f(x) end
 ---@param v any
 local function g(v) f(v) end
 ]])
-	test.truthy(messages(union):match("f expects number|string"), messages(union))
+	test.equal(#union.diagnostics, 0, messages(union))
 
 	local tableWanted = analyze([[
 ---@param x table<string, number>
@@ -302,7 +319,7 @@ local function f(x) end
 ---@param v any
 local function g(v) f(v) end
 ]])
-	test.truthy(messages(tableWanted):match("f expects table"), messages(tableWanted))
+	test.equal(#tableWanted.diagnostics, 0, messages(tableWanted))
 end)
 
 test.it("refuses a field a union member does not have, and a shape missing a class field", function()
@@ -330,7 +347,8 @@ if not ok then return value:upper() end
 ]])
 	test.equal(typeAt(failure, "value", assert(failure.parser.source:find("value:upper", 1, true))),
 		"any", "the failure value is any: an error can be anything the program raises")
-	test.truthy(messages(failure):match("cannot index a value of unknown type"), messages(failure))
+	-- `any` is usable: calling a method on it is allowed, and `unsafe-any` is the optional report.
+	test.equal(#failure.diagnostics, 0, messages(failure))
 
 	local success = analyze([[
 local ok, value = pcall(function() return 1 end)
@@ -359,7 +377,7 @@ local ok, value = invoke(function() return "x" end)
 if ok then local upper = value:upper() end
 ]])
 	test.equal(#result.diagnostics, 0, messages(result))
-	test.equal(typeOf(result, "value"), "string", "the overload's T is the called function's result")
+	test.equal(typeOf(result, "value"), "\"x\"", "the overload's T is the called function's result")
 end)
 
 test.it("reads negative select indices", function()
@@ -531,7 +549,7 @@ end)
 
 test.it("does not keep a type() alias after the local is reassigned", function()
 	local result = analyze([[
----@param value any
+---@param value unknown
 ---@param takeString fun(s: string)
 local function f(value, takeString)
 	local t = type(value)
@@ -541,7 +559,7 @@ local function f(value, takeString)
 	end
 end
 ]])
-	test.truthy(messages(result):match("takeString expects string, got any"), messages(result))
+	test.truthy(messages(result):match("takeString expects string, got unknown"), messages(result))
 end)
 
 test.it("keeps a recursive parent walk narrowed and narrows class discriminated unions", function()

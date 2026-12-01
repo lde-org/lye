@@ -4,6 +4,8 @@
 	"version": "0.1.0",
 	"description": "C declaration parser for LuaJIT ffi.cdef",
 	"devDependencies": {
-		"lde-test": {"git": "https://github.com/lde-org/lde"}
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
 	}
 }

@@ -122,8 +122,8 @@ end
 ---@param offset integer
 ---@return integer
 function Source:lineOf(offset)
-	local cached = self.cachedLine
-	if cached and offset >= self.cachedStart and offset <= self.cachedStop then
+	local cached, rangeStart, rangeStop = self.cachedLine, self.cachedStart, self.cachedStop
+	if cached and rangeStart and rangeStop and offset >= rangeStart and offset <= rangeStop then
 		return cached
 	end
 	local starts = self.lineStarts

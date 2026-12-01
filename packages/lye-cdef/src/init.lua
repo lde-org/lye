@@ -29,6 +29,14 @@ local cdef = {}
 ---@field incomplete boolean? a tag with no body seen yet, which is what `struct Foo;` declares
 ---@field bitfield integer? a member's width in bits
 
+--- One wrapper a declarator was read into: a pointer, an array, or a function. The chain is
+--- ordered from the name outwards, and folding it wraps the base type from the inside out.
+---@class lye.cdef.Wrapper
+---@field kind string one of `pointer`, `array`, `function`
+---@field length integer? an array's length, when it is a number
+---@field params lye.cdef.Type[]? a function's parameters
+---@field variadic boolean? the function takes `...`
+
 ---@class lye.cdef.Problem
 ---@field message string what went wrong, without the `cdef:` prefix
 ---@field start integer where it starts, in the text handed to `parse`
@@ -216,7 +224,7 @@ end
 --- Record what could not be read and stop the declaration it was in. A header is often mostly
 --- right, and the caller skips to the next `;` or `}` and carries on.
 ---@param message string
----@param token table?
+---@param token lye.cdef.Token?
 ---@param self lye.cdef.Parser
 function Parser:problem(message, token)
 	local at = token or self:peek()
@@ -282,12 +290,11 @@ local LEVELS = {
 ---@param level integer?
 ---@param self lye.cdef.Parser
 function Parser:expression(level)
-	level = level or 1
+	local startLevel = level or 1
 	---@param self_ lye.cdef.Parser
-	---@return number?
 	local function tighter(self_)
-		if level > #LEVELS then return self_:unary() end
-		return self_:expression(level + 1)
+		if startLevel > #LEVELS then return self_:unary() end
+		return self_:expression(startLevel + 1)
 	end
 
 	local value = tighter(self)
@@ -504,7 +511,7 @@ end
 --- are what the order turns on — `int *f(void)` is a function returning a pointer while
 --- `int (*f)(void)` is a pointer to one — so the chain is folded outermost last.
 ---@return string? name
----@return table[] chain
+---@return lye.cdef.Wrapper[] chain
 ---@param self lye.cdef.Parser
 function Parser:declaratorChain()
 	local pointers = 0
@@ -581,7 +588,7 @@ end
 --- Fold a chain onto the type the name stands for, from the inside out: the last wrapper is the
 --- outermost, so it is applied last.
 ---@param base lye.cdef.Type
----@param chain table[]
+---@param chain lye.cdef.Wrapper[]
 local function fold(base, chain)
 	for index = #chain, 1, -1 do
 		local wrapper = chain[index]
@@ -887,7 +894,6 @@ function cdef.annotations(namespace)
 	--- The members of a type, as the annotation type of each. A typedef of an anonymous struct
 	--- carries them itself: the tag never had a name to write them under.
 	---@param type lye.cdef.Type
-	---@return table<string, string>
 	local function fieldsOf(type)
 		local resolved = (type.fields and type) or cdef.resolve(namespace, type.name or "") or type
 		local fields = {}

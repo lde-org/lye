@@ -13,13 +13,31 @@
 	language they are writing.
 ]]
 
+--- The hook context this plugin reads. The real server's context is a wider class; a plugin spec
+--- written as a fixture names only what the fixture's hooks touch.
+---@class toy.Context
+---@field source string
+
+---@class toy.Edit
+---@field from integer
+---@field to integer
+---@field text string
+
+---@class toy.TokenContext
+---@field source string
+
+---@class toy.Span
+---@field from integer
+---@field to integer
+---@field type string
+
 local toy = {}
 
 --- The language is written in `.toy` files, which is what a check walking a directory walks for.
 toy.extensions = { "toy" }
 
----@param context lye.plugin.Context
----@return lye.plugin.Edit[]
+---@param context toy.Context
+---@return toy.Edit[]
 function toy.lower(context)
 	local edits = {}
 	local at = 1
@@ -39,8 +57,8 @@ function toy.lower(context)
 	return edits
 end
 
----@param context lye.plugin.TokenContext
----@return lye.plugin.Span[]
+---@param context toy.TokenContext
+---@return toy.Span[]
 function toy.tokens(context)
 	local spans = {}
 	local from = 1

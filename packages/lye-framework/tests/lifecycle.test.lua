@@ -12,8 +12,9 @@ local json = require("lye-json")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
-local INPUT = PACKAGE_DIR .. "/target/framework-test-input.bin"
+local INPUT = SCRATCH .. "/framework-test-input.bin"
 
 local INITIALIZE = {
 	jsonrpc = "2.0",
@@ -22,7 +23,12 @@ local INITIALIZE = {
 	params = { processId = nil, capabilities = {} },
 }
 
----@param value any
+--- A decoded protocol message: the tests read whatever fields the server answered with, at any
+--- depth, so every field is another decoded message.
+---@class lye.TestMessage
+---@field [string] lye.TestMessage
+
+---@param value unknown
 local function frame(value)
 	local body = json.encode(value)
 	return "Content-Length: " .. #body .. "\r\n\r\n" .. body
@@ -31,10 +37,10 @@ end
 --- Drive a session. `initialize` is prepended unless `isRaw` is set, because almost
 --- every message is only legal after the handshake and forgetting it makes the server
 --- correctly answer ServerNotInitialized.
----@param messages table[]
+---@param messages lye.TestMessage[]
 ---@param isRaw boolean? skip the automatic initialize
 --- Decoded messages, one per response the server wrote.
----@return table[] responses
+---@return lye.TestMessage[] responses
 ---@return integer exitCode
 local function run(messages, isRaw)
 	local handle = assert(io.open(INPUT, "wb"))
@@ -55,20 +61,24 @@ local function run(messages, isRaw)
 	local code = tonumber(output:match("EXIT:(%d+)%s*$")) or 0
 	output = output:gsub("EXIT:%d+%s*$", "")
 
-	local responses, i = {}, 1
+	---@type lye.TestMessage[]
+	local responses = {}
+	local i = 1
 	while true do
 		local _, stop = output:find("\r\n\r\n", i, true)
 		if not stop then break end
 		local length = tonumber(output:sub(i, stop - 4):match("[Cc]ontent%-[Ll]ength:%s*(%d+)"))
 		if not length then break end
-		responses[#responses + 1] = json.decode(output:sub(stop + 1, stop + length))
+		local message = json.decode(output:sub(stop + 1, stop + length))
+		---@cast message lye.TestMessage
+		responses[#responses + 1] = message
 		i = stop + 1 + length
 	end
 	return responses, code
 end
 
 ---@param id integer|string
----@return table
+---@return lye.TestMessage[]
 local function shutdownThenExit(id)
 	return {
 		{ jsonrpc = "2.0", id = id, method = "shutdown" },
@@ -175,7 +185,7 @@ end)
 local URI = "file:///tmp/demo.lua"
 
 ---@param text string
----@return table
+---@return lye.TestMessage
 local function didOpen(text)
 	return {
 		jsonrpc = "2.0",
@@ -187,8 +197,8 @@ local function didOpen(text)
 end
 
 ---@param version integer
----@param changes table[]
----@return table
+---@param changes lye.TestMessage[]
+---@return lye.TestMessage
 local function didChange(version, changes)
 	return {
 		jsonrpc = "2.0",
@@ -215,20 +225,18 @@ local function range(startLine, startChar, endLine, endChar, text)
 	}
 end
 
----@return table
+---@return lye.TestMessage
 local function askText()
 	return { jsonrpc = "2.0", id = 99, method = "test/text", params = { uri = URI } }
 end
 
----@param responses table[]
----@return table
+---@param responses lye.TestMessage[]
 local function lastResult(responses)
 	return responses[#responses].result
 end
 
----@param responses table[]
+---@param responses lye.TestMessage[]
 ---@param method string
----@return table?
 local function findMethod(responses, method)
 	for _, message in ipairs(responses) do
 		if message.method == method then return message end
@@ -325,16 +333,16 @@ test.it("runs a notification handler registered before run", function()
 	-- The fixture's didOpen override is registered before `run` installs the defaults. A
 	-- default that overwrites it replaces the package's behaviour with a no-op, silently.
 	local responses = run({ didOpen("local x = 1") })
-	local marker = findMethod(responses, "test/didOpenOverride")
-	test.truthy(marker, "installDefaults replaced a handler registered before run")
+	local marker = assert(findMethod(responses, "test/didOpenOverride"),
+		"installDefaults replaced a handler registered before run")
 	test.equal(marker.params.uri, URI)
 end)
 
 test.it("logs an error raised by a notification handler", function()
 	-- Nothing else can report it: a notification has no id, so no response is sent.
 	local responses = run({ { jsonrpc = "2.0", method = "test/raise" } })
-	local log = findMethod(responses, "window/logMessage")
-	test.truthy(log, "a raised notification error must not disappear")
+	local log = assert(findMethod(responses, "window/logMessage"),
+		"a raised notification error must not disappear")
 	test.equal(log.params.type, 1)
 	test.truthy(log.params.message:find("test fixture raised", 1, true))
 end)

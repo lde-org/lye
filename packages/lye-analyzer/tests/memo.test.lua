@@ -19,7 +19,7 @@ local serial = require("lye-doc.serial")
 local URI = "file:///tmp/memo.lua"
 
 ---@param source string
----@param options table?
+---@param options { prepared: lye.analyzer.Prelude?, elsewhere: table<string, boolean|lye.Type>?, modules: (fun(name: string): lye.Type?)?, annotations: lye.doc.File?, plugins: lye.plugin.Spec[]?, counters: table<string, number>? }?
 local function analyze(source, options)
 	options = options or {}
 	return lye.analyze(source, options.prepared, options.elsewhere, options.modules,
@@ -43,7 +43,7 @@ local function answer(result)
 		local signature = result.signatures[name]
 		local params = {}
 		for index, param in ipairs(signature.params or {}) do
-			params[index] = param.name .. ":" .. (param.type or "")
+			params[index] = assert(param.name) .. ":" .. (param.type or "")
 		end
 		parts[#parts + 1] = string.format("s %s (%s) -> %s", name, table.concat(params, ","),
 			signature.returns and signature.returns.type or "")
@@ -130,6 +130,7 @@ end)
 test.it("reuses the annotations it already read and the texts it already parsed", function()
 	local source = CORPUS.alias
 	analyze(source)
+	---@type table<string, number>
 	local counters = {}
 	analyze(source, { counters = counters })
 	test.equal(counters.namespaceReused, 1, "the namespace of the same annotations is the one already read")
@@ -167,7 +168,7 @@ test.it("keeps one analysis's evolved class out of the next", function()
 	doc.classes.evolve(first, "Widget", "size", method)
 	local firstType = doc.classes.resolver(first)("Widget")
 	local sizeField = types.fieldOf(firstType, "size")
-	---@cast sizeField lye.doc.Type
+	---@cast sizeField lye.Type
 	test.equal(types.display(sizeField), "fn() -> number", "the method is on this analysis's class")
 
 	local second = memo.namespace(annotations, "evolve-digest", nil)
@@ -271,7 +272,7 @@ test.it("does not hand a reused answer to a resolver that answers differently", 
 	}, "")
 	local result = analyze(source)
 	test.equal(typeOf(result, source, "n"), "5", "the first binding")
-	test.equal(typeOf(result, source, "s"), "string", "the second binding is its own")
+	test.equal(typeOf(result, source, "s"), "\"a\"", "the second binding is its own")
 	for _, entry in ipairs(result.diagnostics) do
 		test.falsy(entry.message:match("type") and entry.message:match("T"),
 			"a generic name is not reported: " .. entry.message)

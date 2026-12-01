@@ -126,7 +126,7 @@ local buffer = {}
 ---
 --- The maximum size of a single buffer is the same as the maximum size of a Lua string, which is slightly below two gigabytes. For huge data sizes, neither strings nor buffers are the right data structure — use the FFI library to directly map memory or files up to the virtual memory limit of your OS.
 ---@class string.buffer : table
----@field putcdata fun(self: string.buffer, cdata: ffi.ptr<ffi.cdata*>, len: integer): string.buffer
+---@field putcdata fun(self: string.buffer, cdata: ffi.cdata*, len: integer): string.buffer
 local buf = {}
 
 --- A string, number, or any object obj with a __tostring metamethod to the buffer.

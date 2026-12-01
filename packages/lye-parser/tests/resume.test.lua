@@ -2,53 +2,57 @@
 	Resume differential.
 
 	`Parser.new(source, Parser.resumeAt(previous, from)):parse()` must build the same tree a fresh
-	parse of `source` builds. Anything observable is compared: tokens (kind, text, span, index),
-	nodes (count, kind, span, parent, children, arena index, every other field), declarations,
-	scopes, the table maps, diagnostics, `byKind` and `topLevel`. Only table identity is allowed
-	to differ, and it never appears in a snapshot.
+	parse of `source` builds. The snapshot below is the explicit field list of the API: it names
+	every node field, list, declaration, scope and table map a caller can observe, and comparing
+	its encoding compares the whole parse. Only identity is allowed to differ, and it never
+	appears in the snapshot.
 
 	The cases are deterministic: the seeded edits below always generate the same sources.
 ]]
 
 local test = require("lde-test")
+local ast = require("lye-parser.ast")
 
---- The module's interface, which its own tests do not get through a dependency link: `new` builds
---- a parser, `parse` returns its result, and `resumeAt` finds the cut a resumed parse starts at.
----@class lye.parser.ResumeInstance : lye.parser.Parser
----@field parse fun(self: lye.parser.ResumeInstance): lye.parser.Result
+local KIND = ast.KIND
+local FLAG = ast.FLAG
 
----@class lye.parser.ResumeModule
----@field new fun(source: string, resume: lye.parser.Resume?, definition: boolean?): lye.parser.ResumeInstance
----@field resumeAt fun(parsed: lye.parser.Result, offset: integer): lye.parser.Resume?
----@field KIND table<string, integer>
-
-local Parser = require("lye-parser") --[[@as lye.parser.ResumeModule]]
+local Parser = require("lye-parser")
 
 --- A total, deterministic encoding of a value, used to compare two parses exactly. Numeric keys
 --- sort numerically so an index list keeps its order.
+local encode
+
+--- The table case of `encode`: a keyed table's entries, sorted by the key's spelling.
+---@param value table<unknown, unknown>
+---@param parts string[]
+local function encodeTable(value, parts)
+	local keys = {}
+	for key in pairs(value) do keys[#keys + 1] = key end
+	table.sort(keys, function(a, b)
+		local typeA, typeB = type(a), type(b)
+		if typeA == typeB then
+			if typeA == "number" or typeA == "string" then return a < b end
+			return tostring(a) < tostring(b)
+		end
+		return typeA < typeB
+	end)
+	parts[#parts + 1] = "{"
+	for _, key in ipairs(keys) do
+		parts[#parts + 1] = tostring(key) .. "="
+		encode(value[key], parts)
+		parts[#parts + 1] = ";"
+	end
+	parts[#parts + 1] = "}"
+	return parts
+end
+
 ---@param value unknown
 ---@param parts string[]?
-local function encode(value, parts)
+function encode(value, parts)
 	parts = parts or {}
 	local valueType = type(value)
 	if valueType == "table" then
-		local keys = {}
-		for key in pairs(value) do keys[#keys + 1] = key end
-		table.sort(keys, function(a, b)
-			local typeA, typeB = type(a), type(b)
-			if typeA == typeB then
-				if typeA == "number" or typeA == "string" then return a < b end
-				return tostring(a) < tostring(b)
-			end
-			return typeA < typeB
-		end)
-		parts[#parts + 1] = "{"
-		for _, key in ipairs(keys) do
-			parts[#parts + 1] = tostring(key) .. "="
-			encode(value[key], parts)
-			parts[#parts + 1] = ";"
-		end
-		parts[#parts + 1] = "}"
+		return encodeTable(value, parts)
 	elseif valueType == "string" then
 		parts[#parts + 1] = string.format("%q", value)
 	else
@@ -64,9 +68,343 @@ local function flatten(value)
 	return table.concat(encode(value, {}))
 end
 
---- Everything a caller may observe in a parse.
----@param parsed lye.parser.Result
----@return table
+--- Every field a declaration exposes, under the names the old table used.
+---@param declaration lye.Declaration
+local function declarationSnapshot(declaration)
+	local held = {
+		name = declaration:name(),
+		qualifier = declaration:qualifier(),
+		start = declaration:start(),
+		stop = declaration:stop(),
+		depth = declaration:depth(),
+	}
+	if declaration:isFunction() then held.isFunction = true end
+	local initializer = declaration:initializer()
+	if initializer then held.initializer = initializer end
+	local valueIndex = declaration:valueIndex()
+	if valueIndex then held.valueIdx = valueIndex end
+	local anchor = declaration:anchorIndex()
+	if anchor then held.anchorIdx = anchor end
+	local position = declaration:position()
+	if position then held.position = position end
+	local valuePosition = declaration:valuePosition()
+	if valuePosition then held.valuePosition = valuePosition end
+	if declaration:isConst() then held.isConst = true end
+	if declaration:isOptional() then held.inlineOptional = true end
+	if declaration:isImplicit() then held.isImplicit = true end
+	local inlineType = declaration:inlineType()
+	if inlineType then held.inlineType = inlineType end
+	local inlineStart = declaration:inlineTypeStart()
+	if inlineStart then held.inlineTypeStart = inlineStart end
+	local inlineStop = declaration:inlineTypeStop()
+	if inlineStop then held.inlineTypeStop = inlineStop end
+	return held
+end
+
+--- Every field a scope exposes. The `kind = "scope"` marker the old record carried is dropped:
+--- nothing read it, and the class of the handle says what it is.
+---@param scope lye.Scope
+local function scopeSnapshot(scope)
+	local held = {
+		start = scope:start(),
+		stop = scope:stop(),
+		depth = scope:depth(),
+	}
+	if scope:isLoop() then held.isLoop = true end
+	local branch = scope:branch()
+	if branch then held.branch = branch end
+	local condition = scope:conditionIndex()
+	if condition then held.conditionIdx = condition end
+	return held
+end
+
+-- The method names the snapshot asks for, typed once: indexing a handle by a string would
+-- otherwise be unknown.
+local NODE_COUNTS = {
+	childCount = ast.Node.childCount, argCount = ast.Node.argCount, bodyCount = ast.Node.bodyCount,
+	targetCount = ast.Node.targetCount, assignedValueCount = ast.Node.assignedValueCount,
+	targetValueCount = ast.Node.targetValueCount, iteratorCount = ast.Node.iteratorCount,
+	thenBodyCount = ast.Node.thenBodyCount, elseBodyCount = ast.Node.elseBodyCount,
+}
+---@param node lye.Node
+---@param index integer
+local function childAt(node, index) return node:childAt(index) end
+---@param node lye.Node
+---@param index integer
+local function argAt(node, index) return node:argAt(index) end
+---@param node lye.Node
+---@param index integer
+local function bodyAt(node, index) return node:bodyAt(index) end
+---@param node lye.Node
+---@param index integer
+local function targetAt(node, index) return node:targetAt(index) end
+---@param node lye.Node
+---@param index integer
+local function assignedValueAt(node, index) return node:assignedValueAt(index) end
+---@param node lye.Node
+---@param index integer
+local function targetValueAt(node, index) return node:targetValueAt(index) end
+---@param node lye.Node
+---@param index integer
+local function iteratorAt(node, index) return node:iteratorAt(index) end
+---@param node lye.Node
+---@param index integer
+local function thenBodyAt(node, index) return node:thenBodyAt(index) end
+---@param node lye.Node
+---@param index integer
+local function elseBodyAt(node, index) return node:elseBodyAt(index) end
+local NODE_ATS = {
+	childAt = childAt, argAt = argAt, bodyAt = bodyAt, targetAt = targetAt,
+	assignedValueAt = assignedValueAt, targetValueAt = targetValueAt,
+	iteratorAt = iteratorAt, thenBodyAt = thenBodyAt, elseBodyAt = elseBodyAt,
+}
+local DECL_COUNTS = {
+	parameterCount = ast.Node.parameterCount, declarationCount = ast.Node.declarationCount,
+	controlDeclarationCount = ast.Node.controlDeclarationCount,
+}
+---@param node lye.Node
+---@param index integer
+local function parameterAt(node, index) return node:parameterAt(index) end
+---@param node lye.Node
+---@param index integer
+local function declarationAt(node, index) return node:declarationAt(index) end
+---@param node lye.Node
+---@param index integer
+local function controlDeclarationAt(node, index) return node:controlDeclarationAt(index) end
+local DECL_ATS = {
+	parameterAt = parameterAt, declarationAt = declarationAt,
+	controlDeclarationAt = controlDeclarationAt,
+}
+
+--- The ids of a node list, or nil when the node has no such list.
+---@param node lye.Node
+---@param countMethod string
+---@param atMethod string
+local function nodeIds(node, countMethod, atMethod)
+	local count = NODE_COUNTS[countMethod](node)
+	if count < 0 then return nil end
+	local list = {}
+	for index = 1, count do
+		local child = assert(NODE_ATS[atMethod](node, index))
+		list[index] = child:index()
+	end
+	return list
+end
+
+--- The declaration handles of a node list, or nil when the node has no such list.
+---@param node lye.Node
+---@param countMethod string
+---@param atMethod string
+local function declarationIds(node, countMethod, atMethod)
+	local count = DECL_COUNTS[countMethod](node)
+	if count < 0 then return nil end
+	local list = {}
+	for index = 1, count do
+		local declaration = assert(DECL_ATS[atMethod](node, index))
+		list[index] = declarationSnapshot(declaration)
+	end
+	return list
+end
+
+--- Every field a node exposes, under the names the old table used. A field the old parser left
+--- absent stays absent here; a field it wrote as `false` is written as `false` too.
+---@param tree lye.Tree
+---@param id integer
+local function nodeSnapshot(tree, id)
+	local node = tree:node(id)
+	local kind = node:kind()
+	local held = {
+		index = id,
+		kind = kind,
+		start = node:start(),
+		stop = node:stop(),
+		depth = node:depth(),
+	}
+	local parent = tree:parent(id)
+	if parent then held.parent = parent end
+	if node:isStatement() then held.isStatement = true end
+	if node:isGrouped() then held.isGrouped = true end
+	if kind == KIND["function"] then
+		held.isFunction = true
+		held.isVariadic = node:isVariadic()
+		if node:isArrow() then
+			held.isArrow = true
+			held.isBareArrow = node:isBareArrow()
+		end
+		if node:is(FLAG.FUNCTION_STATEMENT) then
+			-- A function statement writes all of these, including the `false` ones; a function
+			-- expression writes none of them.
+			held.isMethod = node:isMethod()
+			held.isLocal = node:isLocal()
+		end
+	elseif kind == KIND.call then
+		held.isCall = true
+		held.isSafe = node:isSafe()
+		if node:is(FLAG.PARENS_KNOWN) then held.hasParens = node:hasParens() end
+		if node:isMethod() then held.isMethod = true end
+	elseif kind == KIND.index then
+		held.isSafe = node:isSafe()
+		if node:isField() then held.isField = true end
+		if node:isDynamic() then held.isDynamic = true end
+	elseif kind == KIND.forLoop then
+		held.isNumeric = node:isNumeric()
+	end
+
+	local text
+	text = node:callee()
+	if text then held.callee = text end
+	text = node:field()
+	if text then held.field = text end
+	text = node:op()
+	if text then held.op = text end
+	text = node:name()
+	if text then held.name = text end
+	text = node:keyword()
+	if text then held.keyword = text end
+	text = node:text()
+	if text then held.text = text end
+	local value = node:value()
+	if value ~= nil then held.value = value end
+
+	local child
+	child = node:group()
+	if child then held.group = child:index() end
+	child = node:target()
+	if child then held.target = child:index() end
+	child = node:key()
+	if child then held.key = child:index() end
+	child = node:body()
+	if child then held.body = child:index() end
+	child = node:condition()
+	if child then held.condition = child:index() end
+	child = node:left()
+	if child then held.left = child:index() end
+	child = node:right()
+	if child then held.right = child:index() end
+	child = node:alternative()
+	if child then held.alternative = child:index() end
+	child = node:operand()
+	if child then held.operand = child:index() end
+	child = node:fromValue()
+	if child then held.fromValue = child:index() end
+	child = node:toValue()
+	if child then held.toValue = child:index() end
+	child = node:stepValue()
+	if child then held.stepValue = child:index() end
+	child = node:valueIndex()
+	if child then held.valueIdx = child:index() end
+
+	local anchor = node:anchorIndex()
+	if anchor then held.anchorIdx = anchor end
+	local bodyStart = node:bodyStart()
+	if bodyStart then held.bodyStart = bodyStart end
+	local bodyStop = node:bodyStop()
+	if bodyStop then held.bodyStop = bodyStop end
+	local thenStart = node:thenStart()
+	if thenStart then held.thenStart = thenStart end
+	local thenStop = node:thenStop()
+	if thenStop then held.thenStop = thenStop end
+	local elseStart = node:elseStart()
+	if elseStart then held.elseStart = elseStart end
+	local elseStop = node:elseStop()
+	if elseStop then held.elseStop = elseStop end
+
+	local inlineReturns = node:inlineReturns()
+	if inlineReturns then
+		held.inlineReturns = inlineReturns
+		held.inlineReturnsStart = node:inlineReturnsStart()
+		held.inlineReturnsStop = node:inlineReturnsStop()
+	end
+	local inlineVariadic = node:inlineVariadic()
+	if inlineVariadic then
+		held.inlineVariadic = inlineVariadic
+		held.inlineVariadicStart = node:inlineVariadicStart()
+		held.inlineVariadicStop = node:inlineVariadicStop()
+	end
+	local inlineGenerics = node:inlineGenerics()
+	if inlineGenerics then held.inlineGenerics = inlineGenerics end
+
+	local children = nodeIds(node, "childCount", "childAt")
+	if children then held.children = children end
+	local args = nodeIds(node, "argCount", "argAt")
+	if args then held.args = args end
+	local body = nodeIds(node, "bodyCount", "bodyAt")
+	if body then held.bodyStatements = body end
+	local params = declarationIds(node, "parameterCount", "parameterAt")
+	if params then held.params = params end
+	local declarations = declarationIds(node, "declarationCount", "declarationAt")
+	if declarations then held.declarations = declarations end
+	local controlDeclarations = declarationIds(node, "controlDeclarationCount", "controlDeclarationAt")
+	if controlDeclarations then held.controlDeclarations = controlDeclarations end
+	local targets = nodeIds(node, "targetCount", "targetAt")
+	if targets then held.targets = targets end
+	local assignedValues = nodeIds(node, "assignedValueCount", "assignedValueAt")
+	if assignedValues then held.assignedValues = assignedValues end
+	local targetValues = nodeIds(node, "targetValueCount", "targetValueAt")
+	if targetValues then held.targetValues = targetValues end
+	local targetPositionCount = node:targetPositionCount()
+	if targetPositionCount >= 0 then
+		local positions = {}
+		for index = 1, targetPositionCount do
+			positions[index] = node:targetPositionAt(index)
+		end
+		held.targetPositions = positions
+	end
+	local iteratorValues = nodeIds(node, "iteratorCount", "iteratorAt")
+	if iteratorValues then held.iteratorValues = iteratorValues end
+	local controlNameCount = node:controlNameCount()
+	if controlNameCount >= 0 then
+		local names = {}
+		for index = 1, controlNameCount do names[index] = node:controlNameAt(index) end
+		held.controlNames = names
+	end
+	local thenBody = nodeIds(node, "thenBodyCount", "thenBodyAt")
+	if thenBody then held.thenBody = thenBody end
+	local elseBody = nodeIds(node, "elseBodyCount", "elseBodyAt")
+	if elseBody then held.elseBody = elseBody end
+	local elseIfCount = node:elseIfCount()
+	if elseIfCount >= 0 then
+		local clauses = {}
+		for index = 1, elseIfCount do
+			local clauseBody = {}
+			for at = 1, node:elseIfBodyCountAt(index) do
+				clauseBody[at] = node:elseIfBodyAt(index, at):index()
+			end
+			clauses[index] = {
+				condition = node:elseIfConditionAt(index):index(),
+				body = clauseBody,
+				bodyStart = node:elseIfBodyStartAt(index),
+				bodyStop = node:elseIfBodyStopAt(index),
+				start = node:elseIfStartAt(index),
+			}
+		end
+		held.elseIfs = clauses
+	end
+	local fieldCount = node:fieldCount()
+	if fieldCount >= 0 then
+		local fields = {}
+		for index = 1, fieldCount do
+			local key = node:fieldKeyAt(index)
+			fields[index] = {
+				kind = node:fieldKindAt(index),
+				name = node:fieldNameAt(index),
+				nameStart = node:fieldNameStartAt(index),
+				nameStop = node:fieldNameStopAt(index),
+				key = key and key:index() or nil,
+				value = node:fieldValueAt(index):index(),
+				separator = node:fieldSeparatorAt(index),
+			}
+		end
+		held.fields = fields
+	end
+	return held
+end
+
+--- Everything a caller may observe in a parse. The table maps the old result exposed as
+--- `tableFields`/`tableFieldValues`/`tableFieldAnchors`/`tableIndexes` are rebuilt per table
+--- node from the arena, so a map that is absent stays absent.
+---@param parsed lye.Tree
+---@return table<string, unknown>
 local function snapshot(parsed)
 	local tokens = {}
 	for index = 1, parsed.tokens.count do
@@ -76,31 +414,70 @@ local function snapshot(parsed)
 			text = parsed.tokens.texts[index],
 		}
 	end
+	local nodes = {}
+	for id = 1, parsed:nodeCount() do nodes[id] = nodeSnapshot(parsed, id) end
+	local declarations = {}
+	for index = 1, parsed:declarationCount() do
+		declarations[index] = declarationSnapshot(parsed:declarationAt(index))
+	end
+	local scopes = {}
+	for index = 1, parsed:scopeCount() do scopes[index] = scopeSnapshot(parsed:scopeAt(index)) end
 	local byKind = {}
-	for kind, list in pairs(parsed.byKind) do
-		local indices = {}
-		for index, node in ipairs(list) do indices[index] = node.index end
-		byKind[kind] = indices
+	for kind, name in pairs(ast.KIND_NAMES) do
+		local count = parsed:kindCount(kind)
+		if count > 0 then
+			local list = {}
+			for index = 1, count do list[index] = parsed:kindAt(kind, index) end
+			byKind[name] = list
+		end
+	end
+	local topLevel = {}
+	for index = 1, parsed:topLevelCount() do topLevel[index] = parsed:topLevelAt(index) end
+	local tableFields, tableFieldValues, tableFieldAnchors, tableIndexes = {}, {}, {}, {}
+	for id = 1, parsed:nodeCount() do
+		if parsed:kind(id) == KIND.table then
+			local node = parsed:node(id)
+			local mapCount = node:mapCount()
+			if mapCount >= 0 then
+				local kinds, values, anchors = {}, {}, {}
+				for index = 1, mapCount do
+					local name = node:mapNameAt(index)
+					kinds[name] = node:mapKindAt(index)
+					values[name] = node:mapValueAt(index):index()
+					local anchor = node:mapAnchorAt(index)
+					if anchor then anchors[name] = anchor end
+				end
+				tableFields[id] = kinds
+				tableFieldValues[id] = values
+				if next(anchors) then tableFieldAnchors[id] = anchors end
+			end
+			local elementCount = node:elementCount()
+			if elementCount >= 0 then
+				local elements = {}
+				for index = 1, elementCount do elements[index] = node:elementAt(index):index() end
+				tableIndexes[id] = elements
+			end
+		end
 	end
 	return {
-		root = parsed.root,
+		root = parsed:root(),
 		tokens = tokens,
-		nodes = parsed.nodes,
-		declarations = parsed.declarations,
-		scopes = parsed.scopes,
-		tableFields = parsed.tableFields,
-		tableFieldValues = parsed.tableFieldValues,
-		tableIndexes = parsed.tableIndexes,
+		nodes = nodes,
+		declarations = declarations,
+		scopes = scopes,
+		tableFields = tableFields,
+		tableFieldValues = tableFieldValues,
+		tableFieldAnchors = tableFieldAnchors,
+		tableIndexes = tableIndexes,
 		diagnostics = parsed.diagnostics,
 		byKind = byKind,
-		topLevel = parsed.topLevel,
+		topLevel = topLevel,
 	}
 end
 
 --- The number of leading bytes two sources share.
 ---@param a string
 ---@param b string
----@return integer
 local function commonPrefix(a, b)
 	local limit = math.min(#a, #b)
 	local index = 1
@@ -122,31 +499,33 @@ end
 
 --- The invariants a resumed parse promises, checked on the parse itself so a corrupt-but-equal
 --- tree cannot hide behind the comparison.
----@param parsed lye.parser.Result
+---@param parsed lye.Tree
 ---@param source string
 ---@param label string
 local function checkInvariants(parsed, source, label)
-	local nodes = parsed.nodes
 	local tokens = parsed.tokens
 
 	test.equal(tokens.count, #parsed.tokens.texts, label .. ": one text per token")
 	for index = 1, tokens.count do
 		local token = tokens.arena[index]
 		test.equal(token.index, index, label .. ": token " .. index .. " keeps its index")
-		if token.kind ~= assert(Parser.KIND).eof then
+		if token.kind ~= require("lye-lexer").KIND.eof then
 			test.equal(tokens.texts[index], source:sub(token.start, token.stop),
 				label .. ": token " .. index .. " text is its own slice")
 		end
 	end
 
 	local seen = 0
-	for kind, list in pairs(parsed.byKind) do
-		seen = seen + #list
-		for _, node in ipairs(list) do
-			test.equal(node.kind, kind, label .. ": byKind lists a node under its kind")
+	for kind = 1, ast.KIND_COUNT do
+		local name = assert(ast.KIND_NAMES[kind])
+		local count = parsed:kindCount(kind)
+		seen = seen + count
+		for index = 1, count do
+			test.equal(parsed:kind(parsed:kindAt(kind, index)), kind,
+				label .. ": byKind lists a node under its kind " .. name)
 		end
 	end
-	test.equal(seen, #nodes - 1, label .. ": byKind holds every non-chunk node once")
+	test.equal(seen, parsed:nodeCount() - 1, label .. ": byKind holds every non-chunk node once")
 
 	-- A problem belongs to the statement that reported it, which is how a resume tells the ones
 	-- a cut above it would report again from the ones it would lose.
@@ -157,21 +536,22 @@ local function checkInvariants(parsed, source, label)
 		end
 	end
 
-	local chunk = nodes[parsed.root]
-	test.equal(chunk.kind, "chunk", label .. ": the root is the chunk")
-	test.equal(parsed.root, #nodes, label .. ": the chunk is emitted last")
-	local children = chunk.children or {}
-	test.equal(#children, #parsed.topLevel, label .. ": topLevel is the chunk's children")
-	for index, childIdx in ipairs(children) do
-		test.equal(childIdx, parsed.topLevel[index], label .. ": chunk child " .. index)
-		test.equal(nodes[childIdx].parent, parsed.root, label .. ": a statement is parented to the chunk")
+	local root = parsed:root()
+	test.equal(parsed:kind(root), KIND.chunk, label .. ": the root is the chunk")
+	test.equal(root, parsed:nodeCount(), label .. ": the chunk is emitted last")
+	local chunkChildren = parsed:childCount(root)
+	if chunkChildren < 0 then chunkChildren = 0 end
+	test.equal(chunkChildren, parsed:topLevelCount(), label .. ": topLevel is the chunk's children")
+	for index = 1, parsed:topLevelCount() do
+		local child = parsed:topLevelAt(index)
+		test.equal(parsed:childAt(root, index), child, label .. ": chunk child " .. index)
+		test.equal(parsed:parent(child), root, label .. ": a statement is parented to the chunk")
 	end
-	for index = 1, #nodes do
-		local node = nodes[index]
-		test.equal(node.index, index, label .. ": node " .. index .. " keeps its arena index")
-		if node.parent then
-			test.truthy(node.parent > index, label .. ": node " .. index .. " parent follows it")
-			test.truthy(node.parent <= #nodes, label .. ": node " .. index .. " parent exists")
+	for index = 1, parsed:nodeCount() do
+		local parent = parsed:parent(index)
+		if parent then
+			test.truthy(parent > index, label .. ": node " .. index .. " parent follows it")
+			test.truthy(parent <= parsed:nodeCount(), label .. ": node " .. index .. " parent exists")
 		end
 	end
 end
@@ -189,8 +569,6 @@ local function checkEdit(label, oldText, newText, expectResume)
 	if expectResume ~= nil then
 		test.equal(resume ~= nil, expectResume, label .. ": whether a resume is possible")
 	end
-	-- The prefix lists are checked before they are used: a parse appends to the arrays a resume
-	-- carries, so the kept entries are read here, while they are still the kept ones.
 	if resume then
 		test.equal(resume.kind, "statement", label .. ": the resume kind")
 		-- No kept token may span the cut. A literal or comment that starts before it and ends
@@ -201,11 +579,13 @@ local function checkEdit(label, oldText, newText, expectResume)
 			test.truthy(token.stop < resume.from,
 				label .. ": kept token " .. index .. " ends before the cut")
 		end
-		for _, declaration in ipairs(resume.declarations) do
-			test.truthy(declaration.start < resume.from, label .. ": a kept declaration is in the prefix")
+		for index = 1, resume.declarationCount do
+			test.truthy(resume.tree:declarationAt(index):start() < resume.from,
+				label .. ": a kept declaration is in the prefix")
 		end
-		for _, scope in ipairs(resume.scopes) do
-			test.truthy(scope.start < resume.from, label .. ": a kept scope is in the prefix")
+		for index = 1, resume.scopeCount do
+			test.truthy(resume.tree:scopeStartAt(index) < resume.from,
+				label .. ": a kept scope is in the prefix")
 		end
 		for _, diagnostic in ipairs(resume.diagnostics) do
 			test.truthy(diagnostic.stop < resume.from, label .. ": a carried problem lies before the cut")
@@ -218,18 +598,6 @@ local function checkEdit(label, oldText, newText, expectResume)
 				test.truthy(diagnostic.statementStart >= resume.from,
 					label .. ": a problem at the cut belongs to a statement the cut re-reads")
 			end
-		end
-		for key in pairs(resume.tableFields) do
-			---@cast key integer
-			test.truthy(key <= resume.nodeCount, label .. ": a kept table is in the prefix")
-		end
-		for key in pairs(resume.tableFieldValues) do
-			---@cast key integer
-			test.truthy(key <= resume.nodeCount, label .. ": a kept table value map is in the prefix")
-		end
-		for key in pairs(resume.tableIndexes) do
-			---@cast key integer
-			test.truthy(key <= resume.nodeCount, label .. ": a kept element map is in the prefix")
 		end
 	end
 
@@ -284,7 +652,6 @@ end
 ---@param base string
 ---@param needle string
 ---@param offset integer?
----@return integer
 local function at(base, needle, offset)
 	local found = base:find(needle, 1, true)
 	test.truthy(found, "the fixture text should contain " .. string.format("%q", needle))
@@ -358,62 +725,66 @@ end
 local CAPPED = cappedBudget(30)
 local CAPPED_EDITED = splice(CAPPED, at(CAPPED, "\\0", 2), at(CAPPED, "\\0", 2), "")
 
+--- One edit site: the text it starts from, the text it turns into, and whether the change can be
+--- resumed rather than reparsed whole.
+---@param label string
+---@param oldText string
+---@param newText string
+---@param expectResume boolean
+local function edit(label, oldText, newText, expectResume)
+	return { label = label, oldText = oldText, newText = newText, expectResume = expectResume }
+end
+
 local EDITS = {
-	{ "insert inside a short string", RICH, insert(RICH, at(RICH, "\"hello world\"", 3), "XY"), true },
-	{ "delete inside a short string", RICH, splice(RICH, at(RICH, "\"hello world\"", 2), at(RICH, "\"hello world\"", 5), ""), true },
-	{ "replace inside a short string", RICH, splice(RICH, at(RICH, "\"hello world\"", 2), at(RICH, "\"hello world\"", 6), "bye"), true },
-	{ "insert inside a long string", RICH, insert(RICH, at(RICH, "line one", 5), "zero "), true },
-	{ "delete the newline in a long string", RICH, splice(RICH, at(RICH, "line one", 4), at(RICH, "line one", 4), ""), true },
-	{ "insert inside a line comment before the second statement", RICH, insert(RICH, at(RICH, "a line comment", 3), "!!"), false },
-	{ "insert inside a long comment", RICH, insert(RICH, at(RICH, "a long", 2), "very "), true },
-	{ "edit after a call an open list reported on", OPEN_CALL, OPEN_CALL .. "local z = 1\n", true },
-	{ "edit after an open list's problem in a definition file", OPEN_CALL_DEFINITION,
+	edit("insert inside a short string", RICH, insert(RICH, at(RICH, "\"hello world\"", 3), "XY"), true),
+	edit("delete inside a short string", RICH, splice(RICH, at(RICH, "\"hello world\"", 2), at(RICH, "\"hello world\"", 5), ""), true),
+	edit("replace inside a short string", RICH, splice(RICH, at(RICH, "\"hello world\"", 2), at(RICH, "\"hello world\"", 6), "bye"), true),
+	edit("insert inside a long string", RICH, insert(RICH, at(RICH, "line one", 5), "zero "), true),
+	edit("delete the newline in a long string", RICH, splice(RICH, at(RICH, "line one", 4), at(RICH, "line one", 4), ""), true),
+	edit("insert inside a line comment before the second statement", RICH, insert(RICH, at(RICH, "a line comment", 3), "!!"), false),
+	edit("insert inside a long comment", RICH, insert(RICH, at(RICH, "a long", 2), "very "), true),
+	edit("edit after a call an open list reported on", OPEN_CALL, OPEN_CALL .. "local z = 1\n", true),
+	edit("edit after an open list's problem in a definition file", OPEN_CALL_DEFINITION,
 		splice(OPEN_CALL_DEFINITION, at(OPEN_CALL_DEFINITION, "z = 2", 5),
-			at(OPEN_CALL_DEFINITION, "z = 2", 5), "22"), true },
-	{ "edit inside a function body", RICH, insert(RICH, at(RICH, "return setmetatable", 3), "\n\t"), true },
-	{ "delete inside a function body", RICH, splice(RICH, at(RICH, "setmetatable", 4), at(RICH, "setmetatable", 9), ""), true },
-	{ "insert inside an annotation", RICH, insert(RICH, at(RICH, "---@param values", 8), "x"), true },
-	{ "insert at top level between statements", RICH, insert(RICH, at(RICH, "local s ="), "local extra = 1\n"), true },
-	{ "insert before the first statement", RICH, insert(RICH, 1, "-- header\n"), false },
-	{ "insert at the first byte", RICH, insert(RICH, 1, "x"), false },
-	{ "append at the end of the file", RICH, RICH .. "local last = true\n", true },
-	{ "delete the file's tail", RICH, RICH:sub(1, at(RICH, "if n > 3") - 1), true },
-	{ "replace across a statement boundary", RICH, splice(RICH, at(RICH, "local s =") - 1, at(RICH, "local n =") + 3, "-- cut\n"), true },
-	{ "edit a table literal", RICH, splice(RICH, at(RICH, "nested ="), at(RICH, "nested =") + 5, "racy"), true },
-	{ "edit a nested loop", RICH, insert(RICH, at(RICH, "sum += values[i]", 5), "0 + "), true },
-	{ "edit the last statement", RICH, insert(RICH, at(RICH, "return Vec", 8), "0, "), true },
-	{ "insert a trailing comma before the next statement", SMALL, insert(SMALL, at(SMALL, "local b =") - 1, ","), false },
-	{ "insert an operator before the next statement", SMALL, insert(SMALL, at(SMALL, "local b =") - 1, " + 9"), false },
-	{ "edit after a malformed declaration", BROKEN, insert(BROKEN, at(BROKEN, "local c") + 2, " -- x"), true },
-	{ "edit after a malformed statement in a prefix", BROKEN, insert(BROKEN, at(BROKEN, "return a", 4), "0, "), true },
-	{ "edit a definition file after its typed signature", DEFINITION, insert(DEFINITION, at(DEFINITION, "return x", 3), "2, "), true },
-	{ "edit after an unfinished short string", UNFINISHED_SHORT, splice(UNFINISHED_SHORT, at(UNFINISHED_SHORT, "next = 1", 7), at(UNFINISHED_SHORT, "next = 1", 7), "22"), true },
-	{ "edit inside an unfinished long bracket", UNFINISHED_LONG, splice(UNFINISHED_LONG, at(UNFINISHED_LONG, "next = 1", 7), at(UNFINISHED_LONG, "next = 1", 7), "22"), false },
-	{ "edit a CRLF source", CRLF, splice(CRLF, at(CRLF, "b = 2", 4), at(CRLF, "b = 2", 4), "22"), true },
-	{ "edit a comment-only source", "-- only\n-- comments\n", "-- only\n-- comments!\n", false },
-	{ "edit an empty file", "", "local x = 1\n", false },
+			at(OPEN_CALL_DEFINITION, "z = 2", 5), "22"), true),
+	edit("edit inside a function body", RICH, insert(RICH, at(RICH, "return setmetatable", 3), "\n\t"), true),
+	edit("delete inside a function body", RICH, splice(RICH, at(RICH, "setmetatable", 4), at(RICH, "setmetatable", 9), ""), true),
+	edit("insert inside an annotation", RICH, insert(RICH, at(RICH, "---@param values", 8), "x"), true),
+	edit("insert at top level between statements", RICH, insert(RICH, at(RICH, "local s ="), "local extra = 1\n"), true),
+	edit("insert before the first statement", RICH, insert(RICH, 1, "-- header\n"), false),
+	edit("insert at the first byte", RICH, insert(RICH, 1, "x"), false),
+	edit("append at the end of the file", RICH, RICH .. "local last = true\n", true),
+	edit("delete the file's tail", RICH, RICH:sub(1, at(RICH, "if n > 3") - 1), true),
+	edit("replace across a statement boundary", RICH, splice(RICH, at(RICH, "local s =") - 1, at(RICH, "local n =") + 3, "-- cut\n"), true),
+	edit("edit a table literal", RICH, splice(RICH, at(RICH, "nested ="), at(RICH, "nested =") + 5, "racy"), true),
+	edit("edit a nested loop", RICH, insert(RICH, at(RICH, "sum += values[i]", 5), "0 + "), true),
+	edit("edit the last statement", RICH, insert(RICH, at(RICH, "return Vec", 8), "0, "), true),
+	edit("insert a trailing comma before the next statement", SMALL, insert(SMALL, at(SMALL, "local b =") - 1, ","), false),
+	edit("insert an operator before the next statement", SMALL, insert(SMALL, at(SMALL, "local b =") - 1, " + 9"), false),
+	edit("edit after a malformed declaration", BROKEN, insert(BROKEN, at(BROKEN, "local c") + 2, " -- x"), true),
+	edit("edit after a malformed statement in a prefix", BROKEN, insert(BROKEN, at(BROKEN, "return a", 4), "0, "), true),
+	edit("edit a definition file after its typed signature", DEFINITION, insert(DEFINITION, at(DEFINITION, "return x", 3), "2, "), true),
+	edit("edit after an unfinished short string", UNFINISHED_SHORT, splice(UNFINISHED_SHORT, at(UNFINISHED_SHORT, "next = 1", 7), at(UNFINISHED_SHORT, "next = 1", 7), "22"), true),
+	edit("edit inside an unfinished long bracket", UNFINISHED_LONG, splice(UNFINISHED_LONG, at(UNFINISHED_LONG, "next = 1", 7), at(UNFINISHED_LONG, "next = 1", 7), "22"), false),
+	edit("edit a CRLF source", CRLF, splice(CRLF, at(CRLF, "b = 2", 4), at(CRLF, "b = 2", 4), "22"), true),
+	edit("edit a comment-only source", "-- only\n-- comments\n", "-- only\n-- comments!\n", false),
+	edit("edit an empty file", "", "local x = 1\n", false),
 	-- A dense source whose tail is deleted: the kept tokens outnumber what the new length would
 	-- estimate, which used to copy past the scan arena.
-	{ "delete the tail of a dense source", string.rep("a=1;", 100) .. "b=2\n",
-		(string.rep("a=1;", 100) .. "b=2\n"):sub(1, 200), true },
+	edit("delete the tail of a dense source", string.rep("a=1;", 100) .. "b=2\n",
+		(string.rep("a=1;", 100) .. "b=2\n"):sub(1, 200), true),
 	-- An edit whose cascade of scanner findings shrinks the room the previous parser problems had.
-	{ "delete a byte that spills a string across many findings", CAPPED, CAPPED_EDITED, true },
+	edit("delete a byte that spills a string across many findings", CAPPED, CAPPED_EDITED, true),
 }
 
 test.it("resumes every edit at the same tree a full parse builds", function()
-	for _, case in ipairs(EDITS) do
-		local label, oldText, newText, expectResume = case[1], case[2], case[3], case[4]
-		---@cast label string
-		---@cast oldText string
-		---@cast newText string
-		---@cast expectResume boolean
-		checkEdit(label, oldText, newText, expectResume)
+	for _, held in ipairs(EDITS) do
+		checkEdit(held.label, held.oldText, held.newText, held.expectResume)
 	end
 end)
 
 --- A small deterministic generator: the same seed gives the same edits every run.
 ---@param seed integer
----@return fun(limit: integer): integer
 local function generator(seed)
 	local state = seed
 	return function(limit)
@@ -457,16 +828,30 @@ test.it("resumes seeded edits at the same tree a full parse builds", function()
 	end
 end)
 
+test.it("keeps the previous tree valid across a resumed parse", function()
+	local previous = Parser.new(RICH):parse()
+	local before = flatten(snapshot(previous))
+	local cut = at(RICH, "local n =")
+	local resume = Parser.resumeAt(previous, cut + 1)
+	test.truthy(resume, "a later statement resumes")
+	local edited = insert(RICH, cut + 1, "x")
+	local resumed = Parser.new(edited, resume):parse()
+	test.truthy(resumed.resumeStats.nodes > 0, "the resumed parse kept a prefix")
+	-- The kept prefix was copied, so the old tree still describes the old text: the same nodes,
+	-- spans, fields and token texts it had before the new parse existed.
+	test.equal(flatten(snapshot(previous)), before, "the previous tree did not change")
+end)
+
 test.it("falls back to a full parse at the first statement", function()
 	local parsed = Parser.new(RICH):parse()
-	local firstStatement = parsed.nodes[parsed.topLevel[1]]
+	local firstStatement = parsed:node(parsed:topLevelAt(1))
 	-- Nothing precedes the first statement, so no offset in it can keep anything.
-	for offset = 1, firstStatement.stop do
+	for offset = 1, firstStatement:stop() do
 		test.equal(Parser.resumeAt(parsed, offset), nil,
 			"no complete statement precedes byte " .. offset)
 	end
 	-- The first statement is kept once the change is inside the second.
-	local secondStart = parsed.nodes[parsed.topLevel[2]].start
+	local secondStart = parsed:start(parsed:topLevelAt(2))
 	test.truthy(Parser.resumeAt(parsed, secondStart + 1), "the first statement is kept")
 end)
 
@@ -494,14 +879,16 @@ test.it("keeps the tokens before the cut from the previous scan", function()
 	test.truthy(resume, "a later statement can resume")
 	local resumed = Parser.new(insert(RICH, cut + 1, "x"), resume):parse()
 	local lexer = require("lye-lexer")
-	local tokens = lexer.resume(insert(RICH, cut + 1, "x"), resume.from, previous.tokens)
-	test.equal(tokens.count, resumed.tokens.count, "the resumed scan is what the parser read")
-	for index = 1, resume.tokenIndex - 1 do
-		local before, after = previous.tokens.arena[index], tokens.arena[index]
+	local tokens = assert(lexer.resume(insert(RICH, cut + 1, "x"), resume.from, previous.tokens))
+	local resumedTokens = assert(resumed.tokens)
+	local previousTokens = assert(previous.tokens)
+	test.equal(tokens.count, resumedTokens.count, "the resumed scan is what the parser read")
+	for index = 1, assert(resume).tokenIndex - 1 do
+		local before, after = assert(previousTokens.arena[index]), assert(tokens.arena[index])
 		test.equal(after.kind, before.kind, "token " .. index .. " kind")
 		test.equal(after.start, before.start, "token " .. index .. " start")
 		test.equal(after.stop, before.stop, "token " .. index .. " stop")
-		test.equal(tokens.texts[index], previous.tokens.texts[index], "token " .. index .. " text")
+		test.equal(tokens.texts[index], previousTokens.texts[index], "token " .. index .. " text")
 	end
 end)
 
@@ -597,9 +984,10 @@ local function benchmarkFixture()
 end
 
 test.it("resumes a large file repeatedly and reports the reuse", function()
-	local source = assert(benchmarkFixture(), "the benchmark fixture is readable")
+	local source = benchmarkFixture()
+	assert(source, "the benchmark fixture is readable")
 	local first = Parser.new(source):parse()
-	test.truthy(#first.nodes > 3000, "the fixture should be the large one")
+	test.truthy(first:nodeCount() > 3000, "the fixture should be the large one")
 
 	-- Edit near the end: a comment inserted at a line break after the last complete statement.
 	local cut = source:find("\n", #source - 60, true) or #source
@@ -610,11 +998,11 @@ test.it("resumes a large file repeatedly and reports the reuse", function()
 	local fresh = Parser.new(edited):parse()
 	checkInvariants(resumed, edited, "fixture")
 	test.equal(flatten(snapshot(resumed)), flatten(snapshot(fresh)), "the large resumed parse is fresh-equivalent")
-	test.truthy(resumed.resumeStats.nodes > #fresh.nodes / 2, "most of the file is kept")
+	test.truthy(resumed.resumeStats.nodes > fresh:nodeCount() / 2, "most of the file is kept")
 	test.truthy(resumed.resumeStats.tokens > fresh.tokens.count / 2, "most of the scan is kept")
 	print(string.format(
 		"resume fixture: nodes kept %d/%d, tokens kept %d/%d",
-		resumed.resumeStats.nodes, #fresh.nodes, resumed.resumeStats.tokens, fresh.tokens.count))
+		resumed.resumeStats.nodes, fresh:nodeCount(), resumed.resumeStats.tokens, fresh.tokens.count))
 
 	-- A later edit, resuming from the parse that was itself resumed: the chain is stable.
 	local secondEdit = edited .. "\n-- later edit\n"
@@ -626,7 +1014,75 @@ test.it("resumes a large file repeatedly and reports the reuse", function()
 	test.truthy(second.resumeStats.nodes > 0, "the second resume keeps nodes")
 	print(string.format(
 		"resume fixture later edit: nodes kept %d/%d, tokens kept %d/%d",
-		second.resumeStats.nodes, #secondFresh.nodes, second.resumeStats.tokens, secondFresh.tokens.count))
+		second.resumeStats.nodes, secondFresh:nodeCount(), second.resumeStats.tokens, secondFresh.tokens.count))
+end)
+
+--- A resume must start from the prefix's pools, not from every slice the previous parse ever
+--- allocated. The text after the cut is re-read and appends its slices again, so copying the
+--- whole old pool adds the suffix's slices on every edit and never forgets them; after enough
+--- typing the pool is far larger than the file's own parse. The same holds for the record
+--- arrays a suffix fills (`spans`, `elseIfs`, `fields`, map entries) and its interned strings,
+--- so each is compared too.
+test.it("a repeated resume keeps the pools of the text it keeps", function()
+	local lines = {}
+	for index = 1, 200 do
+		local step = index % 6
+		if step == 0 then
+			lines[index] = string.format("local value%d = { left = %d, right = %d }", index, index, index)
+		elseif step == 1 then
+			lines[index] = string.format(
+				"if value%d then local a%d = %d elseif value%d > 0 then local b%d = %d else local c%d = %d end",
+				index, index, index, index, index, index, index, index)
+		elseif step == 2 then
+			lines[index] = string.format("for i = 1, %d do local total%d = i + %d end", index, index, index)
+		elseif step == 3 then
+			lines[index] = string.format("local f%d = function(x) return x * %d end", index, index)
+		elseif step == 4 then
+			lines[index] = string.format("local value%d = compute(%d, %d, %d)", index, index, index, index)
+		else
+			lines[index] = string.format("local value%d = %d + compute(%d, %d)", index, index, index, index)
+		end
+	end
+	-- The statement the edit lands in sits in the middle, so half the file is re-read each time
+	-- and the re-read suffix contributes a large pool to every edit.
+	lines[100] = "local middle = makeTable(1, 2, 3, 4, 5)"
+	lines[101] = "local after = middle.field"
+	local base = table.concat(lines, "\n") .. "\n"
+	local anchor = base:find("local middle", 1, true)
+	test.truthy(anchor, "the middle statement is in the fixture")
+	-- Inside the statement, after `local `: a space there keeps the statement valid and the
+	-- resume point is the statement's own start, so everything below it is re-read.
+	local cut = anchor + #"local "
+
+	local text = base
+	local previous = Parser.new(text):parse()
+	for _ = 1, 50 do
+		local inserted = text:sub(1, cut - 1) .. " " .. text:sub(cut)
+		local resume = Parser.resumeAt(previous, cut)
+		test.truthy(resume, "an edit in the middle resumes")
+		previous = Parser.new(inserted, resume):parse()
+		text = inserted
+
+		resume = Parser.resumeAt(previous, cut)
+		test.truthy(resume, "deleting the edit resumes")
+		previous = Parser.new(text:sub(1, cut - 1) .. text:sub(cut + 1), resume):parse()
+		text = text:sub(1, cut - 1) .. text:sub(cut + 1)
+	end
+	test.equal(text, base, "the edits cancel out")
+	local fresh = Parser.new(base):parse()
+	local near = function(label, kept, expected)
+		local tolerance = expected * 0.1
+		print(string.format("resume pools: %s kept %d fresh %d", label, kept, expected))
+		test.truthy(math.abs(kept - expected) <= tolerance,
+			string.format("%s: a resumed parse kept %d, a fresh parse has %d", label, kept, expected))
+	end
+	near("ids", previous.idCount, fresh.idCount)
+	near("slices", previous.sliceCount, fresh.sliceCount)
+	near("spans", previous.spanCount, fresh.spanCount)
+	near("else ifs", previous.elseIfTotal, fresh.elseIfTotal)
+	near("fields", previous.fieldTotal, fresh.fieldTotal)
+	near("map entries", previous.mapTotal, fresh.mapTotal)
+	near("strings", previous.stringCount, fresh.stringCount)
 end)
 
 return true

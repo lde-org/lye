@@ -22,7 +22,7 @@ local memo = {}
 local NONE = {}
 
 ---@class lye.analyzer.MemoSlot
----@field texts table<string, lye.doc.Type|false> the texts it already answered, `false` for one nothing stands for
+---@field texts table<string, lye.Type|false> the texts it already answered, `false` for one nothing stands for
 ---@field counters table<string, number>? where its hit and miss counts go
 
 --- Per-resolver state: the texts it already answered, and where its counters go. The resolver is
@@ -31,7 +31,6 @@ local NONE = {}
 local slots = setmetatable({}, { __mode = "k" })
 
 ---@param resolve function
----@return lye.analyzer.MemoSlot
 local function slotOf(resolve)
 	local slot = slots[resolve]
 	if not slot then
@@ -46,7 +45,7 @@ end
 --- then built — and each read of a compound text was a tree of fresh tables.
 ---@param text string?
 ---@param resolve function?
----@return lye.doc.Type?
+---@return lye.Type?
 function memo.parse(text, resolve)
 	if text == nil or resolve == nil then return types.parse(text, resolve) end
 	local slot = slotOf(resolve)

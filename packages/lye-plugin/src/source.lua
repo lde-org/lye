@@ -42,7 +42,6 @@ Map.__index = Map
 --- The index of the last edit that starts at or before an offset of the original.
 ---@param self lye.plugin.Map
 ---@param offset integer
----@return integer? index
 local function editAt(self, offset)
 	local edits = self.edits
 	local low, high = 1, #edits
@@ -56,6 +55,7 @@ local function editAt(self, offset)
 			high = mid - 1
 		end
 	end
+	if not found then return nil end
 	return found
 end
 
@@ -88,7 +88,6 @@ end
 --- which is the one an offset in untouched material is shifted by.
 ---@param self lye.plugin.Map
 ---@param offset integer
----@return integer? index
 local function editBefore(self, offset)
 	local edits, starts = self.edits, self.starts
 	local low, high = 1, #edits
@@ -102,6 +101,7 @@ local function editBefore(self, offset)
 			high = mid - 1
 		end
 	end
+	if not found then return nil end
 	return found
 end
 

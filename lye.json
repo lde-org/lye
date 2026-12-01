@@ -8,9 +8,5 @@
     "editors/neovim/lua/?.lua",
     "editors/neovim/lua/?/init.lua"
   ],
-  "diagnostics": {
-    "severity": {
-      "redundant-return": "off"
-    }
-  }
+  "strict": true
 }

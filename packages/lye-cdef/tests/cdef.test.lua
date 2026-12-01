@@ -19,7 +19,6 @@ end
 ---@param namespace lye.cdef.Namespace
 ---@param type string
 ---@param field string
----@return string?
 local function memberType(namespace, type, field)
 	local found = cdef.resolve(namespace, type)
 	---@type { name: string, type: lye.cdef.Type, bits: integer? }[]

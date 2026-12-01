@@ -16,11 +16,11 @@
 
 ---@class lye.ReturnsClasses
 ---@field read fun(file: lye.doc.File): lye.doc.Namespace
----@field resolver fun(namespace: lye.doc.Namespace): fun(name: string): lye.doc.Type?
+---@field resolver fun(namespace: lye.doc.Namespace): fun(name: string): lye.Type?
 
 ---@class lye.ReturnsAnalyzer
 ---@field prelude fun(sources: table<string, string>): lye.analyzer.Prelude
----@field analyze fun(source: string, prepared?: lye.analyzer.Prelude, elsewhere?: table<string, boolean|lye.doc.Type>?): lye.analyzer.Result
+---@field analyze fun(source: string, prepared?: lye.analyzer.Prelude, elsewhere?: table<string, boolean|lye.Type>?): lye.analyzer.Result
 
 local analyzer = require("lye-analyzer") --[[@as lye.ReturnsAnalyzer]]
 local doc = require("lye-doc") --[[@as lye.ReturnsDoc]]
@@ -38,8 +38,8 @@ local roots = {
 
 local paths = {}
 for _, root in ipairs(roots) do
-	local pipe = io.popen(string.format(
-		"find %q -name '*.lua' -not -path '*/target/*' -not -path '*/src/meta/*' 2>/dev/null", root))
+	local pipe = assert(io.popen(string.format(
+		"find %q -name '*.lua' -not -path '*/target/*' -not -path '*/src/meta/*' 2>/dev/null", root)))
 	for line in pipe:lines() do
 		---@cast line string
 		paths[#paths + 1] = line
@@ -77,7 +77,6 @@ for _, path in ipairs(paths) do
 	local names = analyzer.analyze(source, PRELUDE, foreign)
 	--- The errors a source has: everything but the hints this file is about.
 	---@param text string
-	---@return integer
 	local function errorsIn(text)
 		local found = 0
 		for _, entry in ipairs(analyzer.analyze(text, PRELUDE, foreign).diagnostics) do

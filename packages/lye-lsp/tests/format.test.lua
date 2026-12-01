@@ -14,15 +14,13 @@ local MAIN = PACKAGE_DIR .. "/src/main.lua"
 local FILE = "/tmp/lye-format-test.lua"
 
 ---@param source string
----@param settings table?
----@return string
+---@param settings table<string, string|number>?
 local function format(source, settings)
 	local parsed = Parser.new(source):parse()
 	return formatter.text(source, parsed, settings)
 end
 
 ---@param command string
----@return string
 local function run(command)
 	local pipe = assert(io.popen(command))
 	local output = pipe:read("*a") or ""

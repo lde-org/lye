@@ -24,6 +24,7 @@ local timing = {}
 --- counts processor time and would call a scan that waited on `find` free. `clock_gettime` is not on
 --- every system this ships to, and where it is missing the fallback is still monotonic enough for a
 --- duration that spans one message.
+---@type fun(): number
 local now
 do
 	local isOk = pcall(ffi.cdef, [[

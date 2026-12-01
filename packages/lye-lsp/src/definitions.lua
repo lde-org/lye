@@ -6,6 +6,7 @@
 ]]
 
 local Parser = require("lye-parser")
+local AST_KIND = require("lye-parser.ast").KIND
 local doc = require("lye-doc")
 local fs = require("fs")
 local cache = require("lye-lsp.cache")
@@ -44,9 +45,14 @@ function definitions.prepare(sources)
 	local dir = cacheDir()
 	local index = { types = {}, names = {}, fields = {}, text = {}, lines = {}, modules = {} }
 
-	for name, text in pairs(sources) do
-		---@cast name string
-		---@cast text string
+	-- A name two files declare goes to the first one read, so the files are read in one order:
+	-- `pairs` would make a jump land in a different file from one process to the next.
+	---@type string[]
+	local order = {}
+	for name in pairs(sources) do order[#order + 1] = name end
+	table.sort(order)
+	for _, name in ipairs(order) do
+		local text = sources[name]
 		local path = dir .. "/" .. name .. ".lua"
 		-- Beside the entries and written the same way: a session that already has this text writes
 		-- nothing, and one that has to write cannot be read half way through.
@@ -82,17 +88,18 @@ function definitions.prepare(sources)
 		-- return one are the sixteen names `require` accepts — `ffi`, `jit`, `jit.util`,
 		-- `string.buffer`, `table.new` and the rest — and `basic` and `builtin`, which only
 		-- declare globals, are the two it refuses.
-		for _, child in ipairs(parsed.nodes[parsed.root].children or {}) do
-			if parsed.nodes[child].kind == "return" then
+		for at = 1, parsed:topLevelCount() do
+			if parsed:kind(parsed:topLevelAt(at)) == AST_KIND.returnStmt then
 				index.modules[name] = { uri = uri, path = path }
 				break
 			end
 		end
-		for _, declaration in ipairs(parsed.declarations) do
-			---@cast declaration lye.parser.Declaration
-			if not index.names[declaration.name] then
-				index.names[declaration.name] = {
-					uri = uri, start = declaration.start, stop = declaration.stop,
+		for at = 1, parsed:declarationCount() do
+			local declaration = parsed:declarationAt(at)
+			local declaredName = declaration:name()
+			if declaredName and not index.names[declaredName] then
+				index.names[declaredName] = {
+					uri = uri, start = declaration:start(), stop = declaration:stop(),
 				}
 			end
 		end

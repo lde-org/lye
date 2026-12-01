@@ -106,6 +106,32 @@ if [ "$ensure_mingw" = 1 ]; then
 	lde --ensure-mingw
 fi
 
+# A binary with no `lde_preload` export never starts the threading runtime: the lde that linked it
+# did not write the sea export, so the result looks fine until a thread is used. Only ELF targets
+# can be asked with `nm -D`, and a cross-compiled Windows, macOS or Android binary is not this
+# script's to inspect.
+check_preload() {
+	case "${target:-host}" in
+		windows-* | macos-* | android-*) return 0 ;;
+	esac
+	if [ -z "$target" ]; then
+		case "$(uname -s)" in
+			Linux | FreeBSD) ;;
+			*) return 0 ;;
+		esac
+	fi
+	if ! command -v nm >/dev/null 2>&1; then
+		echo "compile.sh: nm is not on PATH, so the build cannot be checked for lde_preload" >&2
+		return 1
+	fi
+	if ! nm -D "$1" 2>/dev/null | grep -q ' lde_preload$'; then
+		echo "compile.sh: the built binary does not export lde_preload, so it has no threading" >&2
+		echo "compile.sh: runtime. The lde at $(command -v lde) must include the sea export fix;" >&2
+		echo "compile.sh: install that build of lde and compile again." >&2
+		return 1
+	fi
+}
+
 (
 	# lde does not treat a Windows drive path as absolute: it prepends its
 	# working directory to both -C and --outfile. Work from the snapshot with
@@ -117,4 +143,7 @@ fi
 	lde "$@"
 )
 
+# The check runs before the move: a binary that failed it is thrown away with the snapshot rather
+# than left where a caller would run it.
+check_preload "$tmp/lye-lsp" || exit 1
 mv "$tmp/lye-lsp" "$outfile"

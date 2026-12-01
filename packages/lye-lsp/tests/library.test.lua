@@ -14,7 +14,8 @@ local report = require("lye-lsp.report")
 local sourcePath = assert(debug.getinfo(1, "S").source):sub(2)
 local TESTS_DIR = assert(sourcePath:match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local INPUT = PACKAGE_DIR .. "/target/library-input.lua"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local INPUT = SCRATCH .. "/library-input.lua"
 
 ---@param source string
 local function writeInput(source)

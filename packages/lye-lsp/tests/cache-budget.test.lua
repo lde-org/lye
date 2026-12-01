@@ -11,48 +11,65 @@
 local test = require("lde-test")
 local analyzer = require("lye-analyzer")
 local AnalysisCache = require("lye-lsp.analysis_cache")
+local position = require("lye-framework.position")
+local source = require("lye-plugin.source")
 
---- What a document with `text` looks like to the cache when it is not lowered.
+--- What a document with `text` looks like to the cache when it is not lowered: a real view, whose
+--- map moves nothing because no plugin wrote any edit.
 ---@param text string
----@return table
+---@return lye.View
 local function view(text)
-	return { text = text, map = { isEmpty = function() return true end } }
-end
-
---- A result shaped like the analyzer's, with the fields the cache reads: a parser result with its
---- source, its node arena and its token count, and a doc file for the annotations.
----@param text string
----@param nodeCount integer
----@param tokenCount integer
----@return table
-local function resultOf(text, nodeCount, tokenCount)
-	local nodes = {}
-	for index = 1, nodeCount do nodes[index] = {} end
 	return {
-		parser = { source = text, nodes = nodes, tokens = { count = tokenCount } },
-		doc = { annotations = {} },
-		diagnostics = {},
+		source = text,
+		sourceIndex = position.buildLineIndex(text),
+		text = text,
+		index = position.buildLineIndex(text),
+		map = source.lower(text, {}),
+		specs = {},
 	}
 end
 
----@param value any
-local function canonical(value)
-	local kind = type(value)
-	if kind == "table" then
-		if #value > 0 then
-			local parts = {}
-			for index = 1, #value do parts[index] = canonical(value[index]) end
-			return "[" .. table.concat(parts, ",") .. "]"
-		end
-		local keys = {}
-		for key in pairs(value) do keys[#keys + 1] = key end
-		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+--- A result shaped like the analyzer's, with the fields the cache reads: a tree with its source,
+--- its node count and its token count, and a doc file for the annotations. Only those fields are
+--- read, but the cache is handed the analyzer's own type, so this test double is written as one.
+---@param text string
+---@param nodeCount integer
+---@param tokenCount integer
+local function resultOf(text, nodeCount, tokenCount)
+	return {
+		parser = {
+			source = text,
+			tokens = { count = tokenCount },
+			nodeCount = function() return nodeCount end,
+		},
+		doc = { annotations = {} },
+		diagnostics = {},
+	} --[[@as lye.analyzer.Result]]
+end
+
+local canonical
+
+---@param value table<unknown, unknown>
+local function canonicalTable(value)
+	if #value > 0 then
 		local parts = {}
-		for _, key in ipairs(keys) do
-			parts[#parts + 1] = tostring(key) .. "=" .. canonical(value[key])
-		end
-		return "{" .. table.concat(parts, ",") .. "}"
+		for index = 1, #value do parts[index] = canonical(value[index]) end
+		return "[" .. table.concat(parts, ",") .. "]"
 	end
+	local keys = {}
+	for key in pairs(value) do keys[#keys + 1] = key end
+	table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+	local parts = {}
+	for _, key in ipairs(keys) do
+		parts[#parts + 1] = tostring(key) .. "=" .. canonical(value[key])
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+
+---@param value unknown
+function canonical(value)
+	local kind = type(value)
+	if kind == "table" then return canonicalTable(value) end
 	return tostring(value)
 end
 
@@ -127,15 +144,14 @@ test.it("holds at most four analyses however small they are", function()
 	end
 end)
 
----@param source string
----@return table
-local function analyze(source)
-	return analyzer.analyze(source)
+---@param text string
+local function analyze(text)
+	return analyzer.analyze(text)
 end
 
 --- The problems an analysis reports, parser and annotation ones alike.
 ---@param names lye.analyzer.Result
----@return table[]
+---@return { message: string?, start: integer?, stop: integer? }[]
 local function diagnosticsOf(names)
 	local out = {}
 	for _, entry in ipairs(names.parser.diagnostics) do

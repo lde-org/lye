@@ -5,9 +5,13 @@
 	    lde run -C packages/lye-lsp tools/bench.lua <file.lua> ...
 ]]
 
-local analyzer = require("lye-analyzer") --[[@as table]]
-local prelude = analyzer.prelude --[[@as fun(sources: table<string, string>): lye.analyzer.Prelude]]
-local analyze = analyzer.analyze --[[@as fun(source: string, prepared: lye.analyzer.Prelude?): lye.analyzer.Result]]
+---@class lye.BenchAnalyzer
+---@field prelude fun(sources: table<string, string>): lye.analyzer.Prelude
+---@field analyze fun(source: string, prepared: lye.analyzer.Prelude?): lye.analyzer.Result
+
+local analyzer = require("lye-analyzer") --[[@as lye.BenchAnalyzer]]
+local prelude = analyzer.prelude
+local analyze = analyzer.analyze
 local PRELUDE = prelude(require("lye-defs") --[[@as table<string, string>]])
 
 ---@param path string

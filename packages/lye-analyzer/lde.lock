@@ -1,8 +1,7 @@
 {
 	"dependencies": {
 		"lde-test": {
-			"commit": "a479bc62a66c567d90087225aa5035ca2b29ceb8",
-			"git": "https://github.com/lde-org/lde"
+			"path": "../../../lde/packages/lde-test"
 		},
 		"lye-cdef": {
 			"path": "../lye-cdef"
@@ -24,6 +23,6 @@
 			"git": "https://github.com/lde-org/rapidhash.git"
 		}
 	},
-	"manifestHash": "8cd77fed8fc17ad1",
+	"manifestHash": "3dfd04637097b046",
 	"version": "1"
 }

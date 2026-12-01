@@ -14,6 +14,7 @@ local fs = require("fs")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
 
 local URI = "file:///tmp/lye-incremental.lua"
@@ -25,6 +26,7 @@ local RUN = 0
 -- A tag no other test process shares: two acceptance runs of this file must not write the same
 -- input, stderr or cache files, or one session reads another one's bytes. The process id is what
 -- makes it unique: `math.random` is seeded identically in two copies started in the same second.
+---@type string
 local RUN_TAG
 do
 	local ok, value = pcall(function()
@@ -41,16 +43,55 @@ end
 -- two copies of this file can run at once; where `flock` is absent the command runs unlocked.
 local LOCK
 if os.execute("command -v flock >/dev/null 2>&1") == 0 then
-	LOCK = "flock " .. string.format("%q", PACKAGE_DIR .. "/target/.session-lock")
+	LOCK = "flock " .. string.format("%q", SCRATCH .. "/.session-lock")
 end
 
----@param value any
+--- A message on the wire, as this file reads it: a request carries its `params`, an answer carries
+--- its `result`, and the notification carries the `params` alone. The shape is the protocol's.
+---@class lye.test.IncrementalFrame
+---@field jsonrpc string
+---@field id integer?
+---@field method string?
+---@field result lye.test.IncrementalResult?
+---@field params lye.test.IncrementalParams?
+
+--- What an answer carries that a test reads: the five numbers per token of a semantic-token
+--- answer. A hover's answer is read as text, so it needs no field here.
+---@class lye.test.IncrementalResult
+---@field data integer[]?
+
+--- The fields of a `params` this file asks about: a diagnostics publication names its document,
+--- its version and the problems, and a change names its edits.
+---@class lye.test.IncrementalParams
+---@field diagnostics lye.test.IncrementalDiagnostic[]?
+---@field uri string?
+---@field version integer?
+---@field contentChanges lye.test.IncrementalChange[]?
+
+---@class lye.test.IncrementalDiagnostic
+---@field message string
+---@field range lye.test.IncrementalRange
+
+---@class lye.test.IncrementalPosition
+---@field line integer
+---@field character integer
+
+---@class lye.test.IncrementalRange
+---@field start lye.test.IncrementalPosition
+---@field ["end"] lye.test.IncrementalPosition
+
+--- One edit in a `didChange` notification.
+---@class lye.test.IncrementalChange
+---@field range lye.test.IncrementalRange?
+---@field text string
+
+---@param value unknown
 local function frame(value)
 	local body = json.encode(value)
 	return "Content-Length: " .. #body .. "\r\n\r\n" .. body
 end
 
----@return table
+---@return lye.test.IncrementalFrame
 local function initialize()
 	return {
 		jsonrpc = "2.0", id = 1, method = "initialize",
@@ -58,16 +99,16 @@ local function initialize()
 	}
 end
 
----@param frames table[]
+---@param frames lye.test.IncrementalFrame[]
 ---@param id integer
----@return any
 local function response(frames, id)
 	for _, message in ipairs(frames) do
 		if message.id == id then return message.result end
 	end
 end
 
----@return table[]
+---@param output string
+---@return lye.test.IncrementalFrame[]
 local function parseFrames(output)
 	local frames, at = {}, 1
 	while true do
@@ -81,18 +122,18 @@ local function parseFrames(output)
 	return frames
 end
 
----@param messages table[]
+---@param messages lye.test.IncrementalFrame[]
 ---@param options { incremental: boolean?, timing: boolean? }?
----@return table[] frames
+---@return lye.test.IncrementalFrame[] frames
 ---@return integer exitCode
 ---@return string stderr
 local function run(messages, options)
 	options = options or {}
 	RUN = RUN + 1
-	local input = PACKAGE_DIR .. "/target/incremental-input-" .. RUN_TAG .. "-" .. RUN .. ".bin"
-	local stderrPath = PACKAGE_DIR .. "/target/incremental-stderr-" .. RUN_TAG .. "-" .. RUN .. ".txt"
-	local cacheDir = PACKAGE_DIR .. "/target/incremental-cache-" .. RUN_TAG .. "-" .. RUN
-	os.execute("rm -rf " .. string.format("%q", cacheDir))
+	local input = SCRATCH .. "/incremental-input-" .. RUN_TAG .. "-" .. RUN .. ".bin"
+	local stderrPath = SCRATCH .. "/incremental-stderr-" .. RUN_TAG .. "-" .. RUN .. ".txt"
+	local cacheDir = SCRATCH .. "/incremental-cache-" .. RUN_TAG .. "-" .. RUN
+	fs.rmdir(cacheDir)
 
 	local handle = assert(io.open(input, "wb"))
 	handle:write(frame(initialize()))
@@ -118,50 +159,57 @@ local function run(messages, options)
 	output = output:gsub("EXIT:%d+%s*$", "")
 	local frames = parseFrames(output)
 	local stderr = fs.read(stderrPath) or ""
-	os.execute("rm -rf " .. string.format("%q", cacheDir) .. " "
-		.. string.format("%q", input) .. " " .. string.format("%q", stderrPath))
+	fs.rmdir(cacheDir)
+	fs.delete(input)
+	fs.delete(stderrPath)
 	return frames, code, stderr
 end
 
 --- The last diagnostics published, which is the set for the text the session settled on.
----@param frames table[]
----@return table?
+---@param frames lye.test.IncrementalFrame[]
 local function lastDiagnostics(frames)
 	local found
 	for _, message in ipairs(frames) do
-		if message.method == "textDocument/publishDiagnostics" then found = message.params.diagnostics end
+		local params = message.params
+		if message.method == "textDocument/publishDiagnostics" and params then
+			found = params.diagnostics
+		end
 	end
 	return found
 end
 
 --- A stable rendering of a decoded answer, so two sessions are compared by what they said rather
 --- than by the order Lua happened to iterate a table in.
----@param value any
-local function canonical(value)
-	local kind = type(value)
-	if kind == "table" then
-		if #value > 0 then
-			local parts = {}
-			for index = 1, #value do parts[index] = canonical(value[index]) end
-			return "[" .. table.concat(parts, ",") .. "]"
-		end
-		local keys = {}
-		for key in pairs(value) do keys[#keys + 1] = key end
-		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+local canonical
+
+---@param value table<unknown, unknown>
+local function canonicalTable(value)
+	if #value > 0 then
 		local parts = {}
-		for _, key in ipairs(keys) do
-			parts[#parts + 1] = tostring(key) .. "=" .. canonical(value[key])
-		end
-		return "{" .. table.concat(parts, ",") .. "}"
-	elseif kind == "number" then
-		return string.format("%.17g", value)
+		for index = 1, #value do parts[index] = canonical(value[index]) end
+		return "[" .. table.concat(parts, ",") .. "]"
 	end
+	local keys = {}
+	for key in pairs(value) do keys[#keys + 1] = key end
+	table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+	local parts = {}
+	for _, key in ipairs(keys) do
+		parts[#parts + 1] = tostring(key) .. "=" .. canonical(value[key])
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+
+---@param value unknown
+function canonical(value)
+	local kind = type(value)
+	if kind == "table" then return canonicalTable(value) end
+	if kind == "number" then return string.format("%.17g", value) end
 	return tostring(value)
 end
 
 ---@param text string
 ---@param at string? the document to open, defaulting to the file these tests edit
----@return table
+---@return lye.test.IncrementalFrame
 local function didOpen(text, at)
 	return {
 		jsonrpc = "2.0", method = "textDocument/didOpen",
@@ -175,7 +223,7 @@ end
 ---@param old string
 ---@param new string
 ---@param at string? the document to change
----@return table
+---@return lye.test.IncrementalFrame
 local function replaceLine(version, line, old, new, at)
 	return {
 		jsonrpc = "2.0", method = "textDocument/didChange",
@@ -197,8 +245,8 @@ end
 --- One notification carrying several edits, which is what a formatter or a multi-cursor edit
 --- looks like on the wire.
 ---@param version integer
----@param changes table[]
----@return table
+---@param changes lye.test.IncrementalChange[]
+---@return lye.test.IncrementalFrame
 local function didChangeMany(version, changes)
 	return {
 		jsonrpc = "2.0", method = "textDocument/didChange",
@@ -210,7 +258,7 @@ end
 ---@param character integer
 ---@param at string? the document to ask about
 ---@param id integer? the request id, 10 for the single-document tests
----@return table
+---@return lye.test.IncrementalFrame
 local function hover(line, character, at, id)
 	return {
 		jsonrpc = "2.0", id = id or 10, method = "textDocument/hover",
@@ -219,7 +267,7 @@ local function hover(line, character, at, id)
 end
 
 ---@param id integer?
----@return table
+---@return lye.test.IncrementalFrame
 local function tokens(id)
 	return {
 		jsonrpc = "2.0", id = id or 11, method = "textDocument/semanticTokens/full",
@@ -227,7 +275,7 @@ local function tokens(id)
 	}
 end
 
----@param messages table[]
+---@param messages lye.test.IncrementalFrame[]
 local function endingWithShutdown(messages)
 	messages[#messages + 1] = { jsonrpc = "2.0", id = 2, method = "shutdown" }
 	messages[#messages + 1] = { jsonrpc = "2.0", method = "exit" }
@@ -255,7 +303,7 @@ local SECOND_LINE = "local third = 3"
 local SECOND_FINAL = "local third = 30"
 
 --- What the session said about the final text: its hover, its tokens and its diagnostics.
----@param frames table[]
+---@param frames lye.test.IncrementalFrame[]
 ---@return string hover
 ---@return string tokens
 ---@return string diagnostics
@@ -439,8 +487,9 @@ test.it("analyses every dirty document in one idle pass, newest first", function
 
 	local analyzed = {}
 	for _, message in ipairs(frames) do
-		if message.method == "textDocument/publishDiagnostics" and message.params.version == 2 then
-			analyzed[#analyzed + 1] = message.params.uri
+		local params = message.params
+		if message.method == "textDocument/publishDiagnostics" and params and params.version == 2 then
+			analyzed[#analyzed + 1] = params.uri
 		end
 	end
 	test.equal(#analyzed, 2, "both changed documents are analysed in the one pass")
@@ -478,9 +527,9 @@ test.it("trims on-demand analyses even when no document is dirty", function()
 	end
 	test.truthy(#marks >= 12,
 		"an idle pass with nothing dirty still enforces the budget: " .. tostring(#marks) .. " marks")
-	local last = marks[#marks]
-	test.truthy(last.analyses <= 4, "the analysis count is held while only requests arrive")
-	test.truthy(last.bytes <= 32 * 1024 * 1024, "and so is the byte budget")
+	local last = assert(marks[#marks])
+	test.truthy((last.analyses or 0) <= 4, "the analysis count is held while only requests arrive")
+	test.truthy((last.bytes or 0) <= 32 * 1024 * 1024, "and so is the byte budget")
 end)
 
 -- An analyzer diagnostic in a function no edit touches, and a later function to edit after it.

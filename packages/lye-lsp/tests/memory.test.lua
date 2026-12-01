@@ -16,10 +16,11 @@ local Lye = require("lye-lsp.language")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
-local INPUT = PACKAGE_DIR .. "/target/memory-test-input.bin"
-local STDERR = PACKAGE_DIR .. "/target/memory-test-stderr.txt"
-local CACHE = PACKAGE_DIR .. "/target/memory-test-cache"
+local INPUT = SCRATCH .. "/memory-test-input.bin"
+local STDERR = SCRATCH .. "/memory-test-stderr.txt"
+local CACHE = SCRATCH .. "/memory-test-cache"
 
 test.it("steps at 2 MiB of growth, collects fully at 8 MiB, and always on a close", function()
 	local function decide(grown, force)
@@ -68,14 +69,14 @@ test.it("reports the resident set and the heap from the running process", functi
 	test.truthy(timing.heap() <= before + 1024, "and a collection gives it back")
 end)
 
----@param value any
+---@param value unknown
 local function frame(value)
 	local body = json.encode(value)
 	return "Content-Length: " .. #body .. "\r\n\r\n" .. body
 end
 
 ---@param body string
----@return table[]
+---@return unknown[]
 local function messages(body)
 	return {
 		{ jsonrpc = "2.0", id = 1, method = "initialize", params = { capabilities = {} } },
@@ -112,7 +113,7 @@ local function messages(body)
 end
 
 test.it("writes one stable memory mark per checkpoint across a session", function()
-	os.execute("rm -rf " .. string.format("%q", CACHE))
+	fs.rmdir(CACHE)
 	local handle = assert(io.open(INPUT, "wb"))
 	for _, message in ipairs(messages(string.rep("local value = 1\n", 400))) do
 		handle:write(frame(message))
@@ -144,13 +145,20 @@ test.it("writes one stable memory mark per checkpoint across a session", functio
 	test.truthy(#marks >= 2, "idle and close each report a checkpoint: " .. stderr)
 	local collected = 0
 	for _, mark in ipairs(marks) do
-		test.truthy(mark.rss > 0, "every mark carries a resident set: " .. stderr)
-		test.truthy(mark.heap > 0, "and a heap: " .. stderr)
+		test.truthy((mark.rss or 0) > 0, "every mark carries a resident set: " .. stderr)
+		test.truthy((mark.heap or 0) > 0, "and a heap: " .. stderr)
 		if mark.collected == "1" then collected = collected + 1 end
 	end
 	-- The close itself forces a full collection (pinned by `gcDecision(0, true)` above); later
 	-- idle passes over an unchanged heap correctly report that they collected nothing.
 	test.truthy(collected >= 1, "a checkpoint in the session collected: " .. stderr)
+	-- The same checkpoint is the arena's safe point: it prints what it reclaimed instead of
+	-- letting a closed document's rows sit in the struct-of-arrays columns for the session.
+	local arenaMarks = 0
+	for line in stderr:gmatch("[^\n]+") do
+		if line:match("^lye timing: arena=") then arenaMarks = arenaMarks + 1 end
+	end
+	test.truthy(arenaMarks >= 1, "a checkpoint reclaimed arena rows: " .. stderr)
 end)
 
 return true

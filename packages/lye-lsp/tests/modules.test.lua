@@ -1,14 +1,16 @@
 --[[
 	Tests for the module cache.
 
-	Each drives `Modules` directly over a root written under `target/`, with a fake server that
-	only answers what a module lookup asks: the file a name resolves to, the open documents (none),
-	and the declarations other files would provide. The record, the persisted type hash and the
-	invalidation rule are the contract; the analysis itself is the real analyzer.
+	Each drives `Modules` directly over a root written in the scratch directory, with a fake server
+	that only answers what a module lookup asks: the file a name resolves to, the open documents
+	(none), and the declarations other files would provide. The record, the persisted type hash and
+	the invalidation rule are the contract; the analysis itself is the real analyzer.
 ]]
 
 local test = require("lde-test")
+local fs = require("fs")
 local analyzer = require("lye-analyzer")
+local platform = require("lye-analyzer.platform")
 local cache = require("lye-lsp.cache")
 local plugin = require("lye-plugin")
 local rapidhash = require("rapidhash")
@@ -16,26 +18,53 @@ local Modules = require("lye-lsp.modules")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
-local ROOT = PACKAGE_DIR .. "/target/modules-fixture"
-local CACHE = PACKAGE_DIR .. "/target/modules-cache"
+local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
+local ROOT = SCRATCH .. "/modules-fixture"
+local CACHE = SCRATCH .. "/modules-cache"
 
 ---@param path string
 ---@param content string
 local function write(path, content)
 	local dir = path:match("^(.*)/[^/]+$")
-	os.execute("mkdir -p " .. string.format("%q", dir))
+	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
 end
 
+--- The declaration lookup a fake session carries: the five methods the module cache asks of the
+--- real facade.
+---@class lye.test.ModulesDeclarations
+---@field moduleFile fun(self: lye.test.ModulesDeclarations, name: string, from: string?): string?
+---@field workspace fun(self: lye.test.ModulesDeclarations): table<string, boolean|lye.Type>
+---@field package fun(self: lye.test.ModulesDeclarations, root: string?): table<string, boolean|lye.Type>
+---@field view fun(self: lye.test.ModulesDeclarations, uri: string): table<string, boolean|lye.Type>
+---@field documentChanged fun(self: lye.test.ModulesDeclarations, uri: string): unknown
+
+--- The fake session these tests drive: the parts of `lye.Server` the module cache reads, plus the
+--- paths and view the tests inspect.
+---@class lye.test.ModulesServer
+---@field server { rootPath: string, documents: { byUri: table<string, unknown>, get: fun(uri: string): unknown }, log: fun(message: string): unknown }
+---@field declarations lye.test.ModulesDeclarations
+---@field names table<string, lye.Type>
+---@field prelude lye.analyzer.Prelude?
+---@field annotationsDigest string
+---@field packageDigests table<string, string>
+---@field view table<string, lye.Type?>
+---@field paths table<string, string>
+---@field packageRoot fun(self: lye.test.ModulesServer, uri: string): string?
+---@field plugins fun(self: lye.test.ModulesServer, uri: string?): lye.plugin.Spec[]
+---@field isDefinition fun(self: lye.test.ModulesServer, uri: string): boolean
+
 --- A fresh root and cache. The cache module remembers the first root it made, so a test that wants
 --- entries from no earlier test says where they go again.
 ---@param files table<string, string> module name -> source
----@return table lye the fake server side a lookup reads
+---@return lye.test.ModulesServer lye the fake server side a lookup reads
 local function prepare(files)
-	os.execute("rm -rf " .. string.format("%q", ROOT) .. " " .. string.format("%q", CACHE)
-		.. " && mkdir -p " .. string.format("%q", ROOT) .. " " .. string.format("%q", CACHE))
+	fs.rmdir(ROOT)
+	fs.rmdir(CACHE)
+	fs.mkdirAll(ROOT)
+	fs.mkdirAll(CACHE)
 	cache.setRoot(CACHE)
 	cache.setEnabled(true)
 	local paths = {}
@@ -81,26 +110,41 @@ end
 --- fails: a module that is a hit has to prove it did no analysis.
 ---@param fn fun(count: fun(): integer)
 local function counted(fn)
-	local real = analyzer.analyze
+	local real = assert(analyzer.analyze)
 	local analyses = 0
-	analyzer.analyze = function(...)
+	---@param source string
+	---@param prepared lye.analyzer.Prelude?
+	---@param elsewhere table<string, boolean|lye.Type>?
+	---@param modules (fun(name: string): lye.Type?)?
+	---@param resume lye.parser.Resume?
+	---@param cachedAnnotations lye.doc.File?
+	---@param isModuleOnly boolean?
+	---@param isDefinition boolean?
+	---@param plugins lye.plugin.Spec[]?
+	---@param report fun(message: string)?
+	---@param options lye.analyzer.Options?
+	local function counting(source, prepared, elsewhere, modules, resume, cachedAnnotations,
+		isModuleOnly, isDefinition, plugins, report, options)
 		analyses += 1
-		return real(...)
+		return real(source, prepared, elsewhere, modules, resume, cachedAnnotations, isModuleOnly,
+			isDefinition, plugins, report, options)
 	end
+	analyzer.analyze = counting
 	local ok, err = pcall(fn, function() return analyses end)
 	analyzer.analyze = real
 	if not ok then error(err, 0) end
 end
 
 --- The key the cache writes a module under, mirrored from `Modules:resolve`.
----@param lye table
+---@param lye lye.test.ModulesServer
 ---@param path string
 ---@param text string
 local function keyOf(lye, path, text)
 	local uri = "file://" .. path
 	local owner = lye:packageRoot(uri)
 	return cache.key("module", rapidhash.hex(text), lye.annotationsDigest or "",
-		(lye.packageDigests or {})[owner] or "", plugin.digest(lye:plugins(uri)))
+		(lye.packageDigests or {})[owner] or "", plugin.digest(lye:plugins(uri)),
+		platform.digest(nil))
 end
 
 local PONY = table.concat({
@@ -122,7 +166,7 @@ local PONYC = (PONY:gsub("Pony", "PonyC"))
 
 test.it("a module is analysed once, and a second lookup is a hit", function()
 	local lye = prepare({ pony = PONY })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	local first
 	counted(function(analyses)
 		first = modules:type("pony")
@@ -150,9 +194,9 @@ end)
 
 test.it("a persisted entry loads without analysis", function()
 	local lye = prepare({ pony = PONY })
-	Modules.new(lye):type("pony")
+	Modules.new(lye --[[@as lye.Server]]):type("pony")
 
-	local warm = Modules.new(lye)
+	local warm = Modules.new(lye --[[@as lye.Server]])
 	counted(function(analyses)
 		local held = warm:type("pony")
 		test.truthy(held, "the type comes back")
@@ -165,11 +209,11 @@ end)
 
 test.it("a body-only change keeps the exported type hash and the dependent", function()
 	local lye = prepare({ pony = PONY, dependent = DEPENDENT })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("pony")
 	modules:type("dependent")
 	local before = modules.entries[lye.paths.pony].typeHash
-	test.truthy(modules.entries[lye.paths.dependent].requires.pony, "the require is recorded")
+	test.truthy(assert(assert(modules.entries[lye.paths.dependent]).requires).pony, "the require is recorded")
 
 	write(lye.paths.pony, (PONY:gsub("local hidden = 1", "local hidden = 2")))
 	local hits = modules:stats().hits
@@ -178,13 +222,14 @@ test.it("a body-only change keeps the exported type hash and the dependent", fun
 		"the exported type is unchanged, so its identity is")
 	modules:type("dependent")
 	test.equal(modules:stats().hits, hits + 1, "the dependent is a hit, not a re-analysis")
-	test.equal(modules.entries[lye.paths.dependent].requires.pony.typeHash, before,
+	local ponyRequire = assert(assert(assert(modules.entries[lye.paths.dependent]).requires).pony)
+	test.equal(ponyRequire.typeHash, before,
 		"the dependent still names the require's type hash")
 end)
 
 test.it("an exported type change changes the hash and drops the dependent", function()
 	local lye = prepare({ pony = PONY, dependent = DEPENDENT })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("pony")
 	modules:type("dependent")
 	local before = modules.entries[lye.paths.pony].typeHash
@@ -199,7 +244,8 @@ test.it("an exported type change changes the hash and drops the dependent", func
 	test.truthy(modules.entries[lye.paths.pony].typeHash ~= before, "the identity moved")
 	modules:type("dependent")
 	test.equal(modules:stats().misses, misses + 2, "the dependent was analysed against the new type")
-	test.equal(modules.entries[lye.paths.dependent].requires.pony.typeHash,
+	local ponyRequire = assert(assert(assert(modules.entries[lye.paths.dependent]).requires).pony)
+	test.equal(ponyRequire.typeHash,
 		modules.entries[lye.paths.pony].typeHash, "and records the new identity")
 end)
 
@@ -211,20 +257,20 @@ test.it("a version mismatch or a damaged entry is a miss", function()
 
 	test.truthy(cache.save(key, { text = textKey, key = "an older run", module = false,
 		typeHash = rapidhash.hex("false") }))
-	local versioned = Modules.new(lye)
+	local versioned = Modules.new(lye --[[@as lye.Server]])
 	versioned:type("pony")
 	test.equal(versioned:stats().hits, 0, "an older version is not read")
 	test.equal(versioned:stats().misses, 1, "and the module is analysed")
 
 	test.truthy(cache.save(key, { text = textKey, key = cache.codeVersion(), module = { stale = true },
 		typeHash = "not the hash of that" }))
-	local damaged = Modules.new(lye)
+	local damaged = Modules.new(lye --[[@as lye.Server]])
 	damaged:type("pony")
 	test.equal(damaged:stats().hits, 0, "a hash that does not match is a miss")
 	test.equal(damaged:stats().misses, 1)
 
 	test.truthy(cache.save(key, { text = textKey, key = cache.codeVersion(), module = false }, known))
-	local old = Modules.new(lye)
+	local old = Modules.new(lye --[[@as lye.Server]])
 	old:type("pony")
 	test.equal(old:stats().hits, 0, "an entry from before type hashes is a miss")
 	test.equal(old:stats().misses, 1)
@@ -237,12 +283,12 @@ test.it("a recursive class keeps its identity through the persisted entry", func
 		"local Node = {}\n",
 		"return Node\n",
 	}, "") })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	local first = modules:type("node")
 	test.truthy(first, "the class is answered")
 	test.equal(modules:stats().misses, 1)
 
-	local warm = Modules.new(lye)
+	local warm = Modules.new(lye --[[@as lye.Server]])
 	counted(function(analyses)
 		local held = warm:type("node")
 		test.truthy(held, "the recursive type loads")
@@ -253,7 +299,7 @@ end)
 
 test.it("a module that returns nothing stays false, and is a hit", function()
 	local lye = prepare({ nothing = "return\n" })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	test.equal(modules:type("nothing"), nil, "the answer is nothing")
 	test.equal(modules:stats().misses, 1)
 	local record = modules.entries[lye.paths.nothing]
@@ -264,7 +310,7 @@ test.it("a module that returns nothing stays false, and is a hit", function()
 		test.equal(analyses(), 0, "the second lookup does no work")
 	end)
 
-	local warm = Modules.new(lye)
+	local warm = Modules.new(lye --[[@as lye.Server]])
 	counted(function(analyses)
 		test.equal(warm:type("nothing"), nil)
 		test.equal(analyses(), 0, "the persisted false loads")
@@ -281,7 +327,7 @@ end)
 
 test.it("a document change keeps a module that depends on neither it nor its declarations", function()
 	local lye = prepare({ pony = PONY })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("pony")
 	modules:documentChanged("file://" .. ROOT .. "/unrelated.lua", { Unrelated = true })
 	test.truthy(modules.entries[lye.paths.pony], "an unrelated declaration leaves it alone")
@@ -291,7 +337,7 @@ end)
 
 test.it("a document change drops the module that requires the changed path", function()
 	local lye = prepare({ pony = PONY, dependent = DEPENDENT })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("dependent")
 	test.truthy(modules.entries[lye.paths.dependent])
 	modules:documentChanged("file://" .. lye.paths.pony, { Pony = true })
@@ -303,7 +349,7 @@ end)
 
 test.it("a document change drops the module that resolved one of its declarations", function()
 	local lye = prepare({ pony = PONY })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	local ponyType = modules:type("pony")
 	local consumer = ROOT .. "/consumer.lua"
 	write(consumer, table.concat({
@@ -317,6 +363,9 @@ test.it("a document change drops the module that resolved one of its declaration
 	-- The fake only knew the names `prepare` was given; the consumer was written after it.
 	local declarations = lye.declarations
 	local previous = declarations.moduleFile
+	---@param self lye.test.ModulesDeclarations
+	---@param name string
+	---@param from string?
 	function declarations:moduleFile(name, from)
 		if name == "consumer" then return consumer end
 		return previous(self, name, from)
@@ -327,7 +376,8 @@ test.it("a document change drops the module that resolved one of its declaration
 
 	local held = modules:type("consumer")
 	test.truthy(held, "the consumer is analysed")
-	test.truthy(modules.entries[consumer].declarationNames.Shared,
+	local consumerEntry = assert(modules.entries[consumer])
+	test.truthy(assert(consumerEntry.declarationNames).Shared,
 		"the name it resolved elsewhere is recorded")
 	modules:documentChanged("file://" .. ROOT .. "/shared.lua", { Shared = true })
 	test.falsy(modules.entries[consumer], "the consumer is gone")
@@ -335,7 +385,7 @@ end)
 
 test.it("the byte budget evicts the least recently used module and keeps the current one", function()
 	local lye = prepare({ a = PONYA, b = PONYB, c = PONYC })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("a")
 	modules:type("b")
 	modules:type("c")
@@ -360,7 +410,7 @@ end)
 
 test.it("an evicted module is analysed again and gives the same type", function()
 	local lye = prepare({ a = PONYA, b = PONYB })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("a")
 	modules:type("b")
 	local aPath, bPath = lye.paths.a, lye.paths.b
@@ -387,7 +437,7 @@ end)
 
 test.it("a dependent re-analyses when the entry it required was evicted", function()
 	local lye = prepare({ pony = PONY, dependent = DEPENDENT })
-	local modules = Modules.new(lye)
+	local modules = Modules.new(lye --[[@as lye.Server]])
 	modules:type("pony")
 	modules:type("dependent")
 	local ponyPath, dependentPath = lye.paths.pony, lye.paths.dependent
@@ -407,6 +457,7 @@ test.it("a dependent re-analyses when the entry it required was evicted", functi
 		test.equal(analyses(), 1, "it is analysed rather than answered stale")
 		test.equal(modules:stats().misses, misses + 1, "the missing require is a miss")
 	end)
-	test.equal(modules.entries[dependentPath].requires.pony.typeHash, ponyHash,
+	local dependentEntry = assert(modules.entries[dependentPath])
+	test.equal(assert(assert(dependentEntry.requires).pony).typeHash, ponyHash,
 		"the require still names the same exported type")
 end)

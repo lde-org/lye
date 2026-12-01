@@ -25,11 +25,11 @@ rpc.ERROR = {
 
 ---@class lye.rpc.Message
 ---@field jsonrpc string?
----@field id integer|string?
+---@field id integer|string|lye.json.null?
 ---@field method string?
----@field params any
----@field result any
----@field error { code: integer, message: string, data: any }?
+---@field params unknown?
+---@field result unknown?
+---@field error { code: integer, message: string, data: unknown }?
 
 ---@class lye.rpc.Connection
 ---@field chunk lye.rpc.Chunk
@@ -73,7 +73,7 @@ end
 --- Deferring is only safe while nothing is asking: a request that arrives mid-burst must find the
 --- state the burst has already described.
 ---@param self lye.rpc.Connection
----@param handler fun(message: table)
+---@param handler fun(message: lye.rpc.Message)
 function Connection:setBeforeHandler(handler)
 	self.onBefore = handler
 end
@@ -99,12 +99,13 @@ end
 ---@param self lye.rpc.Connection
 function Connection:readMessage()
 	local headers, headerBytes = self:readHeaders()
-	if not headers then return nil end
+	if not headers or not headerBytes then return nil end
 
 	-- Without a length the frame boundary is unknown, so nothing after this point can
 	-- be trusted. This is the one unrecoverable framing failure.
 	local length = tonumber(headers["content-length"])
-	local bodyEnd = length and headerBytes + length
+	local bodyEnd
+	if length then bodyEnd = headerBytes + length end
 	assert(bodyEnd, "lye-rpc: message header has no Content-Length")
 	---@cast headerBytes integer
 	---@cast bodyEnd integer
@@ -121,7 +122,7 @@ function Connection:readMessage()
 	if self.onParseError then self.onParseError(tostring(message)) end
 end
 
----@param message table
+---@param message lye.rpc.Message
 local function write(message)
 	local body = encode(message)
 	stdio.write("Content-Length: " .. #body .. "\r\n\r\n" .. body)
@@ -129,7 +130,7 @@ end
 
 ---@param self lye.rpc.Connection
 ---@param id integer|string|lye.json.null|nil
----@param result any
+---@param result unknown
 function Connection:respond(id, result)
 	write({ jsonrpc = "2.0", id = id, result = result == nil ? json.null : result })
 end
@@ -137,7 +138,7 @@ end
 ---@param id integer|string|lye.json.null|nil
 ---@param code integer
 ---@param message string
----@param data any
+---@param data unknown
 ---@param self lye.rpc.Connection
 function Connection:respondError(id, code, message, data)
 	write({ jsonrpc = "2.0", id = id, error = { code = code, message = message, data = data } })
@@ -145,14 +146,14 @@ end
 
 ---@param self lye.rpc.Connection
 ---@param method string
----@param params any
+---@param params unknown
 function Connection:notify(method, params)
 	write({ jsonrpc = "2.0", method = method, params = params })
 end
 
 ---@param self lye.rpc.Connection
 ---@param method string
----@param params any
+---@param params unknown
 ---@return integer
 function Connection:request(method, params)
 	self.nextId += 1
@@ -161,7 +162,7 @@ function Connection:request(method, params)
 end
 
 ---@param self lye.rpc.Connection
----@param message table
+---@param message lye.rpc.Message
 function Connection:dispatch(message)
 	local handler = self.handler
 	assert(handler, "lye-rpc: no message handler installed")
