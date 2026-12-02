@@ -355,10 +355,11 @@ end
 ---@class lye.analyzer.Condition
 ---@field name string
 ---@field field string?
----@field kind string "truthy"|"nil"|"notnil"|"type"|"nottype"
+---@field kind string "truthy"|"nil"|"notnil"|"type"|"nottype"|"field"|"notfield"|"any"
 ---@field wantTruthy boolean
 ---@field typeName string? for a `type(x) == "T"` test
 ---@field type lye.Type? the parsed type, for a predicate that names a class or an alias
+---@field alternatives lye.analyzer.Condition[]? for `any`, the conditions any one of which holds
 ---@field fromCallee boolean? the condition came from a callable a field or method call holds
 ---@field guard boolean? the condition is a declared `---@return x is T` promise, narrowed by intersection
 ---@field write integer? the field write that makes the fact hold past the `if` it guards
@@ -367,10 +368,11 @@ end
 ---@class lye.analyzer.Narrowing
 ---@field name string
 ---@field field string?
----@field kind string "truthy"|"nil"|"notnil"|"type"|"nottype"
+---@field kind string "truthy"|"nil"|"notnil"|"type"|"nottype"|"field"|"notfield"|"any"
 ---@field wantTruthy boolean
 ---@field typeName string? for a `type(x) == "T"` test
 ---@field type lye.Type? the parsed type, for a predicate that names a class or an alias
+---@field alternatives lye.analyzer.Condition[]? for `any`, the conditions any one of which holds
 ---@field guard boolean? the condition is a declared `---@return x is T` promise, narrowed by intersection
 ---@field start integer
 ---@field stop integer
@@ -535,6 +537,7 @@ end
 ---@field callsChanged boolean? a call was bound after its result had been read
 ---@field counters table<string, number>? the phase timings, when the caller asked for them
 ---@field varargScanned boolean? the `...` types of every body were collected
+---@field boundCalls integer[]? the calls later rounds bind generics through, in document order
 ---@field functionOrder integer[]? the bodies in the order their values are read
 ---@field functionOrderCount integer? the callable count the order was built from
 
@@ -560,6 +563,7 @@ end
 ---@field diagnostics lye.analyzer.Diagnostic[]
 ---@field validationDiagnostics lye.analyzer.Diagnostic[]? the annotation-validation findings, kept to reuse when a body edit leaves them in place
 ---@field unreachable { from: integer, stop: integer }[]? ranges a contradiction proved dead
+---@field learnedAway { held: lye.Type, field: string, had: lye.Type? }[]? fields this analysis added to a type another file declares, in write order, with what they were
 ---@field deadScopes table<integer, { from: integer, stop: integer }[]>? the dead ranges of each scope, by scope id
 ---@field inactive lye.platform.Inactive[]? branches a platform comparison proved cannot run
 ---@field platformState lye.platform.State? the target this analysis read comparisons against
@@ -927,6 +931,23 @@ local function factReaches(self, fact, variable)
 	return fact.resolvedVariable ~= nil and fact.resolvedVariable == variable
 end
 
+--- Keep the union members a field comparison could describe. A table with an index signature
+--- does not declare its keys, so a field the comparison cannot find is no proof that the value
+--- cannot hold it: saying so turned a `table<string, unknown>` parameter into `never`.
+---@param base lye.Type
+---@param field string
+---@param wanted lye.Type
+---@param want boolean
+---@return lye.Type?
+local function narrowDiscriminant(base, field, wanted, want)
+	local narrowed = types.narrowDiscriminant(base, field, wanted, want)
+	-- The bare `table` spells a map whose every field reads `any`: keeping it alive through a
+	-- discriminant comparison would turn those reads into `any` uses, so a miss there keeps the
+	-- usual answer, which is no narrowing at all.
+	if narrowed == nil and base ~= types.LOOSE_TABLE and base:indexed() ~= nil then return base end
+	return narrowed
+end
+
 --- What a condition says about a type, or nil when it cannot be said of this one.
 ---@param base lye.Type
 ---@param fact lye.analyzer.Condition
@@ -937,7 +958,7 @@ local function applyFact(base, fact, onField)
 		-- `type(t.k) == "string"` is a test on the field's value, so it says which member is in
 		-- hand, not that the object is a string: `t` stays one of the shapes whose `k` is one.
 		if fact.field and fact.type and not onField then
-			return types.narrowDiscriminant(base, fact.field, fact.type, want)
+			return narrowDiscriminant(base, fact.field, fact.type, want)
 		end
 		if fact.type then
 			if not want then return types.excludeType(base, fact.type) end
@@ -961,7 +982,26 @@ local function applyFact(base, fact, onField)
 		end
 		local wanted = fact.type
 		if not wanted then return nil end
-		return types.narrowDiscriminant(base, fact.field or "", wanted, want)
+		return narrowDiscriminant(base, fact.field or "", wanted, want)
+	elseif fact.kind == "any" then
+		-- `not (a and b)` leaves a value that satisfies either negation, so a member survives when
+		-- any alternative keeps it; a member none keeps is gone.
+		local kept
+		for _, alternative in ipairs(fact.alternatives or {}) do
+			local narrowed = applyFact(base, alternative, onField)
+			-- A field test says nothing certain about the object unless the object is a union the
+			-- field tells apart; on any other shape the alternative adds no constraint rather
+			-- than ruling the value out.
+			if not narrowed and alternative.field ~= nil and not onField then narrowed = base end
+			if narrowed then
+				if kept == nil then
+					kept = narrowed
+				elseif kept ~= narrowed then
+					kept = types.union({ kept, narrowed })
+				end
+			end
+		end
+		return kept
 	elseif fact.kind == "nil" or fact.kind == "notnil" then
 		return types.narrowNil(base, fact.kind == "nil")
 	elseif fact.field and not onField then
@@ -1256,9 +1296,13 @@ local function shapeWriteType(self, shape, field, offset)
 		-- A `---@type` written over the assignment is what it stores; the literal behind it is
 		-- not the field's type.
 		if entry.type ~= nil then
+			-- The annotation is the promise about what the write stores; the literal behind it is
+			-- not the field's type. Widening it here made `M.field = v ---@type T|false` read
+			-- `T|boolean` once another write to the same field had been seen, so a field whose
+			-- element writes widen `false` looked widened to a reader too.
 			local held = entry.type
 			if not types.isMutable(held) and held:kind() ~= KIND.unknown then
-				running = running and types.combine(running, types.widenLiteral(held)) or held
+				running = running and types.combine(running, held) or held
 			end
 		elseif entry.valueIdx then
 			local value = infer.valuesAt(inferCtx, entry.valueIdx, entry.valuePosition or 1)
@@ -1322,6 +1366,38 @@ local function functionWithin(span, ancestor)
 	return false
 end
 
+--- Whether `member` holds `field` as one a later write added, and whether that write may not have
+--- happened yet where `offset` reads it: a write in the read's own function or a closure it holds.
+--- Module level rather than a closure of `optionalFieldAt`: a function made per read is one the
+--- trace compiler cannot record through.
+---@param self lye.analyzer.Result
+---@param member lye.Type
+---@param field string
+---@param offset integer
+---@return boolean added
+---@return boolean mayBeMissing
+local function addedFieldState(self, member, field, offset)
+	if member:kind() ~= KIND.object then return false, false end
+	local addedFields = member:addedFields()
+	if type(addedFields) ~= "table" or not addedFields[field] then return false, false end
+	local writeMap = member:fieldWrites()
+	local entries
+	if type(writeMap) == "table" then entries = writeMap[field] end
+	if type(entries) == "table" then
+		local readFunction = functionAt(self, offset)
+		for _, entry in ipairs(entries) do
+			-- Another file's offsets are not this document's spans. The table that file built
+			-- is complete by the time it is required, so its fields are not optional here.
+			if type(entry) == "table" and type(entry.at) == "number"
+			and entry.fileId == self.analysisId
+			and functionWithin(functionAt(self, entry.at), readFunction) then
+				return true, true
+			end
+		end
+	end
+	return true, false
+end
+
 --- A field the constructor did not write is optional only where the read can see that the write
 --- may not have happened yet: a write written in the read's own function or in a closure it holds.
 --- A table a module built is complete when another file requires it, so its fields are not
@@ -1333,39 +1409,15 @@ end
 ---@param offset integer
 local function optionalFieldAt(self, base, field, held, offset)
 	if field == nil then return held end
-	---@param member lye.Type
-	---@return boolean added
-	---@return boolean mayBeMissing
-	local function state(member)
-		if member:kind() ~= KIND.object then return false, false end
-		local addedFields = member:addedFields()
-		if type(addedFields) ~= "table" or not addedFields[field] then return false, false end
-		local writeMap = member:fieldWrites()
-		local entries
-		if type(writeMap) == "table" then entries = writeMap[field] end
-		if type(entries) == "table" then
-			local readFunction = functionAt(self, offset)
-			for _, entry in ipairs(entries) do
-				-- Another file's offsets are not this document's spans. The table that file built
-				-- is complete by the time it is required, so its fields are not optional here.
-				if type(entry) == "table" and type(entry.at) == "number"
-				and entry.fileId == self.analysisId
-				and functionWithin(functionAt(self, entry.at), readFunction) then
-					return true, true
-				end
-			end
-		end
-		return true, false
-	end
 	local added, missing = false, false
 	if base:kind() == KIND.union then
 		for index = 1, base:memberCount() do
-			local isAdded, isMissing = state(base:memberAt(index))
+			local isAdded, isMissing = addedFieldState(self, base:memberAt(index), field, offset)
 			if isAdded then added = true end
 			if isMissing then missing = true end
 		end
 	else
-		added, missing = state(base)
+		added, missing = addedFieldState(self, base, field, offset)
 	end
 	if not added or missing then return held end
 	return types.excludeType(held, types.NIL_TYPE) or held
@@ -2171,6 +2223,21 @@ local function flowValid(self, cache, epoch, declared, variable)
 		and cache.evolvedId == (variable.evolvedType and variable.evolvedType.id or 0)
 end
 
+-- The two columns `eventBefore` orders by, set for the length of one sort. The comparator is a
+-- module function rather than a closure over them: a function made per block is one the trace
+-- compiler cannot record, and every block a read builds made one.
+---@type integer[]
+local sortingAt = {}
+---@type integer[]
+local sortingKind = {}
+
+---@param left integer
+---@param right integer
+local function eventBefore(left, right)
+	if sortingAt[left] ~= sortingAt[right] then return sortingAt[left] < sortingAt[right] end
+	return sortingKind[left] < sortingKind[right]
+end
+
 --- The steps of a block in source order: writes to this name directly in it, and the joins at the
 --- end of the `if`, loop and `do` constructs directly in it. Nested functions are skipped.
 --- The steps are parallel arrays on the block so a read bisects numbers rather than loading a
@@ -2302,10 +2369,8 @@ local function flowEvents(self, variable, scope, epoch, declaredId, entryType, e
 	-- sorted columns, so the permutation is the one table.sort produced for the tables.
 	local order = {}
 	for position = 1, eventCount do order[position] = position end
-	table.sort(order, function(left, right)
-		if eventAt[left] ~= eventAt[right] then return eventAt[left] < eventAt[right] end
-		return eventKind[left] < eventKind[right]
-	end)
+	sortingAt, sortingKind = eventAt, eventKind
+	table.sort(order, eventBefore)
 	local block = {
 		epoch = epoch, declaredId = declaredId, entryType = entryType, entryWritten = entryWritten,
 		assignments = assignmentsCount, initializerId = initializerId, inferredId = inferredId,
@@ -3397,6 +3462,9 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 		-- already accounted for, so the first written argument is the first parameter.
 		if calleeType and calleeType:implicitSelf() then return false end
 		if calleeType and calleeType:isMethod() then return true end
+		-- A callable that spells its receiver says so, which is what keeps a `:` call through a
+		-- union or optional receiver from checking its first argument against `self`.
+		if calleeType and calleeType:isReceiverParam() then return true end
 		-- A definition file writes a library method as a plain function whose first parameter is
 		-- the subject: `function string.find(s, pattern, …)` is read as `s:find(pattern, …)`. A
 		-- `:` call fills that parameter with its receiver even when the receiver's type is not
@@ -3453,9 +3521,18 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 				if wanted == nil then
 					shift = 1
 				else
-					local reason = mismatch(wanted, receiver, "argument 1", isLenient)
-					if reason then
-						return parsed:target(node), wanted, receiver, reason
+					-- A class's receiver may be a union or optional: any member is the value the
+					-- method was found on, which is a lookup question rather than an argument's.
+					-- A parameter of value types is still compared — `text:find(…)` on a `string?`
+					-- is a nil that the call must not hide.
+					local receiverKind = receiver:kind()
+					local classReceiver = wanted:kind() == KIND.class
+						and (receiverKind == KIND.union or receiverKind == KIND["nil"])
+					if not classReceiver then
+						local reason = mismatch(wanted, receiver, "argument 1", isLenient)
+						if reason then
+							return parsed:target(node), wanted, receiver, reason
+						end
 					end
 					shift = 1
 				end
@@ -3674,8 +3751,12 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 
 	--- The type an `---@overload` text writes, with its own variables read as unknown: a call with
 	--- nothing yet bound to `T` checks against `unknown`, not against the variable itself.
-	---@param text string
+	---@param text string|lye.Type a shape, or the text a declaration wrote it as
+	---@return lye.Type?
 	local function overloadShape(text)
+		-- A declaration carries the shape as a type; a signature carries the text it was written
+		-- as. Both spellings say what a call may look like instead of the first signature.
+		if types.isType(text) then return text end
 		local shape = parseType(text, resolve)
 		if not shape then return nil end
 		local generics = types.booleanMapOf(shape:generics())
@@ -3690,7 +3771,7 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 	--- Whether one of the `---@overload` shapes accepts the call. The arity check is skipped for
 	--- a call the declaration wrote a shape for.
 	---@param node integer
-	---@param overloads string[]?
+	---@param overloads (string|lye.Type)[]?
 	---@param receiver lye.Type?
 	---@return boolean
 	local function fitsAnyOverload(node, overloads, receiver)
@@ -3764,7 +3845,7 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 	---@param node integer
 	---@param name string? what the call is written with, for the message a mismatch is reported in
 	---@param params (lye.Type?)[]
-	---@param overloads string[]?
+	---@param overloads (string|lye.Type)[]?
 	---@param receiver lye.Type?
 	---@param variadic lye.Type?
 	---@param receiverParam boolean?
@@ -3775,6 +3856,8 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 		firstMismatch(node, params, receiver, variadic, receiverParam, isLenient, bindings)
 		local fits = false
 		for _, written in ipairs(overloads or {}) do
+			-- A declaration carries the shapes as types; a signature carries the text it was
+			-- written as. Either says what a call may look like instead of the first signature.
 			local shape = overloadShape(written)
 			if shape and shape:kind() == KIND.fn and fitsOverload(node, shape, receiver) then
 				fits = true
@@ -3898,8 +3981,8 @@ local function checkCalls(self, parsed, signatureOfCall, returns, resolve, infer
 							params, variadic, bindings = bindCallGenerics(generics, calleeType:constraints(),
 								params, variadic, node, receiverParam)
 						end
-						checkArgs(node, name, params, nil, receiver, variadic, receiverParam,
-						calleeType:hasInferredParams(), bindings)
+						checkArgs(node, name, params, calleeType:overloads(), receiver, variadic,
+						receiverParam, calleeType:hasInferredParams(), bindings)
 						local calleeGenerics = types.booleanMapOf(calleeType:generics())
 						if calleeGenerics and next(calleeGenerics) then checkGenericList(node, name) end
 					end
@@ -4441,17 +4524,17 @@ local function checkMetatable(self, parsed, metatable, held, nodeIdx)
 				-- business. This checks what the annotation cannot know: the value it is being set on.
 				local isFunction = fieldType:kind() == KIND.fn
 				if isFunction and known.arity and held then
-					-- The value the metamethod is found on is the first argument the engine passes,
-					-- and a binary metamethod is handed the other operand second.
-					---@type integer[]
-					local positions = known.arity == 2 and { 1, 2 } or { 1 }
-					for _, position in ipairs(positions) do
-						local wanted = position <= fieldType:paramCount() and fieldType:paramAt(position) or nil
-						if wanted and types.mismatch(wanted, held, name) then
-							report = string.format("`%s` takes %s as argument %d, but it is set on %s",
-							name, types.display(wanted), position, types.display(held))
-							break
-						end
+					-- The value the metatable is set on is the first argument the engine passes.
+					-- The second is the other operand of an expression written later, so it is not
+					-- this call's to compare. A method written with `:` does not name its receiver
+					-- at all, and one that names the metatable's own class is a promise about the
+					-- values that constructor makes: the fields it adds after `setmetatable` are
+					-- not on the literal yet.
+					local wanted = not fieldType:implicitSelf() and fieldType:paramCount() >= 1
+						and fieldType:paramAt(1) or nil
+					if wanted ~= nil and wanted ~= metatable and types.mismatch(wanted, held, name) then
+						report = string.format("`%s` takes %s as argument 1, but it is set on %s",
+							name, types.display(wanted), types.display(held))
 					end
 				end
 			end
@@ -4544,6 +4627,72 @@ function analyzer.interfaceSettled(held)
 			for index = 1, partCount do push(current:partAt(index)) end
 		end
 	end
+	return true
+end
+
+--- Apply one indexed write to a shape it may grow: an inferred list takes the value into its
+--- element, an inferred table into its index signature. `word` is the key's kind as a signature
+--- names it, `key` the key's own type, `value` the widened value and `literalValue` the literal it
+--- was before widening. A module function rather than a closure per write: one made inside the
+--- write loop was the costliest trace abort of a check.
+---@param held lye.Type
+---@param word string
+---@param key lye.Type?
+---@param value lye.Type
+---@param literalValue lye.Type?
+---@return boolean changed
+local function applyIndexWrite(held, word, key, value, literalValue)
+	local kind = held:kind()
+	if kind == KIND.array and held:isInferred() then
+		local element = held:element()
+		local nextType = types.combine(element, value)
+		-- The literals the constructor wrote are kept for a declared element union, and a write
+		-- that stores a non-literal opens the set: the list is no longer made only of them.
+		if literalValue ~= nil and not held:isLiteralIndexedPoisoned() then
+			local literalIndexed = types.asType(held:literalIndexed())
+			held:setLiteralIndexed(literalIndexed ~= nil
+				and types.combine(literalIndexed, literalValue) or literalValue)
+		else
+			held:setLiteralIndexed(nil)
+			held:setFlag(FLAG.LIT_INDEXED_POISONED, true)
+		end
+		if nextType == element then return false end
+		held:setElement(nextType)
+		-- A write makes the list one type at every position again: what was written at one
+		-- index is no longer the value the constructor put there.
+		held:setPositions(nil)
+		return true
+	end
+	if kind ~= KIND.object or not held:isInferred() then return false end
+	local previous = held:indexed()
+	-- An integer key written into a string-keyed table is another key of the same map, not
+	-- the end that makes it a list: keeping the string signature is what `pairs` and a
+	-- bracket read report.
+	local indexedKey = word
+	if previous and previous.key ~= word
+	and (previous.key == "string" or word == "string") then
+		indexedKey = "string"
+	end
+	local nextType = previous ~= nil and types.combine(previous.type, value) or value
+	-- The literal the write stored is kept beside the widened signature while every write
+	-- is a literal: a declared map `table<string, integer|false>` promises those values,
+	-- and the values written are what has to fit it. A non-literal write opens the set.
+	if literalValue ~= nil and not held:isLiteralIndexedPoisoned() then
+		local literalIndexed = types.asType(held:literalIndexed())
+		if literalIndexed ~= nil then
+			held:setLiteralIndexed(types.combine(literalIndexed, literalValue))
+		else
+			held:setLiteralIndexed(literalValue)
+		end
+	else
+		held:setLiteralIndexed(nil)
+		held:setFlag(FLAG.LIT_INDEXED_POISONED, true)
+	end
+	if previous ~= nil and previous.type == nextType and previous.key == indexedKey then return false end
+	-- The key type is what a reader needs to see when the key is not one word: a union of
+	-- keys has no single word of its own.
+	held:setIndexed(indexedKey, indexedKey == word and key or nil, nextType)
+	held:setPositions(nil)
 	return true
 end
 
@@ -5492,6 +5641,15 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 		fnType:setPredicates(indexedPredicates(signature.params, signature.predicates))
 		-- What the declaration says about using it travels with the callable too, which is how a
 		-- hover reads it and how a call site knows to report a deprecated or discarded use.
+		-- A function whose first parameter is named `self` spells its receiver: a `:` call on a
+		-- value of the class fills that position, and a reader of its type in another file has
+		-- only this to tell it from a first argument that happens to fit the receiver.
+		local bodyIdx = declaration:valueIndex()
+		local firstName = bodyIdx ~= nil and parsed:parameterCount(bodyIdx) > 0
+			and parsed:declarationAt(parsed:parameterIdAt(bodyIdx, 1)):name() or nil
+		if firstName == "self" and not (declaration:name() or ""):find(":", 1, true) then
+			fnType:setFlag(FLAG.RECEIVER, true)
+		end
 		fnType:setFlag(FLAG.DEPRECATED, signature.deprecated == true)
 		fnType:setFlag(FLAG.NODISCARD, signature.nodiscard == true)
 		fnType:setFlag(FLAG.ASYNC, signature.async == true)
@@ -5699,8 +5857,15 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 			end
 			local classType = resolve(className)
 			if classType and #declared == 0 then
+				-- A name the definitions put in the environment has no statement in this file, so
+				-- it gets the synthetic declaration an assigned global gets. A reader that follows a
+				-- name to its declaration (`package.loaded[...]` asks what `package` was declared
+				-- as) found none and the whole check failed.
 				declared[1] = {
 					name = globalName, qualifier = "global", start = -1, stop = -1,
+					declaration = declarations:make({
+						name = globalName, start = -1, stop = -1, depth = 0, qualifier = "global",
+					}),
 					scope = self.root, declared = classType, initializer = classType,
 					assignments = {}, references = {},
 				}
@@ -5718,6 +5883,9 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 			if #declared == 0 then
 				declared[1] = {
 					name = globalName, qualifier = "global", start = -1, stop = -1,
+					declaration = declarations:make({
+						name = globalName, start = -1, stop = -1, depth = 0, qualifier = "global",
+					}),
 					scope = self.root, declared = held, initializer = held,
 					assignments = {}, references = {},
 				}
@@ -5829,22 +5997,25 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 		--- shape — a list of the loop element's class where the constructor wrote its fields.
 		---@type table<lye.analyzer.Variable, integer>
 		local writtenAt = {}
+		-- `writeStart` is the assignment the note is for; the closure is made once rather than per
+		-- assignment, which was a function the trace compiler could not record in this loop.
+		local writeStart = 0
+		---@param targetIdx integer?
+		local function note(targetIdx)
+			if not targetIdx or parsed:kind(targetIdx) ~= AST_KIND.index then return end
+			local baseIdx = parsed:target(targetIdx)
+			if not baseIdx then return end
+			local name = writtenNameOf(parsed, baseIdx)
+			if not name then return end
+			local baseStart = parsed:start(baseIdx)
+			local variable = lookupIn(scopeAt(self, baseStart), name, baseStart)
+			if not variable then return end
+			local held = writtenAt[variable]
+			if held == nil or writeStart < held then writtenAt[variable] = writeStart end
+		end
 		for at = 1, parsed:kindCount(AST_KIND.assignment) do
 			local node = parsed:kindAt(AST_KIND.assignment, at)
-			local writeStart = parsed:start(node)
-			---@param targetIdx integer?
-			local function note(targetIdx)
-				if not targetIdx or parsed:kind(targetIdx) ~= AST_KIND.index then return end
-				local baseIdx = parsed:target(targetIdx)
-				if not baseIdx then return end
-				local name = writtenNameOf(parsed, baseIdx)
-				if not name then return end
-				local baseStart = parsed:start(baseIdx)
-				local variable = lookupIn(scopeAt(self, baseStart), name, baseStart)
-				if not variable then return end
-				local held = writtenAt[variable]
-				if held == nil or writeStart < held then writtenAt[variable] = writeStart end
-			end
+			writeStart = parsed:start(node)
 			local targetCount = parsed:targetCount(node)
 			if targetCount > 0 then
 				for position = 1, targetCount do note(parsed:targetAt(node, position)) end
@@ -6156,8 +6327,11 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	--- Checks and typing skip those ranges; their results are copied, not recomputed.
 	---@param from integer
 	---@param to integer
+	-- The cold path reuses no item, so no range is clean: the answer is `false` before the
+	-- owner lookup that a warm edit needs. `next` on the empty table is a single step.
 	local cleanAt = {}
 	local function cleanSpan(from, to)
+		if next(plan.clean) == nil then return false end
 		local item = cleanAt[from]
 		if item == nil then
 			item = ownerItemAt(from, from) or false
@@ -6466,8 +6640,10 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 			methodType:isSpread(), methodType:variadic())
 			-- The body's own result list travels with the callable: the second value of a call
 			-- through a method is as knowable as the first, and dropping the list made it
-			-- `unknown` for every caller.
-			stripped:setValues(methodType:values())
+			-- `unknown` for every caller. Before the body settles there is no list to copy, so
+			-- the callable the body does write belongs to is read instead.
+			local bodyValues = methodType:values()
+			if #bodyValues > 0 then stripped:setValues(bodyValues) else stripped:setValuesFrom(methodType) end
 			stripped:setFlag(FLAG.IMPLICIT_SELF, true)
 			methodType = stripped
 		end
@@ -6590,8 +6766,15 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 							if params and #params.params > 0 then
 								text = typeName .. "<" .. table.concat(params.params, ", ") .. ">"
 							end
-							declared = resolve(text)
-							explicit = declared ~= nil
+							-- Only a class this document declares types the receiver. A name the
+							-- batch declares elsewhere is another file's class, and `local C = {}`
+							-- here is a plain table that happens to share its spelling; resolving
+							-- the bare name through `elsewhere` made an unrelated file's
+							-- `---@class C` change this body's `self`.
+							if params then
+								declared = resolve(text)
+								explicit = declared ~= nil
+							end
 							-- An unannotated table has no class to name, but the method is written
 							-- on the table itself: `function obj:inc()` is handed `obj`, so the
 							-- receiver is that name's type.
@@ -6950,17 +7133,35 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	-- read: the literal's own table, not a copy.
 	--- Whether the statement at `offset` has a `---@type` immediately above it. An annotated
 	--- field assignment is a promise about the class table it writes, not just the literal value.
+	--- When `stopOffset` names the statement's end, a `---@type` on the same line after it counts
+	--- too: `declaredTypeFor` reads that spelling as the declaration's type, and a field left the
+	--- inferred initializer has its literals widened by a later element write.
 	---@param offset integer
-	local function hasTypeAnnotation(offset)
+	---@param stopOffset integer? the statement's end, for the trailing annotation
+	local function hasTypeAnnotation(offset, stopOffset)
 		local written = annotations.annotations or {}
 		for index = #written, 1, -1 do
 			local annotation = written[index]
 			if annotation.stop < offset then
-				if annotation.tag ~= "type" then return false end
-				-- A directive may sit between the type and the statement it describes.
-				local between = source:sub(annotation.stop + 1, offset - 1)
-				:gsub("%-%-%-@diagnostic[^\n]*", "")
-				return between:match("^%s*$") ~= nil
+				-- The nearest annotation above decides the block: a `---@class` or `---@field`
+				-- describes something else, and a type with code between it and the statement
+				-- describes that code. Either way a trailing annotation may still be the
+				-- statement's own, so this is not a final false when one may follow.
+				if annotation.tag == "type" then
+					-- A directive may sit between the type and the statement it describes.
+					local between = source:sub(annotation.stop + 1, offset - 1)
+					:gsub("%-%-%-@diagnostic[^\n]*", "")
+					if between:match("^%s*$") then return true end
+				end
+				break
+			end
+		end
+		if not stopOffset then return false end
+		for index = 1, #written do
+			local annotation = written[index]
+			if annotation.start > stopOffset then
+				if not sameLine(parsed, stopOffset, annotation.start) then return false end
+				return annotation.tag == "type" or annotation.tag == "as"
 			end
 		end
 		return false
@@ -7206,58 +7407,12 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 			if literalValue ~= nil then literalValue = types.excludeType(literalValue, types.NIL_TYPE) end
 		end
 		if value == nil or value:kind() == KIND["nil"] then return false end
-		---@param held lye.Type
-		---@return boolean changed
-		local function apply(held)
-			local kind = held:kind()
-			if kind == KIND.array and held:isInferred() then
-				local element = held:element()
-				local nextType = types.combine(element, value)
-				if nextType == element then return false end
-				held:setElement(nextType)
-				-- A write makes the list one type at every position again: what was written at one
-				-- index is no longer the value the constructor put there.
-				held:setPositions(nil)
-				return true
-			end
-			if kind ~= KIND.object or not held:isInferred() then return false end
-			local previous = held:indexed()
-			-- An integer key written into a string-keyed table is another key of the same map, not
-			-- the end that makes it a list: keeping the string signature is what `pairs` and a
-			-- bracket read report.
-			local indexedKey = word
-			if previous and previous.key ~= word
-			and (previous.key == "string" or word == "string") then
-				indexedKey = "string"
-			end
-			local nextType = previous ~= nil and types.combine(previous.type, value) or value
-			-- The literal the write stored is kept beside the widened signature while every write
-			-- is a literal: a declared map `table<string, integer|false>` promises those values,
-			-- and the values written are what has to fit it. A non-literal write opens the set.
-			if literalValue ~= nil and not held:isLiteralIndexedPoisoned() then
-				local literalIndexed = types.asType(held:literalIndexed())
-				if literalIndexed ~= nil then
-					held:setLiteralIndexed(types.combine(literalIndexed, literalValue))
-				else
-					held:setLiteralIndexed(literalValue)
-				end
-			else
-				held:setLiteralIndexed(nil)
-				held:setFlag(FLAG.LIT_INDEXED_POISONED, true)
-			end
-			if previous ~= nil and previous.type == nextType and previous.key == indexedKey then return false end
-			-- The key type is what a reader needs to see when the key is not one word: a union of
-			-- keys has no single word of its own.
-			held:setIndexed(indexedKey, indexedKey == word and key or nil, nextType)
-			held:setPositions(nil)
-			return true
-		end
 		local changed = false
 		if base:kind() == KIND.union then
 			for index = 1, base:memberCount() do
-				if apply(base:memberAt(index)) then changed = true end
+				if applyIndexWrite(base:memberAt(index), word, key, value, literalValue) then changed = true end
 			end
-		elseif apply(base) then
+		elseif applyIndexWrite(base, word, key, value, literalValue) then
 			changed = true
 		end
 		return changed
@@ -7333,7 +7488,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 					-- A `---@type` written over the assignment says what the write stores; the
 					-- literal behind it does not get to widen the field back to `table`.
 					local annotatedType
-					if op.targetIdx ~= nil and hasTypeAnnotation(op.start) then
+					if op.targetIdx ~= nil and hasTypeAnnotation(op.start, op.stop) then
 						local synthetic = declarations:make({
 							name = "", start = op.start, stop = op.stop,
 							depth = parsed:depth(op.targetIdx), qualifier = "field",
@@ -7535,7 +7690,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 				local start, stop = parsed:start(node), parsed:stop(node)
 				local owner = ownerItemAt(start, stop)
 				if not (owner and plan.clean[owner.id]) or writesModuleTable(written, start) then
-					local annotated = hasTypeAnnotation(start)
+					local annotated = hasTypeAnnotation(start, stop)
 					if annotated then
 						-- The anchor is what finds the block above the statement: without it the
 						-- `---@type` the write is annotated with was never read.
@@ -7595,7 +7750,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 				local written = targetIdx and writtenNameOf(parsed, targetIdx)
 				if written and written:find("[%.:]") then
 					local start, stop = parsed:start(index), parsed:stop(index)
-					if hasTypeAnnotation(start) then
+					if hasTypeAnnotation(start, stop) then
 						local synthetic = declarations:make({
 							name = written, start = start, stop = stop,
 							depth = parsed:depth(index), qualifier = "field", valueIdx = valueIdx,
@@ -7695,9 +7850,12 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 		-- leave trailing parameters out: `function App:update(message)` writes no window and is
 		-- called with one anyway. So the lists line up from the start once the receiver is
 		-- accounted for; only a signature that spells the owner as its first parameter names one.
+		-- A signature spells the receiver when its first parameter is the owner, or is named
+		-- `self` whatever its type says: `fun(self: T, dt: number)` on a generic parent is the
+		-- receiver written as the parent's type variable.
 		local first = wanted:paramAt(1)
-		local spellsReceiver = held ~= nil and first ~= nil and first:kind() == KIND.class
-		and held:kind() == KIND.class and types.satisfies(held, first)
+		local spellsReceiver = wanted:isMethod() or (held ~= nil and first ~= nil
+			and first:kind() == KIND.class and held:kind() == KIND.class and types.satisfies(held, first))
 		if not list then return end
 		local shift = 0
 		local firstName = parsed:declarationAt(list[1]):name()
@@ -7711,6 +7869,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 		end
 		if #list + shift > wanted:paramCount() then return end
 
+		local bodyType = inferCtx.fnTypes[valueIdx]
 		local params = {}
 		for index, paramId in ipairs(list) do
 			local paramType = wanted:paramAt(index + shift)
@@ -7727,7 +7886,14 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 				variable.isContextual = true
 				if deps then shadow.touch(variable) end
 			end
-			if paramName ~= "self" then params[#params + 1] = paramType or types.ANY_TYPE end
+			-- The body's callable keeps its own convention for the receiver: one built from the
+			-- body lists every parameter it declares and drops a `:` method's `self` once, where the
+			-- method is put on its class (`evolveMethod`); one built from a `---@param` signature
+			-- is already without it, and says so. Leaving `self` out of the first kind dropped it
+			-- twice, and every argument of `App:update(a, b, c)` was checked against the next one.
+			if paramName ~= "self" or not (bodyType and bodyType:implicitSelf()) then
+				params[#params + 1] = paramType or types.ANY_TYPE
+			end
 		end
 
 		local fnType = inferCtx.fnTypes[valueIdx]
@@ -7776,9 +7942,16 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	local function applyFunctionType(held, list)
 		if not held or held:kind() ~= KIND.fn or not list then return end
 		-- A `:` method's body carries `self` as its first parameter while a signature may write that
-		-- receiver itself. A dot function or an assignment leaves the receiver out of the body, so
-		-- the signature may hold one parameter more than the function does.
-		local shift = held:paramCount() == #list + 1 and 1 or 0
+		-- receiver itself or leave it out. A dot function or an assignment leaves the receiver out of
+		-- the body, so the signature may hold one parameter more than the function does. A method's
+		-- own `---@param` lines leave the receiver out of the signature, so its body holds one more:
+		-- without the shift `message` read the type of the parameter after it.
+		local shift = 0
+		if held:paramCount() == #list + 1 then
+			shift = 1
+		elseif held:paramCount() == #list - 1 and parsed:declarationAt(list[1]):name() == "self" then
+			shift = -1
+		end
 		-- A function may declare more parameters than the signature names: the caller passes only
 		-- the ones the signature has, and the rest are nil. `---@type fun(a: number): number` over
 		-- `function(a, b)` types `a` and leaves `b` alone rather than giving up on the body.
@@ -7803,7 +7976,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 		end
 		for index, paramId in ipairs(list) do
 			local variable = byDeclaration[paramId]
-			local paramType = held:paramAt(index + shift)
+			local paramType = index + shift >= 1 and held:paramAt(index + shift) or nil
 			if paramType and next(limits) then
 				---@cast paramType lye.Type
 				paramType = types.substitute(paramType, limits)
@@ -7817,13 +7990,20 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	end
 
 	-- A function assigned to a value whose type was written down takes that type's parameters, so the
-	-- body's own `x` is a number rather than the `any` an unannotated parameter starts as.
+	-- body's own `x` is a number rather than the `any` an unannotated parameter starts as. A
+	-- function's own `---@param`/`---@return` lines are not such a type: the parameters they name are
+	-- declared already, and one they leave out holds only the `any` placeholder. Applying that
+	-- marked the parameter as typed by a signature, so its body was never read for one, and adding
+	-- a `---@return` turned `limit` in `#list >= limit` from `number|string` into `any`.
 	for index = 1, parsed:declarationCount() do
 		local declaration = parsed:declarationAt(index)
 		local valueIdx = declaration:valueIndex()
 		local owner = byDeclaration[index]
-		applyFunctionType(owner and owner.declared,
-			valueIdx ~= nil and parsed:kind(valueIdx) == AST_KIND["function"] and functionParameters(parsed, valueIdx) or nil)
+		local isFunction = valueIdx ~= nil and parsed:kind(valueIdx) == AST_KIND["function"]
+		if isFunction and not (signatureOfDecl[index]
+			and declaredTypeFor(parsed, annotations, declaration, resolve) == nil) then
+			applyFunctionType(owner and owner.declared, functionParameters(parsed, valueIdx))
+		end
 	end
 	for at = 1, parsed:kindCount(AST_KIND.assignment) do
 		local node = parsed:kindAt(AST_KIND.assignment, at)
@@ -7950,9 +8130,14 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	-- The names a dirty item declares are the ones typed this time; a reused item's were seeded.
 	---@type table<lye.analyzer.Variable, boolean>
 	local only = {}
-	for _, variable in ipairs(self.variables) do
-		local owner = ownerItemAt(variable.start, variable.stop or variable.start)
-		if not owner or plan.dirty[owner.id] or not plan.clean[owner.id] then only[variable] = true end
+	if next(plan.clean) == nil then
+		-- Nothing was reused: every name is typed, and the item lookup below is skipped.
+		for _, variable in ipairs(self.variables) do only[variable] = true end
+	else
+		for _, variable in ipairs(self.variables) do
+			local owner = ownerItemAt(variable.start, variable.stop or variable.start)
+			if not owner or plan.dirty[owner.id] or not plan.clean[owner.id] then only[variable] = true end
+		end
 	end
 	---@type fun(): boolean?
 	local learnReceiverFields
@@ -7963,7 +8148,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 		if not next(subset) then return end
 		if counters then started = os.clock() end
 		bumpFlowEpoch(self)
-		typing.typeAll(typingCtx, subset, cleanSpan)
+		typing.typeAll(typingCtx, subset, cleanSpan, label == "settle" and "settle" or nil)
 		if counters then
 			counters.typing += os.clock() - started
 			started = os.clock()
@@ -7982,7 +8167,7 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 			end
 			typingCtx.pending = nil
 			if next(pending) then
-				typing.typeAll(typingCtx, pending, cleanSpan)
+				typing.typeAll(typingCtx, pending, cleanSpan, "secondRead")
 				if counters then
 					counters.typing2 += os.clock() - started
 					started = os.clock()
@@ -8012,17 +8197,58 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	-- class's table rather than through `self`, and a value of the class may be given one too.
 	learnReceiverFields = function()
 		if next(only) == nil then return false end
-		---@type table<lye.Type, table<string, boolean>>
+		--- Whether a class stands for one this document declares itself. The class a batch
+		--- declares is one handle every analysis reads, so a write here would add the field for
+		--- another file too — and whether that file ran before or after this one decided what it
+		--- saw. The name is asked rather than the declaration's table identity: a handle can be
+		--- made again for the same row, so comparing handles or the tables they reach is not
+		--- something an analysis may rely on.
+		---@param held lye.Type
+		---@return boolean
+		local function declaresClass(held)
+			local raw = held:raw()
+			local name = type(raw) == "table" and raw.name or nil
+			if name == nil then return false end
+			if rawget(namespace.classes, name) ~= nil then return true end
+			-- A class written with the `file*` marker is kept under the bare name.
+			local bare = name:gsub("%*$", "")
+			return bare ~= name and rawget(namespace.classes, bare) ~= nil
+		end
+		--- Fields already seen by this round, keyed by the row's identity rather than by the
+		--- handle: the same row may be reached through a handle made again, and a write's type
+		--- must not depend on which one was held.
+		---@type table<integer, table<integer, table<string, boolean>>>
 		local learned = {}
 		local added = false
 		---@param held lye.Type
 		---@param field string
 		---@param value lye.Type
 		local function put(held, field, value)
-			local seen = learned[held]
+			-- A field this analysis adds to a type another file declares is this analysis's own:
+			-- the handle is shared by every analysis of the batch, and the field is read here
+			-- during typing and checks. Save what it was, so the class can be put back when the
+			-- analysis is done and which file ran first cannot change what another file sees.
+			-- A journal, not a map keyed by the handle: one row may be reached through several
+			-- handles, and restoring walks it backwards so the earliest value wins.
+			if held:kind() == KIND.class and not declaresClass(held) then
+				local journal = self.learnedAway
+				if journal == nil then
+					journal = {}
+					self.learnedAway = journal
+				end
+				local count = #journal + 1
+				journal[count] = { held = held, field = field, had = held:field(field) }
+			end
+			local arenaIndex, rowId = held:identity()
+			local byRow = learned[arenaIndex]
+			if not byRow then
+				byRow = {}
+				learned[arenaIndex] = byRow
+			end
+			local seen = byRow[rowId]
 			if not seen then
 				seen = {}
-				learned[held] = seen
+				byRow[rowId] = seen
 			end
 			if seen[field] then
 				local previous = held:field(field)
@@ -8224,22 +8450,117 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 				end
 			end
 		end
+		-- A constructor's table literal writes the instance's fields: `setmetatable({ x = x }, C)`
+		-- is how most Lua classes give their objects data, and a method reading `self.x` through
+		-- the class's `__index` has to see them. The keys go on the class (or the table its
+		-- `__index` names), the same way a `self.x = …` write in the constructor does.
+		for at = 1, parsed:kindCount(AST_KIND.call) do
+			local node = parsed:kindAt(AST_KIND.call, at)
+			local start = parsed:start(node)
+			if parsed:callee(node) == "setmetatable" and parsed:argCount(node) >= 2
+				and not (cleanSpan and cleanSpan(start, parsed:stop(node))) then
+				local literal = parsed:argAt(node, 1)
+				if parsed:kind(literal) == AST_KIND.table then
+					local metatableIdx = parsed:argAt(node, 2)
+					-- The type whose fields this instance has: the class itself, or the table its
+					-- `__index` names. A class from another file is not learnable, and a declared
+					-- shape is that file's promise.
+					local metatableType = infer.at(inferCtx, metatableIdx)
+					local prototype
+					if metatableType then
+						local metatableKind = metatableType:kind()
+						if metatableKind == KIND.class then
+							if learnableClass(metatableType) then prototype = metatableType end
+						elseif metatableKind == KIND.object then
+							local index = metatableType:field("__index")
+							if index then
+								local indexKind = index:kind()
+								if indexKind == KIND.class then
+									if learnableClass(index) then prototype = index end
+								elseif indexKind == KIND.object and index:isInferred() then
+									prototype = index
+								end
+							end
+						end
+					end
+					-- An annotated class is declared over its table, so the metatable may be typed
+					-- as that table rather than the class. The class is the instance's type and
+					-- holds the declared fields, so the class is what the keys are checked and
+					-- learned against.
+					local written = writtenNameOf(parsed, metatableIdx)
+					local owner = written and classOfTable[written] or nil
+					if not owner and written then
+						-- A blank line between the class's last `---@field` and its table keeps the
+						-- declaration out of `classOfTable`, but the class is still the table's:
+						-- `---@class lye.AnalysisCache` over `local AnalysisCache = {}` shares the
+						-- last segment. The class, not the table, owns the fields.
+						local segment = written:match("([%w_]+)$") or written
+						for className in pairs(namespace.classes) do
+							if className == written
+								or (className:match("%.([%w_]+)$") or className) == segment then
+								owner = className
+								break
+							end
+						end
+					end
+					if owner then
+						local owned = resolve(owner)
+						if owned and owned:kind() == KIND.class then prototype = owned end
+					end
+					if prototype ~= nil then
+						---@cast prototype lye.Type
+						local prototypeKind = prototype:kind()
+						local span = functionAt(self, start)
+						local isConstructor = span ~= nil and span.id ~= nil
+							and constructors[span.id] == true
+						if not isConstructor and span == nil then
+							isConstructor = unconditionalAtLoad(start)
+						end
+						for mapIndex = 1, parsed:mapCount(literal) do
+							local field = parsed:mapName(literal, mapIndex)
+							if field and field:sub(1, 2) ~= "__"
+								and not (prototypeKind == KIND.class and declaredOnClass(prototype, field))
+								and prototype:field(field) == nil and not inheritedField(prototype, field) then
+								local value = infer.at(inferCtx, parsed:mapValue(literal, mapIndex))
+								if value then
+									writes[#writes + 1] = {
+										held = prototype, field = field, value = types.widenLiteral(value),
+										isConstructor = isConstructor,
+									}
+								end
+							end
+						end
+					end
+				end
+			end
+		end
 		-- A learned field is required only when every write that adds it is a constructor write:
 		-- any instance built another way may not have it, so the read stays optional there.
-		---@type table<lye.Type, table<string, boolean>>
+		-- A field is optional when a write outside a constructor adds it. The mark is keyed by the
+		-- row's identity, the same way the round's seen fields are: the handle for a row may be
+		-- made again, and which one a write was read through must not change this.
+		---@type table<integer, table<integer, table<string, boolean>>>
 		local optional = {}
 		for _, write in ipairs(writes) do
 			if not write.isConstructor and write.held:kind() == KIND.class then
-				local fields = optional[write.held]
+				local arenaIndex, rowId = write.held:identity()
+				local byRow = optional[arenaIndex]
+				if not byRow then
+					byRow = {}
+					optional[arenaIndex] = byRow
+				end
+				local fields = byRow[rowId]
 				if not fields then
 					fields = {}
-					optional[write.held] = fields
+					byRow[rowId] = fields
 				end
 				fields[write.field] = true
 			end
 		end
 		for _, write in ipairs(writes) do
-			local fields = optional[write.held]
+			local arenaIndex, rowId = write.held:identity()
+			local byRow = optional[arenaIndex]
+			local fields = byRow and byRow[rowId]
 			local isOptional = fields ~= nil and fields[write.field] == true
 			learn(write.held, write.field, write.value, isOptional)
 		end
@@ -8811,6 +9132,24 @@ local function analyze(source, prepared, elsewhere, modules, resume, cachedAnnot
 	self.counters = counters
 	if counters then mark("finalize") end
 	shadow.finishSession(inferCtx ~= nil and inferCtx.shadow or nil)
+	-- The fields this analysis learned on a type another file declares were read while it ran.
+	-- Put the type back now, so a later analysis of the same batch starts from what the
+	-- declarations say rather than from what this file happened to write. The journal is walked
+	-- backwards: a field written in several rounds restores each time to the value it had before
+	-- that write, and the first write leaves the declaration as it was. No handle is used as a
+	-- table key here — a row's handle can be made again, and the row is what the write changed.
+	local learnedAway = self.learnedAway
+	if learnedAway then
+		for index = #learnedAway, 1, -1 do
+			local entry = learnedAway[index]
+			if entry.had ~= nil then
+				entry.held:setField(entry.field, entry.had)
+			else
+				entry.held:removeField(entry.field)
+			end
+		end
+		self.learnedAway = nil
+	end
 
 	return self
 end

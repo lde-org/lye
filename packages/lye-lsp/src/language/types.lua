@@ -97,6 +97,8 @@
 
 ---@class lye.lsp.TextDocument
 ---@field uri string
+---@field version integer?
+---@field text string?
 
 ---@class lye.lsp.ItemData
 ---@field uri string?

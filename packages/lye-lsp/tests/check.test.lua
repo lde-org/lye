@@ -161,6 +161,86 @@ test.it("types a builtin C array and pointer without a cdef", function()
 	test.equal(check.file(INPUT), true)
 end)
 
+test.it("accepts LuaJIT's bare file read formats", function()
+	-- The engine reads `"a"`, `"l"` and `"n"` as well as the `*` spellings; the definitions
+	-- have to name all of them or every LuaJIT script reads as a wrong argument.
+	writeInput(table.concat({
+		'local f = assert(io.open("x.txt", "r"))\n',
+		'return f:read("a"), f:read("l"), f:read("L"), f:read("n")\n',
+	}))
+	test.equal(check.file(INPUT), true)
+end)
+
+test.it("still refuses a file read format the engine does not have", function()
+	writeInput(table.concat({
+		'local f = assert(io.open("x.txt", "r"))\n',
+		'local line = f:read("q")\n',
+		"return line\n",
+	}))
+	test.equal(check.files({ INPUT }), false)
+end)
+
+test.it("calls an ffi.typeof constructor through a written callable type", function()
+	-- `ffi.typeof` hands back a ctype whose `__call` builds the instance. A callable written
+	-- over the name is the shape its calls have, so its variadic is not the initializer's
+	-- `__call` metatable and the constructor's arguments are checked against it.
+	writeInput(table.concat({
+		'local ffi = require("ffi")\n',
+		"ffi.cdef[[ typedef struct { int sig; } ZipLocal; ]]\n",
+		"---@class ZipLocal: ffi.cdata*\n",
+		"---@field sig number\n",
+		"---@type fun(...): ZipLocal\n",
+		'local ZipLocalT = ffi.typeof("ZipLocal")\n',
+		"local lh = ZipLocalT(0x04034b50, 20)\n",
+		"return lh.sig\n",
+	}))
+	test.equal(check.file(INPUT), true)
+end)
+
+test.it("checks the arguments of a written ffi constructor callable", function()
+	writeInput(table.concat({
+		'local ffi = require("ffi")\n',
+		"ffi.cdef[[ typedef struct { int sig; } ZipLocal; ]]\n",
+		"---@class ZipLocal: ffi.cdata*\n",
+		"---@field sig number\n",
+		"---@type fun(sig: number): ZipLocal\n",
+		'local ZipLocalT = ffi.typeof("ZipLocal")\n',
+		'local lh = ZipLocalT("wrong")\n',
+		"return lh.sig\n",
+	}))
+	local collector = report.collect()
+	test.equal(check.files({ INPUT }, collector), false)
+	local messages = {}
+	for _, entry in ipairs(collector.collect) do messages[#messages + 1] = entry.message end
+	local all = table.concat(messages, "\n")
+	test.truthy(all:find("expects number, got", 1, true), all)
+end)
+
+test.it("reports a string key on an integer-indexed C array", function()
+	-- `ffi.new("int[2]")` is indexed by an integer; a string key is the runtime error the type
+	-- already rules out, and the written key is what says so.
+	writeInput(table.concat({
+		'local ffi = require("ffi")\n',
+		'local ints = ffi.new("int[2]")\n',
+		"ints[0] = 1\n",
+		"return ints[0]\n",
+	}))
+	test.equal(check.file(INPUT), true)
+	writeInput(table.concat({
+		'local ffi = require("ffi")\n',
+		'local ints = ffi.new("int[2]")\n',
+		'ints["0"] = 1\n',
+		'return ints["0"]\n',
+	}))
+	local collector = report.collect()
+	test.equal(check.files({ INPUT }, collector), false)
+	local messages = {}
+	for _, entry in ipairs(collector.collect) do messages[#messages + 1] = entry.message end
+	local all = table.concat(messages, "\n")
+	test.truthy(all:find("cannot index ffi.array", 1, true), all)
+	test.truthy(all:find("with a string", 1, true), all)
+end)
+
 test.it("resolves a module the definitions ship", function()
 	-- `lde-test` is injected by the runner and has no file in `target/`; the definitions carry
 	-- its type, so a test file is checked like any other module.

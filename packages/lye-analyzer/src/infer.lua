@@ -737,6 +737,17 @@ local function combineElement(elementType, held)
 	return held
 end
 
+--- Fold one element into the literals the constructor wrote, without widening them. The widened
+--- element is what a write and `pairs` see; this answers the narrower question a declared element
+--- union asks — `{ "dir", "file" }` is made of the two strings, not of `string`.
+---@param elementType lye.Type?
+---@param held lye.Type?
+local function combineLiteralElement(elementType, held)
+	if held == nil then return elementType end
+	if elementType ~= nil then return types.combine(elementType, held) end
+	return held
+end
+
 ---@type fun(ctx: lye.infer.Context, idx: integer?): lye.Type
 local of
 
@@ -848,6 +859,7 @@ local function computeOf(ctx, idx)
 		-- `{ two() }` holds what both results hold, not only the first.
 		local elementCount = tree:elementCount(idx)
 		local elementType
+		local literalElementType
 		---@type lye.Type[]
 		local positions = {}
 		for index = 1, elementCount do
@@ -859,15 +871,17 @@ local function computeOf(ctx, idx)
 				if count ~= nil and count > 1 then
 					local last = count == math.huge and 1 or count
 					for at = 1, last do
-						elementType = combineElement(elementType,
-						at == 1 and of(ctx, elementIdx)
-						or infer.valuesAt(ctx, elementIdx, at))
+						local value = at == 1 and held or infer.valuesAt(ctx, elementIdx, at)
+						elementType = combineElement(elementType, value)
+						literalElementType = combineLiteralElement(literalElementType, value)
 					end
 				else
-					elementType = combineElement(elementType, of(ctx, elementIdx))
+					elementType = combineElement(elementType, held)
+					literalElementType = combineLiteralElement(literalElementType, held)
 				end
 			else
-				elementType = combineElement(elementType, of(ctx, elementIdx))
+				elementType = combineElement(elementType, held)
+				literalElementType = combineLiteralElement(literalElementType, held)
 			end
 		end
 
@@ -875,7 +889,7 @@ local function computeOf(ctx, idx)
 		-- `{ [KIND.union] = { SLOT.members }, ... }` is a map keyed by those expressions. Its key
 		-- type is the union of the key expressions' types and its value type the union of the
 		-- values, so `pairs` reads one of each and a numeric key lets `#`/`ipairs` see the list.
-		local indexKey, indexValue, computedKeyType
+		local indexKey, indexValue, literalIndexValue, computedKeyType
 		if elementType ~= nil then indexKey, indexValue = "integer", elementType end
 		for fieldIndex = 1, tree:fieldCount(idx) do
 			if tree:fieldKind(idx, fieldIndex) == "key" then
@@ -894,6 +908,10 @@ local function computeOf(ctx, idx)
 						indexKey = indexKey == nil and word or (indexKey == word and word or "any")
 						local valueType = types.widenLiteral(held)
 						indexValue = indexValue and types.combine(indexValue, valueType) or valueType
+						-- The literal the key wrote is kept beside the widened signature, the way a
+						-- named field's is: the map is fixed to what was written until something
+						-- non-literal is stored.
+						literalIndexValue = literalIndexValue and types.combine(literalIndexValue, held) or held
 						computedKeyType = computedKeyType and types.combine(computedKeyType, keyType)
 							or keyType
 					end
@@ -1000,6 +1018,14 @@ local function computeOf(ctx, idx)
 			-- union of them can hold a field only some carry and still be a valid object.
 			result:setFlag(FLAG.INFERRED, true)
 		end
+		-- What the constructor wrote at its index signature, before the widening above: a declared
+		-- element union is compared with these values rather than with the family they widen to.
+		local literalIndexed = literalElementType
+		if literalIndexValue ~= nil then
+			literalIndexed = literalIndexed and types.combine(literalIndexed, literalIndexValue)
+				or literalIndexValue
+		end
+		if literalIndexed ~= nil then result:setLiteralIndexed(literalIndexed) end
 		ctx.building[idx] = nil
 	elseif kind == NODE_KIND["function"] then
 		-- One callable per function node: its return type is filled in from its own body, so it
@@ -1084,6 +1110,15 @@ local function computeOf(ctx, idx)
 		-- that read alone.
 		if field ~= nil and base:kind() == KIND.unknown and types.isMutable(result)
 		and not types.isNarrowed(result) then
+			result = memberPlaceholder(ctx, base, field)
+		end
+		-- A constructor's table literal gives the instance fields that a method reads through
+		-- `self`; the literal may be typed before those writes are learned, so a read of a field
+		-- the shape does not have yet is a placeholder rather than a settled nil, and the refine
+		-- pass reads it again once the writes have landed. Only `self` reads: a missing field of
+		-- any other value is the nil it reads at runtime.
+		if field ~= nil and result:kind() == KIND["nil"] and baseName == "self"
+			and types.isInferredShape(base) then
 			result = memberPlaceholder(ctx, base, field)
 		end
 		-- Reading a method off the value it belongs to hands back the function Lua stores: nothing
@@ -2031,23 +2066,68 @@ function infer.bind(pattern, actual, generics, bindings)
 		return
 	end
 	if pattern:kind() == KIND.union then
-		-- `---@param metatable? T` writes the type variable as one member of a union. A member
-		-- that already accepts the argument decides it, and only when none does is the variable
-		-- read from the argument, so `string|T` given a string leaves T alone.
-		local variable
+		-- `---@param metatable? T` writes the type variable as one member of a union. A member that
+		-- names no variable and already accepts the argument decides it, so `string|T` given a
+		-- string leaves T alone. A data shape that names one cannot decide it that way: `T[]`
+		-- accepts any list while T is unbound, and taking that for an answer left `T[]?` given an
+		-- `integer[]` with T unbound and the call's result a list of unknown. A callback member
+		-- (`comp?: fun(a: T, b: T)`) still decides by fitting: an unannotated callback's parameters
+		-- are what the call will hand it, not evidence of what T is.
+		---@type lye.Type[]
+		local variables = {}
+		---@type lye.Type[]
+		local concrete = {}
 		for index = 1, pattern:memberCount() do
 			local member = pattern:memberAt(index)
-			local memberName = member:kind() == KIND.extern and member:name()
-			if memberName and generics[memberName] ~= nil then
-				variable = variable or member
-			elseif types.satisfies(actual, member) then
-				return
+			local mentioned = {} ---@type table<string, lye.Type>
+			if member:kind() ~= KIND.fn then bindAny(member, generics, mentioned, {}) end
+			if next(mentioned) then
+				variables[#variables + 1] = member
+			else
+				concrete[#concrete + 1] = member
 			end
 		end
-		if variable ~= nil then
-			---@cast variable lye.Type
-			infer.bind(variable, actual, generics, bindings)
+		if #variables == 0 then return end
+		---@param value lye.Type
+		local function acceptedByConcrete(value)
+			for _, member in ipairs(concrete) do
+				if types.satisfies(value, member) then return true end
+			end
+			return false
 		end
+		-- An argument that is itself a union binds through the members no concrete member takes:
+		-- `T[]?` given an `integer[]?` reads T from the `integer[]`, not from the nil.
+		local remaining = actual
+		if actual:kind() == KIND.union then
+			---@type lye.Type[]
+			local kept = {}
+			for index = 1, actual:memberCount() do
+				local member = actual:memberAt(index)
+				if not acceptedByConcrete(member) then kept[#kept + 1] = member end
+			end
+			if #kept == 0 then return end
+			remaining = #kept == 1 and kept[1] or types.union(kept)
+		elseif acceptedByConcrete(actual) then
+			return
+		end
+		-- Among several members with variables, the one of the argument's own kind reads it
+		-- (`T|T[]` given a list binds through `T[]`); a bare variable takes anything else.
+		local chosen
+		for _, member in ipairs(variables) do
+			if member:kind() ~= KIND.extern and member:kind() == remaining:kind() then
+				chosen = member
+				break
+			end
+		end
+		if chosen == nil then
+			for _, member in ipairs(variables) do
+				if member:kind() == KIND.extern then
+					chosen = member
+					break
+				end
+			end
+		end
+		infer.bind(chosen or variables[1], remaining, generics, bindings)
 		return
 	end
 	local patternName = pattern:kind() == KIND.extern and pattern:name()
@@ -2080,13 +2160,36 @@ function infer.bind(pattern, actual, generics, bindings)
 	if pattern:kind() == KIND.fn and actual:kind() == KIND.fn then
 		for index = 1, pattern:paramCount() do
 			local actualParam = actual:paramAt(index)
-			if actualParam then
+			-- An unannotated callback parameter has no type of its own: what inference gives it
+			-- is a reading of the callback's body, and handing that reading back as the call's
+			-- argument makes the body decide the type it is checked against. `function(v) return
+			-- #v end` was read as `string|table`, which bound `T` and widened a string list.
+			-- Such a parameter says nothing, so it takes no part in binding.
+			if actualParam and not types.isOpaque(actualParam) and not types.isMutable(actualParam) then
 				infer.bind(pattern:paramAt(index), actualParam, generics, bindings)
 			end
 		end
 		return infer.bind(pattern:returns(), actual:returns(), generics, bindings)
 	end
-	if pattern:kind() ~= KIND.object then return end
+	if pattern:kind() == KIND.class then
+		-- A class carries its arguments, so `Box<T>` given `Box<number>` binds from them. Matching
+		-- the fields instead would read the class's own substitution once per field — the same
+		-- answer repeated — and a variable named only in the arguments would not bind at all.
+		-- A class of another name is nominal and says nothing; an object literal is accepted
+		-- structurally, so it falls through to the field walk below.
+		if actual:kind() == KIND.class then
+			if pattern:name() ~= actual:name() then return end
+			for index = 1, pattern:argCount() do
+				local actualArg = actual:argAt(index)
+				if actualArg then
+					infer.bind(pattern:argAt(index), actualArg, generics, bindings)
+				end
+			end
+			return
+		end
+		if actual:kind() ~= KIND.object then return end
+	end
+	if pattern:kind() ~= KIND.object and pattern:kind() ~= KIND.class then return end
 	local actualKind = actual:kind()
 	if actualKind == KIND.object or actualKind == KIND.class then
 		for name, field in pairs(pattern:fields() or {}) do

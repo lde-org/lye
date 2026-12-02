@@ -116,10 +116,94 @@ function phase.run(input)
 	-- batch's files is that file's node, so its findings and its interface are worked out by one
 	-- analysis.
 	local moduleInfo = {} ---@type table<string, lye.schedule.Node|false>
+	-- The node a file made, by the path it was resolved to. Every `require` of one module is one
+	-- edge, and a batch names a module from many files: without this each edge reads, lowers and
+	-- hashes the whole file again only to find the answer the first edge already made.
+	local nodeByPath = {} ---@type table<string, lye.schedule.Node|false>
+	---@param path string
+	---@param builtin string? the text the definitions ship, when the module is not a file
+	---@param owner string?
+	---@return lye.schedule.Node?
+	local function moduleNode(path, builtin, owner)
+		local known = nodeByPath[path]
+		if known ~= nil then return known or nil end
+		local node ---@type lye.schedule.Node?
+		if builtin then
+			local builtinSource = builtin
+			local written = plugins.lowered(path, builtinSource)
+			local key = plugins.analysisKey(path, written)
+			-- The definitions ship `ffi`, and the `.d.lua` file that writes them is often one of
+			-- the files being checked: it is the same text under an analysis key of its own, so a
+			-- batch file is the node rather than a second copy of the same work.
+			local batchPath = batchByKey[key]
+			if batchPath then
+				node = nodeByKey[key] or lazy[key] or groupsByKey[key]
+				if node then
+					moduleInfo[key] = node
+					nodeByPath[path] = node
+					return node
+				end
+				local ready = { id = key, kind = "module", weight = 0, isReady = true }
+				moduleInfo[key] = ready
+				nodeByPath[path] = ready
+				return ready
+			end
+			local held = moduleInfo[key]
+			if held ~= nil then
+				nodeByPath[path] = held or false
+				return held or nil
+			end
+			local isReady = store ~= nil
+				and interface.load(key, store --[[@as lye.check.Store ]], shared.textKey(written)) ~= nil
+			local builtinNode = {
+				id = key, kind = "module", path = path, source = builtinSource, written = written,
+				owner = owner, scopeRoot = owner, weight = #builtinSource, isReady = isReady,
+				isBuiltin = true,
+			}
+			moduleInfo[key] = builtinNode
+			nodeByPath[path] = builtinNode
+			return builtinNode
+		end
+		local source = shared.readSource(path)
+		if type(source) ~= "string" then
+			nodeByPath[path] = false
+			return nil
+		end
+		local written = plugins.lowered(path, source)
+		local key = plugins.analysisKey(path, written)
+		local held = moduleInfo[key]
+		if held ~= nil then
+			nodeByPath[path] = held or false
+			return held or nil
+		end
+		local batchPath = batchByKey[key]
+		if batchPath then
+			node = nodeByKey[key] or lazy[key] or groupsByKey[key]
+			if node then
+				moduleInfo[key] = node
+				nodeByPath[path] = node
+				return node
+			end
+			local ready = { id = key, kind = "module", weight = 0, isReady = true }
+			moduleInfo[key] = ready
+			nodeByPath[path] = ready
+			return ready
+		end
+		local moduleOwner = shared.packageOf(path) or owner
+		local isReady = store ~= nil and moduleOwner ~= nil
+			and interface.load(key, store --[[@as lye.check.Store ]], shared.textKey(written)) ~= nil
+		local moduleNodeHeld = {
+			id = key, kind = "module", path = path, source = source, written = written,
+			owner = moduleOwner, weight = #source, isReady = isReady,
+		}
+		moduleInfo[key] = moduleNodeHeld
+		nodeByPath[path] = moduleNodeHeld
+		return moduleNodeHeld
+	end
+
 	---@param owner string?
 	---@param name string
 	---@param from string? the file the `require` is written in, when the name is resolved from it
-	---@return lye.schedule.Node?
 	local function moduleAt(owner, name, from)
 		local found = owner and plugins.modulePath(owner, name) or nil
 		if not found and from then
@@ -133,65 +217,9 @@ function phase.run(input)
 		end
 		local builtin = not found and plugins.builtinModule(name) or nil
 		if not found and not builtin then return nil end
-		if not found then
-			local builtinSource = builtin --[[@as string ]]
-			local path = "<builtin>/" .. name
-			local written = plugins.lowered(path, builtinSource)
-			local key = plugins.analysisKey(path, written)
-			-- The definitions ship `ffi`, and the `.d.lua` file that writes them is often one of
-			-- the files being checked: it is the same text under an analysis key of its own, so a
-			-- batch file is the node rather than a second copy of the same work.
-			local batchPath = batchByKey[key]
-			if batchPath then
-				local node = nodeByKey[key] or lazy[key] or groupsByKey[key]
-				if node then
-					moduleInfo[key] = node
-					return node
-				end
-				local ready = { id = key, kind = "module", weight = 0, isReady = true }
-				moduleInfo[key] = ready
-				return ready
-			end
-			local held = moduleInfo[key]
-			if held ~= nil then return held or nil end
-			local isReady = store ~= nil
-				and interface.load(key, store --[[@as lye.check.Store ]], shared.textKey(written)) ~= nil
-			local node = {
-				id = key, kind = "module", path = path, source = builtinSource, written = written,
-				owner = owner, scopeRoot = owner, weight = #builtinSource, isReady = isReady,
-				isBuiltin = true,
-			}
-			moduleInfo[key] = node
-			return node
-		end
-		local source = shared.readSource(found --[[@as string ]])
-		if type(source) ~= "string" then return nil end
-		local written = plugins.lowered(found --[[@as string ]], source)
-		local key = plugins.analysisKey(found --[[@as string ]], written)
-		local held = moduleInfo[key]
-		if held ~= nil then return held or nil end
-		local batchPath = batchByKey[key]
-		if batchPath then
-			local node = nodeByKey[key] or lazy[key] or groupsByKey[key]
-			if node then
-				moduleInfo[key] = node
-				return node
-			end
-			local ready = { id = key, kind = "module", weight = 0, isReady = true }
-			moduleInfo[key] = ready
-			return ready
-		end
-		local moduleOwner = shared.packageOf(found) or owner
-		local isReady = store ~= nil and moduleOwner ~= nil
-			and interface.load(key, store --[[@as lye.check.Store ]], shared.textKey(written)) ~= nil
-		local node = {
-			id = key, kind = "module", path = found, source = source, written = written,
-			owner = moduleOwner, weight = #source, isReady = isReady,
-		}
-		moduleInfo[key] = node
-		return node
+		if not found then return moduleNode("<builtin>/" .. name, builtin, owner) end
+		return moduleNode(found --[[@as string ]], nil, owner)
 	end
-
 	local startedGraph = timing.detailed() and timing.now() or nil
 	local graph = schedule.graph(roots, moduleAt)
 	local units = schedule.units(graph)

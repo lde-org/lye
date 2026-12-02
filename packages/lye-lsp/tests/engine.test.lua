@@ -15,6 +15,7 @@ local language = require("lye-lsp.language")
 local document = require("lye-lsp.language.document")
 local cache = require("lye-lsp.cache")
 local timing = require("lye-lsp.timing")
+local json = require("lye-json")
 local position = require("lye-framework.position")
 
 local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")
@@ -101,23 +102,31 @@ local function call(lye, method, params)
 	return handler(lye.server, params, 1)
 end
 
---- Whether two answers carry the same data. `json.encode` visits a table in `pairs` order, which
---- is not stable across states, so the comparison is structural rather than of the bytes.
+--- Whether two answers carry the same data, as the client reads them: both are written as JSON
+--- and read back, and decoding tags a list and an object apart, so an empty list and an empty
+--- object differ the way they do on the wire. `json.encode` visits a table in `pairs` order, which
+--- is not stable across states, so the decoded structures are compared rather than the bytes.
 ---@param left unknown
 ---@param right unknown
 ---@return boolean
 local function same(left, right)
-	if type(left) ~= type(right) then return false end
-	if type(left) ~= "table" then return left == right end
-	---@cast left table<unknown, unknown>
-	---@cast right table<unknown, unknown>
-	for key, value in pairs(left) do
-		if not same(value, right[key]) then return false end
+	---@param a unknown
+	---@param b unknown
+	local function equal(a, b)
+		if type(a) ~= type(b) then return false end
+		if type(a) ~= "table" then return a == b end
+		---@cast a table<unknown, unknown>
+		---@cast b table<unknown, unknown>
+		if getmetatable(a) ~= getmetatable(b) then return false end
+		for key, value in pairs(a) do
+			if not equal(value, b[key]) then return false end
+		end
+		for key in pairs(b) do
+			if a[key] == nil then return false end
+		end
+		return true
 	end
-	for key in pairs(right) do
-		if left[key] == nil then return false end
-	end
-	return true
+	return equal(json.decode(json.encode(left)), json.decode(json.encode(right)))
 end
 
 ---@class lye.test.Main
@@ -192,8 +201,8 @@ test.it("answers diagnostics exactly as the in-process state after an edit", fun
 	local localAnswer = call(localState, "textDocument/diagnostic", DIAGNOSTIC)
 	local engineAnswer = engine.request("textDocument/diagnostic", DIAGNOSTIC)
 	test.truthy(same(engineAnswer, localAnswer), "the same diagnostics")
-	---@cast engineAnswer { items: unknown[] }
-	test.truthy(#engineAnswer.items > 0, "the edit is worth a diagnostic")
+	local decoded = json.decode(json.encode(engineAnswer)) --[[@as { items: unknown[] }]]
+	test.truthy(#decoded.items > 0, "the edit is worth a diagnostic")
 
 	-- The change's diagnostics were published through the engine's connection, like the server
 	-- publishing in its own thread; the main thread only forwards them.
@@ -206,6 +215,41 @@ test.it("answers diagnostics exactly as the in-process state after an edit", fun
 
 	engine.notify("textDocument/didSave", { textDocument = { uri = URI } })
 	test.falsy(engine.isDirty(URI), "saving clears the dirty document")
+	engine.close()
+end)
+
+test.it("writes an empty list from the engine as a list", function()
+	local localState, main, engine = opened()
+	-- A position with nothing to act on: every answer here is an empty list, which a client like
+	-- Zed refuses as `{}`.
+	local nowhere = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }
+	local requests = {
+		{ "textDocument/codeAction", { textDocument = { uri = URI }, range = nowhere, context = { diagnostics = {} } } },
+		{ "textDocument/documentColor", { textDocument = { uri = URI } } },
+		{ "textDocument/documentLink", { textDocument = { uri = URI } } },
+		{ "textDocument/documentHighlight", { textDocument = { uri = URI }, position = { line = 0, character = 0 } } },
+	}
+	for _, entry in ipairs(requests) do
+		local answer = engine.request(entry[1], entry[2])
+		test.equal(json.encode(answer), "[]", entry[1] .. " answers an empty list")
+		test.truthy(same(answer, call(localState, entry[1], entry[2])), entry[1] .. " is the in-process answer")
+	end
+	-- A clean document's diagnostics are an empty list too, and the notification that carries them
+	-- is what clears an editor's earlier errors.
+	local changes = { { text = SOURCE .. "\n" } }
+	engine.notify("textDocument/didChange", { textDocument = { uri = URI, version = 2 }, contentChanges = changes })
+	engine.flush()
+	engine.poll()
+	local seen = false
+	for _, entry in ipairs(main.published) do
+		if entry.method == framework.METHOD.publishDiagnostics then
+			seen = true
+			test.truthy(json.encode(entry.params):find('"diagnostics":[]', 1, true) ~= nil,
+				"an empty diagnostics list is written as a list: " .. json.encode(entry.params))
+		end
+	end
+	test.truthy(seen, "the clean document's diagnostics were published")
+	engine.notify("textDocument/didSave", { textDocument = { uri = URI } })
 	engine.close()
 end)
 

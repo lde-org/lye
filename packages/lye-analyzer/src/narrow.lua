@@ -175,10 +175,6 @@ local function readCondition(tree, idx, invert, signatures, resolve, isTypeCall,
 	if not idx then return nil end
 	local nodeKind = tree:kind(idx)
 
-	if nodeKind == NODE_KIND.unary and NEGATIONS[tree:op(idx)] then
-		return readCondition(tree, tree:operand(idx), not invert, signatures, resolve, isTypeCall, calleeOf)
-	end
-
 	-- `if isString(x) then`: a call whose declaration carries a predicate proves something about
 	-- the argument it names. The negative form is read as a statement instead, since it holds
 	-- wherever the call came back rather than only where its value is truthy.
@@ -315,8 +311,13 @@ local function readCondition(tree, idx, invert, signatures, resolve, isTypeCall,
 			---@cast subjectIdx integer?
 			---@cast literal integer?
 			local literalKind = literal and tree:kind(literal)
+			-- A boolean literal is a discriminant as much as a string or number one is: `ok: true`
+			-- and `ok: false` members are told apart by `parsed.ok`, and a `nil` field never
+			-- equals `true`.
 			if literal and subjectIdx
-				and (literalKind == NODE_KIND.string or literalKind == NODE_KIND.number)
+				and (literalKind == NODE_KIND.string or literalKind == NODE_KIND.number
+					or (literalKind == NODE_KIND.literal
+						and (tree:text(literal) == "true" or tree:text(literal) == "false")))
 				and oneFieldOn(tree, subjectIdx) then
 				local name, field = readSubject(tree, subjectIdx)
 				---@cast name string?
@@ -336,6 +337,16 @@ local function readCondition(tree, idx, invert, signatures, resolve, isTypeCall,
 	end
 end
 
+--- The order a scope's facts for one name are read in: by where each starts, then by the order it
+--- was added. A module function so every scope's sort uses the same one, rather than making a
+--- closure per list, which the trace compiler cannot record.
+---@param left { start: integer, order: integer? }
+---@param right { start: integer, order: integer? }
+local function factBefore(left, right)
+	if left.start ~= right.start then return left.start < right.start end
+	return (left.order or 0) < (right.order or 0)
+end
+
 --- Whether two conditions say the same thing about the same subject: a branch reached through
 --- either of them may rely on what they share.
 ---@param left lye.analyzer.Condition
@@ -345,6 +356,9 @@ local function sameCondition(left, right)
 	if left.name ~= right.name or left.field ~= right.field or left.kind ~= right.kind then
 		return false
 	end
+	-- Two alternatives lists are the same claim only when they are the same list: comparing the
+	-- fields of a disjunction would make unrelated ones look equal.
+	if left.kind == "any" then return false end
 	if left.kind == "type" or left.kind == "nottype"
 		or left.kind == "field" or left.kind == "notfield" then
 		local leftName = left.typeName or (left.type and types.display(left.type))
@@ -352,6 +366,65 @@ local function sameCondition(left, right)
 		return leftName ~= nil and leftName == rightName
 	end
 	return left.wantTruthy == right.wantTruthy
+end
+
+--- The alternatives a negated conjunction leaves, as one fact when they all speak about the same
+--- name and one of them is about a field. `not (a and b)` is satisfied by either negation, so what
+--- the branch keeps is the union of what each one keeps, not the intersection; only this mix needs
+--- that, because a name test and a field test cannot be written as one fact of the ordinary list.
+--- A side that proves nothing leaves the disjunction partly unknown, and a side holding several
+--- facts is a conjunction of its own, which a flat list of alternatives cannot spell: both are
+--- left unnarrowed rather than guessed at.
+---@param left lye.analyzer.Condition[]
+---@param right lye.analyzer.Condition[]
+---@return lye.analyzer.Condition?
+local function alternativesOf(left, right)
+	if #left ~= 1 or #right ~= 1 then return nil end
+	local alternatives = {}
+	local name
+	---@param held lye.analyzer.Condition
+	local function add(held)
+		if name ~= nil and held.name ~= name then return false end
+		name = held.name
+		alternatives[#alternatives + 1] = held
+		return true
+	end
+	local first, second = left[1], right[1]
+	---@type lye.analyzer.Condition[]
+	local flattened = { first }
+	if first.kind == "any" and first.alternatives then flattened = first.alternatives end
+	for _, held in ipairs(flattened) do
+		if not add(held) then return nil end
+	end
+	flattened = { second }
+	if second.kind == "any" and second.alternatives then flattened = second.alternatives end
+	for _, held in ipairs(flattened) do
+		if not add(held) then return nil end
+	end
+	if #alternatives == 0 then return nil end
+	-- Only a mix of a name test and a field test needs the union: each alone is either a fact the
+	-- ordinary list already carries or a shape the field reader handles by itself, and widening
+	-- those to a union would change answers the bug does not touch.
+	local hasField, hasName = false, false
+	for _, alternative in ipairs(alternatives) do
+		if alternative.field then hasField = true else hasName = true end
+	end
+	if not (hasField and hasName) then return nil end
+	---@cast name string
+	return { name = name, kind = "any", wantTruthy = false, alternatives = alternatives }
+end
+
+--- Whether an expression is written as a value that is always truthy, so `A and expr` fails
+--- exactly when `A` does. Only literals qualify: a number, a string, a table constructor, a
+--- function, and `true`. A name may be anything, so it is not one.
+---@param tree lye.Tree
+---@param idx integer?
+local function truthyConstant(tree, idx)
+	if not idx then return false end
+	local kind = tree:kind(idx)
+	if kind == NODE_KIND.number or kind == NODE_KIND.string or kind == NODE_KIND.table
+		or kind == NODE_KIND["function"] then return true end
+	return kind == NODE_KIND.literal and tree:text(idx) == "true"
 end
 
 ---@param tree lye.Tree
@@ -364,6 +437,13 @@ end
 ---@return lye.analyzer.Condition[]
 local function readConditions(tree, conditionIdx, invert, signatures, resolve, isTypeCall, calleeOf)
 	if not conditionIdx then return {} end
+	-- A `not` flips which truth of the rest of the condition guards the region. It is unwrapped
+	-- here rather than on a leaf, because this level has to break a conjunction or a disjunction
+	-- into its operands: `not (a and b)` is the negation of each side, which a leaf reader
+	-- cannot see.
+	if tree:kind(conditionIdx) == NODE_KIND.unary and NEGATIONS[tree:op(conditionIdx)] then
+		return readConditions(tree, tree:operand(conditionIdx), not invert, signatures, resolve, isTypeCall, calleeOf)
+	end
 	local op = tree:kind(conditionIdx) == NODE_KIND.binary and tree:op(conditionIdx) or nil
 	local isConjunction, isDisjunction = CONJUNCTIONS[op] == true, DISJUNCTIONS[op] == true
 	if isDisjunction and not invert then
@@ -400,6 +480,22 @@ local function readConditions(tree, conditionIdx, invert, signatures, resolve, i
 		return facts
 	end
 	if isConjunction or isDisjunction then
+		-- A negated conjunction is a disjunction of the two negations: the branch keeps what
+		-- either side keeps. That is a union of narrowings, not a list of facts applied in turn.
+		if isConjunction and invert then
+			local left = readConditions(tree, tree:left(conditionIdx), true,
+				signatures, resolve, isTypeCall, calleeOf)
+			local right = readConditions(tree, tree:right(conditionIdx), true,
+				signatures, resolve, isTypeCall, calleeOf)
+			-- A truthy literal cancels its side: `not (x == nil and 1)` holds exactly when `x ~= nil`,
+			-- because the literal can never be the false one. Without this the only shape read was
+			-- a name test paired with a field test about the same name, so the guard that reads
+			-- `x == nil and default or x + 1` narrowed nothing and the right operand read `x` as nil.
+			if #right == 0 and truthyConstant(tree, tree:right(conditionIdx)) then return left end
+			if #left == 0 and truthyConstant(tree, tree:left(conditionIdx)) then return right end
+			local any = alternativesOf(left, right)
+			return any and { any } or {}
+		end
 		-- Only one of the two keeps asserting the same operands once inverted.
 		if invert ~= isDisjunction then return {} end
 		local conditions = readConditions(tree, tree:left(conditionIdx), invert,
@@ -817,7 +913,17 @@ local function collectNarrowing(tree, byRecord, signatures, resolve, annotations
 		-- the write runs, and `current = current.parent` must still see `current.parent` from the
 		-- fact. Cutting the span here and remembering the disturbance is the whole invalidation.
 		local disturbance, disturbanceStop
-		if condition.field then
+		if condition.kind == "any" and condition.alternatives then
+			-- The fact reads either path, so a write to either one makes it stale. The earliest
+			-- such write is the end.
+			for _, alternative in ipairs(condition.alternatives) do
+				local at, atStop = firstDisturbance(start, stop, condition.name, alternative.field)
+				if at and (not disturbance or at < disturbance) then
+					disturbance, disturbanceStop = at, atStop
+				end
+			end
+			if disturbance then stop = disturbanceStop or disturbance end
+		elseif condition.field then
 			disturbance, disturbanceStop = firstDisturbance(start, stop, condition.name, condition.field)
 			if disturbance then
 				-- An assignment evaluates its value before it writes. A fact on `current.parent`
@@ -840,6 +946,7 @@ local function collectNarrowing(tree, byRecord, signatures, resolve, annotations
 			name = condition.name, field = condition.field, kind = condition.kind, order = factOrder,
 			wantTruthy = condition.wantTruthy, typeName = condition.typeName,
 			type = condition.type, guard = condition.guard, start = start, stop = stop,
+			alternatives = condition.alternatives,
 			disturbance = disturbance, disturbanceStop = disturbanceStop,
 			holdStop = holdStop, disturbanceScope = disturbanceScope, write = condition.write,
 			-- A write after this start means a closure defined here may read the name after the
@@ -1010,6 +1117,13 @@ local function collectNarrowing(tree, byRecord, signatures, resolve, annotations
 						if op == "or" and tree:kind(left) == NODE_KIND.binary
 						and CONJUNCTIONS[tree:op(left) or ""] then
 							conditions = invertedConjunction(left --[[@as integer]])
+							-- Pairing only works when both sides of the conjunction speak about one
+							-- name. A truthy literal needs no pairing: `x == nil and 1` is false
+							-- exactly when `x ~= nil`, so the other side's negation is the fact.
+							if #conditions == 0 then
+								conditions = readConditions(tree, left --[[@as integer]], true,
+									signatures, resolve, isTypeCall, calleeOf)
+							end
 						else
 							conditions = readConditions(tree, left, op == "or",
 								signatures, resolve, isTypeCall, calleeOf)
@@ -1267,10 +1381,7 @@ local function collectNarrowing(tree, byRecord, signatures, resolve, annotations
 	---@param scope lye.analyzer.Scope
 	local function sortFacts(scope)
 		for _, list in pairs(scope.facts) do
-			table.sort(list, function(left, right)
-				if left.start ~= right.start then return left.start < right.start end
-				return (left.order or 0) < (right.order or 0)
-			end)
+			table.sort(list, factBefore)
 		end
 	end
 	sortFacts(root)

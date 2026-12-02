@@ -337,6 +337,25 @@ local ROWS = "struct lye_type_row"
 local VECTOR = "struct lye_type_vector"
 local FIELD = "struct lye_field_entry"
 
+-- What the column cache points at once the arrays it named were replaced. Resetting `cachedIndex`
+-- alone makes the next read select the arena again, but until that read the old columns stay
+-- reachable from the cache: a session that went quiet after a compaction held a whole second set
+-- of them (3 MiB in an edit of this repository). Nothing reads these; they only stand in.
+local NO_ROWS = ffi.new(ROWS .. "[1]")
+local NO_VECTORS = ffi.new(VECTOR .. "[1]")
+local NO_FIELDS = ffi.new(FIELD .. "[1]")
+local NO_IDS = ffi.new("uint32_t[1]")
+
+--- Let go of the arrays a collection replaced, so the next read selects the arena again.
+local function forgetColumns()
+	cachedIndex = 0
+	cachedRows, cachedHandles, cachedStrings = NO_ROWS, {}, {}
+	cachedVectors, cachedSlab = NO_VECTORS, NO_IDS
+	cachedFieldSlab, cachedFieldHeads, cachedFieldCounts = NO_FIELDS, NO_IDS, NO_IDS
+	cachedSide, cachedMeta = {}, {}
+	cachedStringIds = {}
+end
+
 --- A fresh arena. The type system and its consumers share one by default: a type outlives the
 --- analysis that built it whenever a module interface or a workspace declaration keeps it, so a
 --- single process arena is the safe Stage A lifetime. `collect` reclaims a row whose handle the
@@ -1605,7 +1624,7 @@ function Arena:collect()
 	self.allocated = 0
 	self.collectAt = math.max(64, math.floor(livePressure / 2))
 	-- The arrays the column cache names were replaced; the next read selects the arena again.
-	if cachedIndex == self.index then cachedIndex = 0 end
+	if cachedIndex == self.index then forgetColumns() end
 	columnsGrew(self)
 	return {
 		rows = count, live = liveCount, free = #freeRows,
@@ -1616,9 +1635,9 @@ function Arena:collect()
 end
 
 --- Reclaim the rows no live handle reaches, and renumber the ones that survive to `1..live`, at a
---- point where no analysis holds a raw id. Off by default while the renumbering is unproven: a raw
+--- point where no analysis holds a raw id. On by default; `LYE_ARENA_COMPACT=0` turns it off. A raw
 --- id held anywhere outside this module across a collection is not remapped, and the direct column
---- readers would then index a column with it. `LYE_ARENA_COMPACT=1` turns it on for the proving.
+--- readers would then index a column with it.
 ---
 --- A full collector cycle runs first, so the weak handle table holds exactly the handles a Lua
 --- value still holds: those rows are the roots, beside the pinned ones. The mark walks every id
@@ -1775,9 +1794,13 @@ function Arena:compact()
 
 	-- The arrays the rows, the vector headers and the side mask go into are sized for what
 	-- survives, with room for the next document to grow into; a collection between documents is
-	-- cheaper than a resident set that keeps the session's peak for the whole session.
+	-- cheaper than a resident set that keeps the session's peak for the whole session. The room is
+	-- never more than the arrays already had: an edit's compaction that sized 23052 live rows by
+	-- the rule alone went from 32768 to 65536 rows, holding more after the collection than before
+	-- it, and growing when a document needs it is `grow`'s job.
 	local capacity = 256
 	while capacity < math.max(256, liveCount + bit.rshift(liveCount, 1)) do capacity = capacity * 2 end
+	capacity = math.min(capacity, self.capacity)
 	local compactRows = ffi.new(ROWS .. "[?]", capacity + 1)
 	local compactSideMask = ffi.new("uint32_t[?]", capacity + 1)
 
@@ -1870,6 +1893,7 @@ function Arena:compact()
 	end
 	local mapCapacity = 64
 	while mapCapacity < math.max(64, liveMaps + bit.rshift(liveMaps, 2)) do mapCapacity = mapCapacity * 2 end
+	mapCapacity = math.min(mapCapacity, self.mapCapacity)
 	local compactFieldHeads = ffi.new("uint32_t[?]", mapCapacity + 1)
 	local compactFieldCounts = ffi.new("uint32_t[?]", mapCapacity + 1)
 	local compactFieldCaps = ffi.new("uint32_t[?]", mapCapacity + 1)
@@ -2017,7 +2041,7 @@ function Arena:compact()
 	self.allocated = 0
 	self.collectAt = math.max(64, math.floor(livePressure / 2))
 	-- The arrays the column cache names were replaced; the next read selects the arena again.
-	if cachedIndex == self.index then cachedIndex = 0 end
+	if cachedIndex == self.index then forgetColumns() end
 	columnsGrew(self)
 	-- Whatever outside this module is keyed by a raw id rebuilds itself from the remap now. The
 	-- table is the only record of the old ids; a callback must not keep it.
@@ -2296,6 +2320,34 @@ local function partListOf(self, slot)
 		end
 	end
 	return out
+end
+
+--- The arena a handle belongs to and the row it names. A handle's Lua identity is not promised:
+--- the handle table interns weakly and makes the handle again on demand when the Lua side holds
+--- none, so a table that has to remember one row across calls keys it by these numbers rather
+--- than by the handle object it happened to hold.
+---@return integer arena
+---@return integer id
+function Type:identity()
+	return self.arena, self.id
+end
+
+--- How many fields the row keeps, for a reader that walks them without building the map.
+---@return integer
+function Type:fieldCount()
+	if self.arena ~= cachedIndex then selectArena(self.arena) end
+	return cachedFieldCounts[cachedRows[self.id].map]
+end
+
+--- The value of the field at one position, for a reader that walks the fields in order. The map
+--- a `fields()` call builds is a table per row per reader; a walk over a shape only needs the
+--- values, and `mentions` is asked it for every argument of every call.
+---@param index integer
+---@return lye.Type?
+function Type:fieldValueAt(index)
+	if self.arena ~= cachedIndex then selectArena(self.arena) end
+	local head = cachedFieldHeads[cachedRows[self.id].map]
+	return cachedHandles[cachedFieldSlab[head + index - 1].type]
 end
 
 ---@return table<string, lye.Type>
@@ -2835,20 +2887,62 @@ function Type:setParams(values) setVectorOf(self, SLOT.params, values) end
 ---@param value lye.Type
 function Type:setParam(index, value) vectorSetOf(self, SLOT.params, index, value) end
 
+--- The callable whose result list this one reads while it has none of its own. A method read
+--- through `.` is a copy with a receiver in front of its parameters, and the body's results
+--- settle on the callable the field holds rather than on that copy; one made before they did
+--- answered `unknown` for every result after the first.
+---@return lye.Type?
+function Type:valuesFrom()
+	if self.arena ~= cachedIndex then selectArena(self.arena) end
+	local held = cachedSide.valuesFrom
+	return held and held[self.id] or nil
+end
+
+---@param value lye.Type?
+function Type:setValuesFrom(value)
+	selectArena(self.arena)
+	setSideOf(self, "valuesFrom", value)
+end
+
 ---@return lye.Type[]
-function Type:values() return vectorListOf(self, SLOT.values) end
+function Type:values()
+	local list = vectorListOf(self, SLOT.values)
+	if #list ~= 0 then return list end
+	local source = self:valuesFrom()
+	return source ~= nil and source:values() or list
+end
 
 ---@return integer
-function Type:valueCount() return vectorCountOf(self, SLOT.values) end
+function Type:valueCount()
+	local count = vectorCountOf(self, SLOT.values)
+	if count ~= 0 then return count end
+	local source = self:valuesFrom()
+	return source ~= nil and source:valueCount() or 0
+end
 
 ---@param index integer
 ---@return lye.Type
-function Type:valueAt(index) return vectorAtOf(self, SLOT.values, index) end
+function Type:valueAt(index)
+	if index >= 1 and index <= vectorCountOf(self, SLOT.values) then
+		return vectorAtOf(self, SLOT.values, index)
+	end
+	local source = self:valuesFrom()
+	if source ~= nil then return source:valueAt(index) end
+	return vectorAtOf(self, SLOT.values, index)
+end
 
-function Type:eachValue() return vectorNext[SLOT.values], self, 0 end
+function Type:eachValue()
+	local source = vectorCountOf(self, SLOT.values) == 0 and self:valuesFrom() or nil
+	if source ~= nil then return source:eachValue() end
+	return vectorNext[SLOT.values], self, 0
+end
 
 ---@param values lye.Type[]?
-function Type:setValues(values) setVectorOf(self, SLOT.values, values) end
+function Type:setValues(values)
+	selectArena(self.arena)
+	setVectorOf(self, SLOT.values, values)
+	if values ~= nil then self:setValuesFrom(nil) end
+end
 
 ---@param index integer
 ---@param value lye.Type

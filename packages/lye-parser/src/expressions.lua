@@ -200,10 +200,9 @@ local function parseUnary(self, allowTernaryColon)
 		end
 		local bodyIdx = parseBinary(self, 1, allowTernaryColon)
 		if written then popScope(self, tree:stop(bodyIdx)) end
-		-- A bare arrow's body is not re-parented: the old emission passed a list where the child
-		-- id belonged, so `x -> e` leaves `e` parentless until the chunk adopts it. The field
-		-- form `|a| -> e` does parent its body, and that difference is what callers see.
-		idx = emit(self, AST["function"], startOffset, tree:stop(bodyIdx))
+		-- The body is the function's result, so it is emitted as the child: a call written there
+		-- is an expression the arrow returns, not a statement of the block that discards it.
+		idx = emit(self, AST["function"], startOffset, tree:stop(bodyIdx), bodyIdx)
 		tree:setFlag(idx, FLAG.FUNCTION)
 		tree:setFlag(idx, FLAG.ARROW)
 		tree:setFlag(idx, FLAG.BARE_ARROW)

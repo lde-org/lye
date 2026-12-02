@@ -391,7 +391,11 @@ function types.withReceiver(receiver, type)
 	local params = { receiver }
 	for index = 1, type:paramCount() do params[index + 1] = type:paramAt(index) end
 	local out = types.fn(params, type:returns(), type:isVariadic(), type:isSpread(), type:variadic())
-	out:setValues(type:values())
+	-- The result list may not exist yet: a body's answers settle after a read of its field. The
+	-- copy reads the callable's list for as long as it has none of its own, rather than freezing
+	-- the empty one it saw.
+	local values = type:values()
+	if #values > 0 then out:setValues(values) else out:setValuesFrom(type) end
 	out:setSpread(type:spread())
 	out:setGenerics(type:generics())
 	out:setConstraints(type:constraints())
@@ -633,15 +637,80 @@ function types.widenLiteral(held)
 	return held
 end
 
---- A cheap identity for a union member. Primitive variants are the common case and their display
---- is a string allocation; shapes and callables keep the full rendering so equal copies collapse.
---- The kind is an integer (`arena.KIND`), so these are branches the JIT folds, not string compares.
----@param member lye.Type
+local unionKey
+
+--- A key for a shape's own structure, rather than one for what it renders as. A rendering is not
+--- evidence: it is cached while shapes are still growing (a write leaves the old text behind),
+--- it elides large shapes, and two different types can spell the same. A union that decided by
+--- rendering kept a member that had already become the other one, and named one type twice.
+--- The walk is bounded so a recursive shape ends; at the bound a member names its kind alone,
+--- which can only split two members apart, never merge two that hold different things.
+---@param held lye.Type
+---@param depth integer
 ---@return string
-local function unionKey(member)
+local function shapeKey(held, depth)
+	local row = ROWS[held.id]
+	local kind = row.kind
+	if kind == KIND.array then
+		if depth <= 0 then return "A" end
+		return "A[" .. shapeKey(HANDLES[row.a], depth - 1) .. "]"
+	end
+	if kind ~= KIND.object then return unionKey(held, depth) end
+	if depth <= 0 then return "o" end
+	local map = row.map
+	local head, count = FIELD_HEADS[map], FIELD_COUNTS[map]
+	local keyKind
+	if bit.band(row.flags, FLAG.HAS_INDEXED) ~= 0 then
+		local keyName = STRINGS[row.c]
+		if row.d ~= 0 then
+			local keyType = HANDLES[row.d]
+			local keyVariant = keyType:kind()
+			if keyVariant == KIND.string then keyKind = "s"
+			elseif keyVariant == KIND.number then keyKind = "n"
+			elseif keyVariant == KIND.any then keyKind = "a"
+			else keyKind = shapeKey(keyType, depth - 1) end
+		elseif keyName == "string" then keyKind = "s"
+		elseif keyName == "number" or keyName == "integer" then keyKind = "n"
+		elseif keyName == "any" then keyKind = "a"
+		else keyKind = keyName end
+	end
+	local element = row.e ~= 0 and shapeKey(HANDLES[row.e], depth - 1) or "?"
+	if count == 0 then
+		if keyKind == nil then return KIND_NAME[KIND.table] end
+		if keyKind == "n" then return "A[" .. element .. "]" end
+		return "T[" .. tostring(keyKind) .. ">" .. element .. "]"
+	end
+	local parts = {}
+	for index = 1, count do
+		local entry = FIELD_SLAB[head + index - 1]
+		parts[#parts + 1] = STRINGS[entry.name] .. ":" .. shapeKey(HANDLES[entry.type], depth - 1)
+	end
+	local indexed = keyKind ~= nil and "[" .. tostring(keyKind) .. ">" .. element .. "]" or ""
+	return "o{" .. table.concat(parts, ",") .. "}" .. indexed
+end
+
+--- A cheap identity for a union member. Primitive variants are the common case and their display
+--- is a string allocation; shapes are compared by the structure they hold, not the text they
+--- render as. The kind is an integer (`arena.KIND`), so these are branches the JIT folds.
+---@param member lye.Type
+---@param depth integer?
+---@return string
+function unionKey(member, depth)
+	depth = depth or 3
 	local row = ROWS[member.id]
 	local variant = row.kind
-	if (variant == KIND.union or variant == KIND.intersection) and row.a ~= 0 then
+	if variant == KIND.union and row.a ~= 0 then
+		local name = member:aliasName()
+		if name ~= nil then return "A" .. name end
+		if depth <= 0 then return "U" end
+		local parts = {}
+		for index = 1, memberCountOf(member.id) do
+			parts[index] = unionKey(memberAtId(member.id, index), depth - 1)
+		end
+		table.sort(parts)
+		return "U(" .. table.concat(parts, ",") .. ")"
+	end
+	if variant == KIND.intersection and row.a ~= 0 then
 		return types.display(member)
 	end
 	if variant == KIND.number then
@@ -654,6 +723,7 @@ local function unionKey(member)
 	end
 	if variant == KIND.extern then return "e" .. STRINGS[row.a] end
 	if variant == KIND.class then return types.display(member) end
+	if variant == KIND.object or variant == KIND.array then return shapeKey(member, depth) end
 	if variant == KIND.string or variant == KIND["nil"] or variant == KIND.void or variant == KIND.table
 		or variant == KIND.never or variant == KIND.any or variant == KIND.unknown then
 		return KIND_NAME[variant]
@@ -2163,16 +2233,32 @@ local function compareFits(type, constraint, depth, seen)
 		-- than the constraint hands it has to make each extra one optional: the caller omits it,
 		-- and `raise(message, info?)` is a `fun(message: string)`.
 		local haveCount, wantCount = VECTORS[ROWS[type.id].vecBase + PARAMS_AT].count, VECTORS[ROWS[constraint.id].vecBase + PARAMS_AT].count
-		if not type:isVariadic() and not constraint:isVariadic() and haveCount > wantCount then
-			local head = VECTORS[ROWS[type.id].vecBase + PARAMS_AT].head
-			for index = wantCount + 1, haveCount do
+		-- A method declared with `:` keeps its parameters without the receiver; a signature that
+		-- spells `self` keeps it first. The two are the same callable, so the side that spells the
+		-- receiver skips it and the rest line up: `{ onClick = Btn.onClick }` fits a class whose
+		-- `onClick` was written `function Btn:onClick(x)`. Only a receiver actually spelled is
+		-- skipped: a `fun()` that names none is not a method written the long way, and skipping a
+		-- parameter it does not have read the slot before its list.
+		local haveSkip, wantSkip = 0, 0
+		if constraint:implicitSelf() and not type:implicitSelf() and haveCount >= 1
+		and (type:isMethod() or type:isReceiverParam()) then
+			haveSkip = 1
+		elseif type:implicitSelf() and not constraint:implicitSelf() and wantCount >= 1
+		and (constraint:isMethod() or constraint:isReceiverParam()) then
+			wantSkip = 1
+		end
+		local haveRest, wantRest = haveCount - haveSkip, wantCount - wantSkip
+		if not type:isVariadic() and not constraint:isVariadic() and haveRest > wantRest then
+			local head = VECTORS[ROWS[type.id].vecBase + PARAMS_AT].head + haveSkip
+			for index = wantRest + 1, haveRest do
 				if not fits(types.NIL_TYPE, HANDLES[SLAB[head + index - 1]], depth + 1, seen) then return false end
 			end
 		end
-		local wantHead, haveHead = VECTORS[ROWS[constraint.id].vecBase + PARAMS_AT].head, VECTORS[ROWS[type.id].vecBase + PARAMS_AT].head
-		for index = 1, wantCount do
+		local wantHead = VECTORS[ROWS[constraint.id].vecBase + PARAMS_AT].head + wantSkip
+		local haveHead = VECTORS[ROWS[type.id].vecBase + PARAMS_AT].head + haveSkip
+		for index = 1, wantRest do
 			local wanted = HANDLES[SLAB[wantHead + index - 1]]
-			local have = (index <= haveCount and HANDLES[SLAB[haveHead + index - 1]]) or types.UNKNOWN_TYPE
+			local have = (index <= haveRest and HANDLES[SLAB[haveHead + index - 1]]) or types.UNKNOWN_TYPE
 			-- Contravariant: the value has to accept what the constraint will pass it. This is a
 			-- promise about what the callee's body receives, not a value being passed, so the
 			-- lattice's loose `fits(unknown, X)` rule cannot stand in for it: a target that says
@@ -2215,11 +2301,19 @@ local function compareFits(type, constraint, depth, seen)
 		if type:kind() == KIND.object then
 			local indexed = type:indexed()
 			if indexed and (indexed.key == "integer" or indexed.key == "number") then
-				return fits(indexed.type, constraint:element(), depth + 1, seen)
+				if fits(indexed.type, constraint:element(), depth + 1, seen) then return true end
+				-- The elements widen for later writes, so the family a constructor wrote is
+				-- `string[]`; the literals it actually holds are what a declared union accepts.
+				local literals = type:isInferred() and not type:isLiteralIndexedPoisoned()
+					and type:literalIndexed() or nil
+				return types.isType(literals) and fits(literals, constraint:element(), depth + 1, seen)
 			end
 		end
 		if type:kind() ~= KIND.array then return false end
-		return fits(type:element(), constraint:element(), depth + 1, seen)
+		if fits(type:element(), constraint:element(), depth + 1, seen) then return true end
+		local literals = type:isInferred() and not type:isLiteralIndexedPoisoned()
+			and type:literalIndexed() or nil
+		return types.isType(literals) and fits(literals, constraint:element(), depth + 1, seen)
 	end
 
 	if constraint:kind() == KIND.object then
@@ -3120,6 +3214,11 @@ local METAMETHODS = {
 ---@return lye.Type
 function types.withMetatable(type, metatable)
 	if not metatable or types.isMutable(type) then return type end
+	-- A callable's metatable slot is also where its variadic parameter lives, and Lua cannot give
+	-- a function a metatable of its own anyway (`setmetatable` refuses one): keeping the initializer's
+	-- metatable on a written callable type overwrote the signature the writer declared, turning
+	-- `fun(...): T` into a callable whose varargs were the metatable object.
+	if type:kind() == KIND.fn then return type end
 	-- A shallow row copy shares every child slice, which is the shallow table copy this replaces;
 	-- the metatable is the one field the copy changes.
 	local copy = shared:copyRow(type.id)
@@ -3496,11 +3595,13 @@ local function signatureReturnContinues(piece)
 	local openAt = piece:find("(", 1, true)
 	if not openAt then return false end
 	local depth, closeAt = 0, nil
+	-- A byte compare, not `piece:sub(index, index)`: the one-char string was an allocation per
+	-- byte of every signature written inside a union.
 	for index = openAt, #piece do
-		local char = piece:sub(index, index)
-		if char == "(" then
+		local byte = piece:byte(index)
+		if byte == 40 then
 			depth += 1
-		elseif char == ")" then
+		elseif byte == 41 then
 			depth -= 1
 			if depth == 0 then closeAt = index break end
 		end
@@ -3517,18 +3618,20 @@ end
 ---@return string[]
 local function splitTopLevel(text, separator)
 	local parts, depth, from = {}, 0, 1
+	-- The closing quote's byte, nil outside a string.
 	local quote, template = nil, false
 	local at = 1
+	-- Bytes, not one-char strings: `text:sub(at, at)` made a string per byte of every type text
+	-- read, and `splitTopLevel` runs on every comma list and union the definitions spell.
 	while at <= #text do
-		local char = text:sub(at, at)
 		local byte = text:byte(at)
 		if template then
-			if char == "`" then template = false end
-		elseif quote then
-			if char == "\\" then at += 1
-			elseif char == quote then quote = nil end
-		elseif char == "`" then template = true
-		elseif char == '"' or char == "'" then quote = char
+			if byte == 96 then template = false end
+		elseif quote ~= nil then
+			if byte == 92 then at += 1
+			elseif byte == quote then quote = nil end
+		elseif byte == 96 then template = true
+		elseif byte == 34 or byte == 39 then quote = byte
 		elseif byte == 40 or byte == 123 or byte == 60 or byte == 91 then
 			depth += 1
 		elseif byte == 41 or byte == 125 or byte == 62 or byte == 93 then
@@ -3841,7 +3944,12 @@ local function parseFn(text, resolve)
 	local params, isVariadic, variadic, method = {}, false, nil, false
 	for index, part in ipairs(splitParams(text:sub(openAt + 1, closeAt - 1))) do
 		local one = part:gsub("^%s+", ""):gsub("%s+$", "")
-		if index == 1 and one:match("^self[%s%?:]") then method = true end
+		-- `fun(self, mode: string)` names the receiver without typing it, which LuaLS reads as
+		-- "a method". Reading the bare word as a type looked up a class called `self`; the
+		-- receiver is still a parameter position, so an unknown stands there and a `:` call
+		-- skips it rather than checking the first argument against it.
+		local bareSelf = index == 1 and one:match("^self%??$") ~= nil
+		if bareSelf or (index == 1 and one:match("^self[%s%?:]")) then method = true end
 		if one == "..." or one:match("^%.%.%.[%s:]*") then
 			isVariadic = true
 			-- `fun(...: string|number)` says what the extra arguments take, which is what a
@@ -3858,7 +3966,9 @@ local function parseFn(text, resolve)
 			local hasMarker = typeText:sub(-1) == "?" and not hasReturn(typeText)
 			if hasMarker then typeText = typeText:sub(1, -2) end
 			local optional = marker == "?" or hasMarker
-			local paramType = types.parse(typeText, resolve) or types.UNKNOWN_TYPE
+			-- A bare `self` was already read as the receiver marker. Resolving that word as a
+			-- type is what named a class that does not exist, so the position holds an unknown.
+			local paramType = bareSelf and types.UNKNOWN_TYPE or types.parse(typeText, resolve) or types.UNKNOWN_TYPE
 			if optional then paramType = types.union({ paramType, types.NIL_TYPE }) end
 			params[#params + 1] = paramType
 		end
@@ -4043,6 +4153,12 @@ local function substituted(type, bindings, seen)
 			named:setAliasName(type:aliasName())
 			replaced = named
 		end
+		-- A union that collapsed to one member — `T?` with `T` bound to `unknown` is `unknown` —
+		-- is that member. Promoting it into the mutable placeholder built for a recursive walk
+		-- left a *mutable* unknown, which a promise check reads as a value still being worked out
+		-- rather than one nothing is known about: `---@return fun(): T?` then disagreed with its
+		-- own body even though both sides printed `unknown`.
+		if kindOf(replaced) ~= KIND.union then return replaced end
 		types.promote(out, replaced)
 		return out
 	end
@@ -5212,6 +5328,17 @@ local function opaqueWhere(declared, actual, seen, depth)
 	return nil
 end
 
+-- The walk's two tables are kept and reused: `mentions` runs for every argument of every call
+-- whose parameter is a container, and a `seen` set plus a `stack` per call was one of the
+-- analysis's larger allocation sites. The walk calls no user code, so one pair is enough.
+-- `seen` holds row ids only; the stack holds handles and is cleared before returning, so it
+-- does not keep a row alive past the call.
+---@type table<integer, integer>
+local mentionSeen = {}
+---@type lye.Type[]
+local mentionStack = {}
+local mentionGeneration = 0
+
 --- Whether a type names any of the given identifiers anywhere inside it. A written signature's
 --- `T` is the type variable a call binds, and a shape that still names one is not that shape yet:
 --- `T[]` handed an empty table says nothing about the elements until the call binds `T`.
@@ -5221,22 +5348,25 @@ end
 function types.mentions(held, names)
 	if names == nil then return false end
 	-- A type can contain itself — a class with a field of its own type, a function returning
-	-- itself — so the walk keeps the rows it has entered and visits each once.
-	---@type table<integer, boolean>
-	local seen = {}
-	---@type (lye.Type|string|nil)[]
-	local stack = { held }
-	local count = 1
+	-- itself — so the walk keeps the rows it has entered and visits each once. A generation
+	-- stamp makes the remembered set belong to this call without clearing it.
+	mentionGeneration += 1
+	local generation = mentionGeneration
+	local seen, stack = mentionSeen, mentionStack
+	stack[1] = held
+	local count, peak = 1, 1
 	while count > 0 do
 		local current = stack[count]
 		count -= 1
-		if current ~= nil and not seen[current.id] then
-			---@cast current lye.Type
-			seen[current.id] = true
+		if current ~= nil and seen[current.id] ~= generation then
+			seen[current.id] = generation
 			local kind = current:kind()
 			if kind == KIND.extern then
 				local name = current:name()
-				if name ~= nil and names[name] ~= nil then return true end
+				if name ~= nil and names[name] ~= nil then
+					for index = 1, peak do stack[index] = nil end
+					return true
+				end
 			elseif kind == KIND.array then
 				count += 1
 				stack[count] = current:element()
@@ -5246,10 +5376,10 @@ function types.mentions(held, names)
 					stack[count] = current:memberAt(index)
 				end
 			elseif kind == KIND.object or kind == KIND.class then
-				local fields = current:fields()
-				for _, field in pairs(fields or {}) do
+				local fieldCount = current:fieldCount()
+				for index = 1, fieldCount do
 					count += 1
-					stack[count] = field
+					stack[count] = current:fieldValueAt(index)
 				end
 				local indexed = current:indexed()
 				if indexed then
@@ -5257,8 +5387,10 @@ function types.mentions(held, names)
 					stack[count] = indexed.type
 				end
 			end
+			if count > peak then peak = count end
 		end
 	end
+	for index = 1, peak do stack[index] = nil end
 	return false
 end
 

@@ -82,11 +82,16 @@ local VALID = {
 	"local f = function(a, b) return a ? b : a end",
 	"local t = { f = x -> x * 2, g = |n| -> n + 1 }",
 	"if a ? b : c then return t?.x ?? 0 end",
+	-- Lua's loader drops a first line that names an interpreter; the dialect does the same.
+	"#!/usr/bin/env lua\nprint(1)",
 }
 
 local INVALID = {
 	"local = 1",
 	"if then end",
+	-- Only the first line is the interpreter's: the same text below it is syntax the engine
+	-- refuses, so a parser that skipped it anywhere would accept a file Lua cannot run.
+	"print(1)\n#!/usr/bin/env lua\n",
 	"function end",
 	"local x = ",
 	"return return",

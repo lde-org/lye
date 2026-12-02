@@ -13,6 +13,7 @@
 local ffi = require("ffi")
 local json = require("lye-json")
 local fs = require("fs")
+local framework = require("lye-framework")
 local position = require("lye-framework.position")
 local query = require("lye-lsp.language.query")
 local records = require("lye-lsp.language.records")
@@ -57,14 +58,6 @@ function router.forward(host, method, params)
 	return engine.request(method, params)
 end
 
---- Forward a notification to the engine thread.
----@param host lye.Host
----@param method string
----@param params lye.lsp.Params
-function router.notify(host, method, params)
-	engine.notify(method, params)
-end
-
 --- A clean document's record and text, or nil when the editor has edited it or the indexer has
 --- not written it.
 ---@param host lye.Host
@@ -96,6 +89,36 @@ local function factsOf(opened)
 	if type(raw) ~= "table" then return nil end
 	value = raw
 	return value
+end
+
+--- Forward a notification to the engine, or answer it from the record.
+---
+--- A clean document whose record answers its requests needs no engine: starting the thread would
+--- analyse the file the record already froze, spend its memory, and publish the same diagnostics.
+--- The record's diagnostics are published here instead, and the open is replayed to the engine the
+--- moment a message actually needs it.
+---@param host lye.Host
+---@param method string
+---@param params lye.lsp.Params
+function router.notify(host, method, params)
+	if method == framework.METHOD.didOpen then
+		engine.observe(method, params)
+		local uri = params.textDocument?.uri
+		if type(uri) == "string" and not router.dirty(host, uri) then
+			local opened = clean(host, uri)
+			if opened then
+				local items = opened.record:section("diagnostics")
+				if type(items) == "table" then
+					opened.server:notify(framework.METHOD.publishDiagnostics, {
+						uri = opened.uri, diagnostics = items, version = opened.version,
+					})
+				end
+				engine.defer(method, params)
+				return
+			end
+		end
+	end
+	engine.notify(method, params)
 end
 
 ---@param opened lye.RouterDocument
@@ -508,10 +531,11 @@ local function diagnostic(opened)
 	local value ---@type lye.lsp.Diagnostic[]?
 	local raw = opened.record:section("diagnostics")
 	if type(raw) == "table" then value = raw end
+	-- A record read back from disk has no `json.array` tag: an empty list would be written `{}`.
 	return {
 		kind = "full",
 		resultId = opened.uri .. ":" .. tostring(opened.version or 0),
-		items = value or {},
+		items = json.array(value or {}),
 	}
 end
 
@@ -519,7 +543,8 @@ end
 ---@return lye.lsp.TokenAnswer
 local function tokens(opened)
 	local value ---@type lye.lsp.TokenAnswer
-	value = { data = {} }
+	local noData = {} ---@type integer[]
+	value = { data = json.array(noData) }
 	local bytes = opened.record:section("tokens")
 	if type(bytes) == "string" and #bytes >= 20 then
 		local count = math.floor(#bytes / 20)
@@ -614,7 +639,7 @@ local function workspaceDiagnostics(host)
 		local raw = record:section("diagnostics")
 		if type(raw) == "table" then value = raw end
 		items[#items + 1] = {
-			uri = uri, version = nil, kind = "full", resultId = uri, items = value or {},
+			uri = uri, version = nil, kind = "full", resultId = uri, items = json.array(value or {}),
 		}
 	end)
 	if not any then return nil end

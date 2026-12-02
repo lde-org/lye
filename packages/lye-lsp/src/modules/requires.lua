@@ -47,13 +47,21 @@ function requires.requiresCurrent(self,entry)
 	for _, required in pairs(entry.requires or {}) do
 		if required.path then
 			local held = self.entries[required.path]
+			local trusted = held == nil and self.trusted[required.path] or nil
+			-- A require whose answer this session never loaded is answered by what the entry that
+			-- named it recorded: the dependency's own persisted entry says the same thing, and
+			-- decoding it only to compare a hash is what made a warm lookup read the whole
+			-- closure. Evidence this session holds or clears still wins; an invalidation drops
+			-- the dependents whose records named the path.
+			local textHash = held and held.textHash or trusted and trusted.textHash
+			local typeHash = held and held.typeHash or trusted and trusted.typeHash
 			-- A require whose entry is gone cannot be shown to still say the same thing. The plan
 			-- makes a missing require entry a miss: re-analyzing this module is cheaper than
 			-- handing out a type built from something this session no longer holds.
-			if not held then return false end
+			if textHash == nil and typeHash == nil then return false end
 			if required.typeHash then
-				if held.typeHash ~= required.typeHash then return false end
-			elseif required.textHash and held.textHash ~= required.textHash then
+				if typeHash ~= required.typeHash then return false end
+			elseif required.textHash and textHash ~= required.textHash then
 				return false
 			end
 		end

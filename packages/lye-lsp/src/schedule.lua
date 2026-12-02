@@ -250,6 +250,31 @@ end
 ---@field dependencies table<integer, boolean>
 ---@field dependents table<integer, boolean>
 
+-- The collector's pace (`setpause`) a check's worker state runs a unit with. A state's peak is the
+-- garbage an analysis leaves standing between two cycles, not what it keeps: a pause of 150 starts
+-- the next cycle sooner. The units that start the longest chain keep a slow pace, because each of
+-- their collections delays every unit after them, while the peak comes later, from the big
+-- analyses further down the chain. Measured on this repository at 3 workers: a cold check's peak
+-- resident set went from 655 to 566 MiB for 0.1-0.2 s of wall; a pause of 150 for every unit cost
+-- 0.3 s. The editor's cold pre-warm keeps the default: with two states its chain is most of the
+-- work, and the same pace cost 0.4 s of a first answer for 12% of its peak.
+local CHAIN_START_PAUSE = 300
+local PAUSE = 150
+
+--- Whether a unit starts the plan's longest chain: its waiting chain is within a tenth of the
+--- longest, so nearly everything after it waits on it.
+---@param unit lye.schedule.Unit
+---@param longest integer the largest rank in the plan
+function schedule.startsChain(unit, longest)
+	return unit.rank * 10 >= longest * 9
+end
+
+--- The collector pause a worker state sets before running a unit.
+---@param startsChain boolean?
+function schedule.collectorPause(startsChain)
+	return startsChain and CHAIN_START_PAUSE or PAUSE
+end
+
 --- A binary heap of ready units, the one that releases the most waiting work first.
 ---
 --- A unit needs its dependencies' interfaces, not their findings: once a dependency has said what

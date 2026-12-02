@@ -245,6 +245,10 @@ shared.cyclePlaceholders = {} ---@type table<string, lye.Type>
 --- The analyses that met a cycle since the run last looked: what they exported may hold the
 --- placeholder's unknown, so the unit reads them again once its members have settled.
 shared.analysisConsumers = {} ---@type table<string, boolean>
+--- What each analysis read, by its key: which modules it took the interface of. A unit reads a
+--- member whose answer changed again, and the members that read it, and this is how those are
+--- found.
+shared.readsByText = {} ---@type table<string, table<string, boolean>>
 shared.docsByText = {} ---@type table<string, lye.doc.File|false>
 --- The interfaces this run wrote from the typing phase, by analysis key: a unit publishes a
 --- member's answer as soon as it is final, and the save after the analysis has nothing left to do.
@@ -266,6 +270,18 @@ shared.methodsByText = {} ---@type table<string, lye.WorkspaceMethod[]>
 -- file reached as a dependency first must not be handed those away as its answer. An answer that
 -- is still the answer is also kept between runs, under a key that says what it was read against.
 shared.interfacesByText = {} ---@type table<string, { type: lye.Type? }>
+
+--- Drop what each analysis read. A unit's reads answer for its own passes only.
+function shared.resetReads()
+	shared.readsByText = {}
+end
+
+--- What an analysis read, or nil when this run has not read it yet.
+---@param key string
+---@return table<string, boolean>?
+function shared.readsOf(key)
+	return shared.readsByText[key]
+end
 
 --- The key a piece of source is cached under.
 ---@param source string

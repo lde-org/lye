@@ -318,6 +318,19 @@ local function scannedCommentsOf(source)
 	return found
 end
 
+test.it("skips a shebang line and keeps its dashes out of the comments", function()
+	local source = "#!/usr/bin/env lua --flag\nprint(1)\n-- tail\n"
+	local tokens = lexer.tokenize(source)
+	test.equal(#tokens.problems, 0)
+	test.equal(tokens.texts[1], "print", "the first token is on the second line")
+	test.equal(tokens.starts[1], assert(source:find("print", 1, true)), "at its own byte")
+	-- The interpreter line is the loader's to discard, not a comment: its `--flag` must not
+	-- reach the annotation reader, while the comment below still does.
+	local found = scannedCommentsOf(source)
+	test.equal(#found, 1)
+	test.equal(found[1], assert(source:find("-- tail", 1, true)) .. ":" .. (#source - 1))
+end)
+
 test.it("comments finds what a full scan finds", function()
 	local cases = {
 		"---@class Point\nlocal x = 1",

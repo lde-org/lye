@@ -46,9 +46,24 @@ local TAGS = {
 	["public"] = false, ["nodiscard"] = true, ["version"] = false, ["see"] = false,
 }
 
+local byte = string.byte
+
+--- A byte that `%s` covers, which is all a line of source can hold around a tag's text.
+---@param code integer
+local function isSpace(code)
+	return code == 32 or code == 9 or code == 10 or code == 13 or code == 11 or code == 12
+end
+
+--- Trim leading and trailing whitespace. The loop returns the text itself when there is none to
+--- cut, which is most calls: two `gsub` passes were most of this function's cost in a pre-pass.
 ---@param text string
 local function trim(text)
-	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+	local first, last = 1, #text
+	while first <= last and isSpace(byte(text, first)) do first += 1 end
+	while last >= first and isSpace(byte(text, last)) do last -= 1 end
+	if first == 1 and last == #text then return text end
+	if first > last then return "" end
+	return text:sub(first, last)
 end
 
 --- Split `name type # comment`, where the comment is optional and introduced by `#`.
@@ -58,8 +73,14 @@ end
 ---@return string
 ---@return string?
 local function splitBody(body)
-	local at = body:find("%s#%s")
-	if at then return body:sub(1, at - 1), trim(body:sub(at + 2)) end
+	-- A plain search for `#` runs far ahead of the pattern engine, and most bodies carry none.
+	local hash = body:find("#", 1, true)
+	while hash do
+		if hash > 1 and hash < #body and isSpace(byte(body, hash - 1)) and isSpace(byte(body, hash + 1)) then
+			return body:sub(1, hash - 2), trim(body:sub(hash + 1))
+		end
+		hash = body:find("#", hash + 1, true)
+	end
 	return body, nil
 end
 
@@ -90,10 +111,10 @@ local function splitParams(text)
 	if text:sub(1, 1) ~= "<" then return "", text end
 	local depth = 0
 	for at = 1, #text do
-		local char = text:sub(at, at)
-		if char == "<" then
+		local char = byte(text, at)
+		if char == 60 then
 			depth = depth + 1
-		elseif char == ">" then
+		elseif char == 62 then
 			depth = depth - 1
 			if depth == 0 then return text:sub(1, at), text:sub(at + 1) end
 		end
@@ -109,35 +130,39 @@ end
 ---@param text string
 local function cutType(text)
 	text = trim(text)
-	local conditional = text:find("%f[%w_]extends%f[^%w_]") ~= nil
-	local keyof = text:sub(1, 5) == "keyof"
-	local depth, quote, template, at, length = 0, nil, false, 1, #text
+	-- Both tests are scans of the whole text, so they run only for the spellings they are about.
+	local conditional = text:find("extends", 1, true) ~= nil
+		and text:find("%f[%w_]extends%f[^%w_]") ~= nil
+	local keyof = #text >= 5 and text:sub(1, 5) == "keyof"
+	local depth, quote, template, at, length = 0, 0, false, 1, #text
 	while at <= length do
-		local char = text:sub(at, at)
+		local char = byte(text, at)
 		if template then
-			if char == "`" then template = false end
+			if char == 96 then template = false end
 			at = at + 1
-		elseif char == "`" then
+		elseif char == 96 then
 			template = true
 			at = at + 1
-		elseif quote then
-			if char == "\\" then at = at + 2
+		elseif quote ~= 0 then
+			if char == 92 then at = at + 2
 			else
-				if char == quote then quote = nil end
+				if char == quote then quote = 0 end
 				at = at + 1
 			end
-		elseif char == '"' or char == "'" then
+		elseif char == 34 or char == 39 then
 			quote = char
 			at = at + 1
-		elseif char == "(" or char == "{" or char == "[" or char == "<" then
+		elseif char == 40 or char == 123 or char == 91 or char == 60 then
 			depth = depth + 1
 			at = at + 1
-		elseif char == ")" or char == "}" or char == "]" or char == ">" then
+		elseif char == 41 or char == 125 or char == 93 or char == 62 then
 			if depth > 0 then depth = depth - 1 end
 			at = at + 1
-		elseif (char == " " or char == "\t") and depth == 0 then
+		elseif (char == 32 or char == 9) and depth == 0 then
 			local stop = at
-			while stop <= length and (text:sub(stop, stop) == " " or text:sub(stop, stop) == "\t") do
+			while stop <= length do
+				local code = byte(text, stop)
+				if code ~= 32 and code ~= 9 then break end
 				stop = stop + 1
 			end
 			if stop > length then break end
@@ -160,6 +185,8 @@ local function cutType(text)
 			at = at + 1
 		end
 	end
+	-- The loop reached the end without a top-level space: everything was the type.
+	if at > length then return text end
 	return trim(text:sub(1, at - 1))
 end
 
@@ -167,6 +194,39 @@ end
 --- puts there when they think of the annotation as prose, and LuaLS reads it, so a reader that
 --- insisted on the tight form would silently ignore half of someone's file.
 doc.TAG_PATTERN = "%-%-%-[ \t]*@"
+
+--- The first tag at or after `from`. The pattern needs three dashes, so a plain search for them
+--- answers the common line with no tag several times faster than the pattern engine does; only a
+--- line that holds the dashes pays for the pattern, and it starts where the dashes do.
+---@param line string
+---@param from integer?
+local function findTag(line, from)
+	local dashes = line:find("---", from or 1, true)
+	if not dashes then return nil end
+	return line:find(doc.TAG_PATTERN, dashes)
+end
+
+--- Whether the bytes before a tag at `at` are one of the two prefixes a tag may follow: whitespace
+--- alone, or whitespace and two or three disposable dashes and more whitespace. Read as bytes so
+--- the check allocates nothing; a `sub` and two `match` calls per tag was a pre-pass hotspot.
+---@param line string
+---@param at integer
+local function isTagPrefix(line, at)
+	local index = 1
+	while index < at and isSpace(byte(line, index)) do index += 1 end
+	if index == at then return true end
+	local dashes = 0
+	while index < at and byte(line, index) == 45 do
+		dashes += 1
+		index += 1
+	end
+	if dashes ~= 2 and dashes ~= 3 then return false end
+	while index < at do
+		if not isSpace(byte(line, index)) then return false end
+		index += 1
+	end
+	return true
+end
 
 --- The span a piece of an annotation occupies in the line it was written on. The pieces are
 --- located by their own text, read forwards from where the previous one ended.
@@ -184,21 +244,21 @@ end
 --- the tag are its continuation until the brackets balance.
 ---@param text string
 local function openDepth(text)
-	local depth, quote, template, at, length = 0, nil, false, 1, #text
+	local depth, quote, template, at, length = 0, 0, false, 1, #text
 	while at <= length do
-		local char = text:sub(at, at)
+		local char = byte(text, at)
 		if template then
-			if char == "`" then template = false end
-		elseif char == "`" then
+			if char == 96 then template = false end
+		elseif char == 96 then
 			template = true
-		elseif quote then
-			if char == "\\" then at += 1
-			elseif char == quote then quote = nil end
-		elseif char == '"' or char == "'" then
+		elseif quote ~= 0 then
+			if char == 92 then at += 1
+			elseif char == quote then quote = 0 end
+		elseif char == 34 or char == 39 then
 			quote = char
-		elseif char == "(" or char == "{" or char == "[" or char == "<" then
+		elseif char == 40 or char == 123 or char == 91 or char == 60 then
 			depth += 1
-		elseif char == ")" or char == "}" or char == "]" or char == ">" then
+		elseif char == 41 or char == 125 or char == 93 or char == 62 then
 			if depth > 0 then depth -= 1 end
 		end
 		at += 1
@@ -215,10 +275,14 @@ local function parse(comment, start, stop)
 	-- expression. Both spellings are read here so the spans a caller computes stay the ones the
 	-- text has: the closing brackets are the piece's own and are dropped with the opener.
 	local body
-	if comment:sub(1, 4) == "--[[" then
+	if byte(comment, 1) == 45 and byte(comment, 2) == 45 and byte(comment, 3) == 91 and byte(comment, 4) == 91 then
 		body = comment:match("^%-%-%[%[%s*(.-)%s*%]%]%s*$")
 	else
-		body = comment:match("^%-%-%-?%s*(.*)$")
+		-- Two dashes, an optional third, then the whitespace a writer leaves before the tag.
+		local index = 3
+		if byte(comment, index) == 45 then index += 1 end
+		while isSpace(byte(comment, index)) do index += 1 end
+		body = comment:sub(index)
 	end
 	if not body or body == "" then return nil end
 
@@ -235,7 +299,7 @@ local function parse(comment, start, stop)
 	local rest, commentText = splitBody(trim(body:sub(#tag + 2)))
 	-- A tag cannot be part of a type, so a second annotation sharing the line is where this one
 	-- ends even if the line was not split before it got here.
-	local nextTag = rest:find(doc.TAG_PATTERN)
+	local nextTag = findTag(rest)
 	if nextTag then rest = trim(rest:sub(1, nextTag - 1)) end
 	local annotation = {
 		tag = tag,
@@ -353,7 +417,10 @@ local function parse(comment, start, stop)
 	-- Offsets for the parts an editor colours separately: the name of a parameter reads as a
 	-- parameter, and the type as a type. Searching starts after the tag, since a name as short as
 	-- `a` also appears inside `param`.
-	local searchFrom = (select(2, comment:find("^%-%-%-?%s*")) or 0) + #tag + 2
+	local header = 2
+	if byte(comment, 3) == 45 then header = 3 end
+	while isSpace(byte(comment, header + 1)) do header += 1 end
+	local searchFrom = header + #tag + 2
 	if annotation.name then
 		local at, to = spanOf(comment, annotation.name, searchFrom)
 		if at then
@@ -407,13 +474,13 @@ function doc.parse(source, tokens)
 	-- Only the comments are wanted, and asking the full lexer for them means scanning every name,
 	-- number and operator on the way to the ones this reads.
 	tokens = tokens or lexer.comments(source)
+	local kinds, starts, texts = tokens.kinds, tokens.starts, tokens.texts
 	for at = 1, tokens.count do
-		local token = tokens.arena[at]
-		if token.kind == lexer.KIND.comment then
+		if kinds[at] == lexer.KIND.comment then
 			-- A block comment holds many lines; a short comment holds one. The offset
 			-- advances by the real line length either way.
-			local index = token.start
-			local rest = tokens.texts[token.index]
+			local index = starts[at]
+			local rest = texts[at]
 			-- Whether this comment *is* a bracketed annotation, which is what the inline form is:
 			-- `--[[@as Vec]]` written in the middle of an expression. The same text inside a `---`
 			-- line is prose about the spelling, and is read as prose.
@@ -427,22 +494,26 @@ function doc.parse(source, tokens)
 				-- A line of prose may quote an annotation — `-- write \`---@param a Vec\`` — and that
 				-- is a sentence, not a tag. Only a tag the comment starts with, or one following
 				-- another tag on the same line, is read as one.
-				local at = line:find(doc.TAG_PATTERN)
-				if at and not line:sub(1, at - 1):match("^%s*$") and not line:sub(1, at - 1):match("^%s*%-%-%-?%s*$") then
+				local at = findTag(line)
+				-- A tag at the line's first byte has an empty prefix, which both accepted forms
+				-- match; testing only the longer ones keeps the common spelling allocation-free.
+				if at and at > 1 and not isTagPrefix(line, at) then
 					at = nil
 				end
 				---@type lye.doc.Annotation?
 				local last = nil
 				while at do
-					local nextAt = line:find(doc.TAG_PATTERN, at + 4)
+					local nextAt = findTag(line, at + 4)
 					-- A description may quote a tag — ``the first `---@return` type`` — and what is
 					-- inside a code span is prose about the spelling, not a tag of its own. Reading
 					-- it as one put it in the line's run of annotations, and a class owns nothing
 					-- past a `@return`: every field written below the sentence was dropped.
 					while nextAt and quotedAt(line, nextAt) do
-						nextAt = line:find(doc.TAG_PATTERN, nextAt + 4)
+						nextAt = findTag(line, nextAt + 4)
 					end
-					local piece = line:sub(at, nextAt and nextAt - 1 or #line)
+					-- A single tag that is the whole line is the line itself; copying it here was a
+				-- substring per annotation for no difference in what the reader sees.
+				local piece = at == 1 and nextAt == nil and line or line:sub(at, nextAt and nextAt - 1 or #line)
 					---@type lye.doc.Annotation?
 					local found = parse(piece, index + at - 1, index + at - 1 + #piece - 1)
 					if found then
@@ -501,9 +572,19 @@ function doc.parse(source, tokens)
 		end
 	end
 
-	-- Attaching an annotation to the declaration below it is a lookup by offset, so sort
-	-- once and binary search later.
-	table.sort(annotations, function(a, b) return a.start < b.start end)
+	-- Attaching an annotation to the declaration below it is a lookup by offset, so the list is
+	-- kept in source order. The tokens are read in source order and a line's tags in written
+	-- order, so it is already ordered for every text; the sort is kept for a shape that is not.
+	local isOrdered = true
+	for index = 2, #annotations do
+		if annotations[index].start < annotations[index - 1].start then
+			isOrdered = false
+			break
+		end
+	end
+	if not isOrdered then
+		table.sort(annotations, function(a, b) return a.start < b.start end)
+	end
 
 	-- A definition file describes a library rather than running: `---@meta` says so, the way LuaLS
 	-- spells it, and the analyzer holds such a file to its annotations instead of to bodies it does

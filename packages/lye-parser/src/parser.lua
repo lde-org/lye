@@ -132,6 +132,20 @@ function Parser.new(source, resumeState, definition)
 	else
 		tokenStream = lexer.tokenize(source)
 	end
+	-- The token arrays are read through plain Lua tables from here: the interpreter reads a table
+	-- slot several times faster than an FFI array element, and the grammar reads a token's kind and
+	-- span many times. The scanner's FFI arrays stay in the token stream the tree carries, so every
+	-- other reader is unchanged.
+	local count = tokenStream.count
+	local ffiKinds, ffiStarts, ffiStops = tokenStream.kinds, tokenStream.starts, tokenStream.stops
+	local kinds = newTable(count, 0)
+	local starts = newTable(count, 0)
+	local stops = newTable(count, 0)
+	for index = 1, count do
+		kinds[index] = ffiKinds[index]
+		starts[index] = ffiStarts[index]
+		stops[index] = ffiStops[index]
+	end
 	-- The scanner's problems are copied rather than appended to, so the parse's diagnostics and
 	-- `tokens.problems` stay separate lists: a resumed parse reports its own after the carried
 	-- ones, and a reader of the token list sees exactly what the scanner found.
@@ -142,9 +156,9 @@ function Parser.new(source, resumeState, definition)
 	local self = setmetatable({
 		source = source,
 		tokens = tokenStream,
-		kinds = tokenStream.kinds,
-		starts = tokenStream.starts,
-		stops = tokenStream.stops,
+		kinds = kinds,
+		starts = starts,
+		stops = stops,
 		texts = tokenStream.texts,
 		columns = tree.columns,
 		tokenCount = tokenStream.count,

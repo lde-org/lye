@@ -97,7 +97,7 @@ function locate.fieldLocation(self, className, fieldName, uri)
 
 	---@param index lye.lsp.Index
 	local function inIndex(index)
-		for path, file in pairs(index:files()) do
+		for path, file in pairs(index:fullFiles()) do
 			local held = inAnnotations(file.annotations, "file://" .. path)
 			if held then return held end
 		end

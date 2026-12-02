@@ -344,13 +344,6 @@ local function looseTypes(ctx)
 end
 
 ---@param ctx lye.analyzer.CheckContext
----@param first integer
----@param second integer
-local function startsBefore(ctx, first, second)
-	return ctx.tree:start(first) < ctx.tree:start(second)
-end
-
----@param ctx lye.analyzer.CheckContext
 local function returnHints(ctx)
 	-- Explicit return annotations on exported functions are public API documentation. A local helper
 	-- that is not exported is different: its annotation is a line kept in step with the body for
@@ -532,6 +525,31 @@ local function isEmptyTableConstructor(tree, index)
 		and tree:elementCount(index) <= 0
 end
 
+--- A value read the way its declaration describes it. The body kept the generic names the
+--- declaration stands for (inside `num` a `T` is the constraint it was given), so the value is
+--- read with the same bindings, or `fn(number) -> number` is compared against `fn(T) -> T`. A `:`
+--- method's body may carry `self` as its first parameter while the annotation leaves the receiver
+--- implicit, so a leading receiver is stripped when the value has one parameter more than the
+--- annotation. Module level rather than a closure made per checked variable, which the trace
+--- compiler aborted on.
+---@param held lye.Type
+---@param genericBindings table<string, lye.Type>?
+---@param declaration lye.Declaration
+---@param declaredParams integer
+local function withoutReceiver(held, genericBindings, declaration, declaredParams)
+	if genericBindings then held = types.substitute(held, genericBindings) end
+	local declarationName = declaration:name()
+	if declarationName and declarationName:find(":", 1, true) and types.isFn(held)
+		and held:paramCount() > declaredParams then
+		local params = {}
+		local count = held:paramCount()
+		for index = 2, count do params[#params + 1] = held:paramAt(index) end
+		return types.fn(params, held:returns(), held:isVariadic(), held:isSpread(),
+			held:variadic())
+	end
+	return held
+end
+
 ---@param ctx lye.analyzer.CheckContext
 local function declaredMismatches(ctx)
 	local tree, self = ctx.tree, ctx.self
@@ -558,26 +576,6 @@ local function declaredMismatches(ctx)
 			-- describes it leaves the receiver implicit. Line the two up before comparing them, or
 			-- every correctly written method is a function with one parameter too many.
 			local declaredParams = types.isFn(declared) and declared:paramCount() or 0
-			---@param held lye.Type
-			local function withoutReceiver(held)
-				-- The body kept the generic names the declaration stands for — inside `num` a `T`
-				-- is the constraint it was given — so the value is read with the same bindings or
-				-- `fn(number) -> number` is compared against `fn(T) -> T`.
-				if genericBindings then held = types.substitute(held, genericBindings) end
-				-- The body of a method may or may not carry `self` in its inferred type, depending on
-				-- how the function expression was read. Strip a leading receiver only when the value
-				-- really has one more parameter than the annotation.
-				local declarationName = declaration:name()
-				if declarationName and declarationName:find(":", 1, true) and types.isFn(held)
-					and held:paramCount() > declaredParams then
-					local params = {}
-					local count = held:paramCount()
-					for index = 2, count do params[#params + 1] = held:paramAt(index) end
-					return types.fn(params, held:returns(), held:isVariadic(), held:isSpread(),
-						held:variadic())
-				end
-				return held
-			end
 			-- `---@class Foo` above `local Foo = ...` declares the class and its prototype table at
 			-- once: the table names the class, it is not an instance of it. Its fields are the
 			-- ones LuaLS and every Lua class writes (`__index`, constructor markers), and the
@@ -599,7 +597,7 @@ local function declaredMismatches(ctx)
 				---@cast valueIdx integer
 				noteUnsafeAny(self, declared, variable.initializer,
 					tree:start(valueIdx), tree:stop(valueIdx))
-				local held = withoutReceiver(variable.initializer)
+				local held = withoutReceiver(variable.initializer, genericBindings, declaration, declaredParams)
 				-- A body's returns are checked one path at a time only where the joined answer
 				-- does not fit. The joined callable is what typing settled; a path read here can
 				-- be less precise than it (an empty `json.array()` still growing, a helper whose
@@ -640,7 +638,8 @@ local function declaredMismatches(ctx)
 				end
 			end
 			for _, assignment in ipairs(variable.assignments) do
-				local assigned = types.strictMismatch(declared, withoutReceiver(assignment.type), variable.name)
+				local assigned = types.strictMismatch(declared,
+					withoutReceiver(assignment.type, genericBindings, declaration, declaredParams), variable.name)
 				if assigned then
 					local valueIdx = assignment.valueIdx
 					diagnostic.add(self, assigned, valueIdx and tree:start(valueIdx) or assignment.at,
@@ -670,10 +669,29 @@ local function fieldWrites(ctx)
 	---@param held lye.Type
 	---@param base string?
 	local function buildsItsOwnClass(held, base)
-		-- A class is named with its namespace, and the table it is built on carries the last part of that
+		-- A class is named with its namespace, and the table it is built on carries the last part of its
 		-- name. Either spelling counts.
 		local name = held:name()
 		return base ~= nil and name ~= nil and (name == base or name:match("%.([%w_]+)$") == base)
+	end
+
+	--- Whether the class itself writes the field down: a `---@field` above it or an index
+	--- signature that names every key. A field only a write learned is on the type but is not a
+	--- promise, so a later write joins it rather than being measured against it.
+	---@param held lye.Type
+	---@param field string
+	---@return boolean
+	local function classDeclares(held, field)
+		local indexed = held:indexed()
+		if indexed and (indexed.key == "string" or indexed.key == "any") then return true end
+		local raw = held:raw()
+		if type(raw) ~= "table" then return false end
+		local fields = raw.fields
+		if type(fields) ~= "table" then return false end
+		for _, declared in ipairs(fields) do
+			if type(declared) == "table" and declared.name == field then return true end
+		end
+		return false
 	end
 
 	--- The type a written value has at its assignment. A name is read through its variable at
@@ -782,14 +800,19 @@ local function fieldWrites(ctx)
 			if target ~= nil and held and heldKind == KIND.class and not metatable and not declaredHere(held, field)
 				and destination ~= nil then
 				---@cast destination lye.Type
-				local wanted = declaredField(destination, field)
+				-- A field the learning pass put on the class from an earlier write is not a
+				-- declared promise: checking this write against the type those writes combined
+				-- into makes the check depend on source order after the constructor.
+				local wanted = classDeclares(destination, field)
+					and declaredField(destination, field)
 					or (ctx.inheritedField and ctx.inheritedField(destination, field))
 				if not wanted then
+					-- A field already on the class was learned from a write; this one joins it.
 					-- A class's own table is where its code builds it: a field it does not name is
 					-- added by this write rather than refused, and the learning pass has already
 					-- put it there. What the class does name is a promise the write has to keep,
 					-- whichever spelling of the table it is written through.
-					if not buildsOwn then
+					if destination:field(field) == nil and not buildsOwn then
 						diagnostic.add(self, string.format("`%s` is not a field of %s", field,
 								destination:name() or types.display(destination)),
 							tree:start(target), tree:stop(target), nil, "missing-field")
@@ -952,8 +975,15 @@ local function deadCode(ctx)
 		return callLabel(tree, call)
 	end
 
+	-- One comparator for every scope's list: a function made per scope inside this loop was one
+	-- the trace compiler aborts on, and the order only needs the statements' start offsets.
+	local starts = {}
+	---@param left integer
+	---@param right integer
+	local function startOrder(left, right) return starts[left] < starts[right] end
 	for _, list in pairs(dead) do
-		table.sort(list, function(left, right) return startsBefore(ctx, left, right) end)
+		for _, node in ipairs(list) do starts[node] = tree:start(node) end
+		table.sort(list, startOrder)
 		---@type string?
 		local stopped
 		---@type integer?
@@ -1804,6 +1834,11 @@ local function accessChecks(ctx)
 			local callee
 			if field then
 				local base = typeOfNode(ctx, targetIdx)
+				-- A `:` call has no index node for its method name, so the receiver's own
+				-- indexability is asked here; `b:upper()` would fail before it could call.
+				if base and notIndexable(base) then
+					report(node, string.format("cannot index %s", accessKind(base)))
+				end
 				-- A string answers fields through the library, not through a value: without the
 				-- definitions nothing is known about them, and with them the missing-field check
 				-- names the one that is not there.
@@ -1843,6 +1878,37 @@ local function accessChecks(ctx)
 			elseif isStringish(target) and isWrite then
 				-- A string's metatable answers reads; it has no `__newindex`, so a write fails.
 				report(node, "cannot index a string")
+			elseif target ~= nil then
+				-- A written key of the other family is outside the index signature: `ffi.array`
+				-- and `table<number, T>` are indexed by a number, so `a["0"]` is the runtime
+				-- error the annotation already said would happen. Only a key whose type is
+				-- settled here is judged; one that may be either is not a contradiction.
+				local keyIdx = tree:key(node)
+				local key = keyIdx and typeOfNode(ctx, keyIdx) or nil
+				local targetKind = target:kind()
+				-- A constructor's signature is a reading of the keys it happens to hold, and a
+				-- string key that names one of its fields is that field; only a value whose index
+				-- family was declared is a promise the key can contradict.
+				local declared = targetKind == KIND.class or not target:isInferred()
+				local indexed = declared and (targetKind == KIND.class or targetKind == KIND.object
+					or targetKind == KIND.array) and target:indexed() or nil
+				if key ~= nil and indexed ~= nil then
+					local keyText
+					if keyIdx ~= nil and tree:kind(keyIdx) == NODE_KIND.string then
+						local written = tree:value(keyIdx)
+						if type(written) == "string" then keyText = written end
+					end
+					local named = keyText ~= nil and types.fieldOf(target, keyText) ~= nil
+					local keyKind = indexed.key
+					-- Only a numeric index is a promise Lua's own tables are not: a string key on
+					-- `ffi.array` or a declared `table<number, T>` is a key the value cannot hold.
+					-- The other direction is legal Lua for any table, so it is not reported.
+					if not named and (keyKind == "integer" or keyKind == "number")
+					and types.satisfies(key, types.STRING)
+					and not types.satisfies(key, types.NUMBER) then
+						report(node, string.format("cannot index %s with a string", types.display(target)))
+					end
+				end
 			end
 		end
 	end
@@ -1951,6 +2017,88 @@ end
 ---@param ctx lye.analyzer.CheckContext
 local function missingFieldReads(ctx)
 	local tree, self, inferCtx = ctx.tree, ctx.self, ctx.inferCtx
+	--- The problem a read of `field` on `target` has, or nil when the read is sound. A dot read
+	--- and a colon call ask the same question of the same shape, so both paths use this answer.
+	---@param target lye.Type?
+	---@param field string
+	---@param isCall boolean? the read is the method a colon call asks for
+	---@return string? message
+	local function fieldProblem(target, field, isCall)
+		if isStringish(target) then
+			-- A string reads its metatable's `__index` table, which is the `string` library.
+			-- A name the library does not declare reads nil, so it is not a method.
+			local library = stringLibrary(ctx)
+			if library ~= nil and field:sub(1, 2) ~= "__" and not types.fieldOf(library, field) then
+				return string.format("`%s` is not a field of string", field)
+			end
+			return nil
+		end
+		if target == nil or types.isOpaque(target) or types.isUnknownShape(target) then return nil end
+		---@cast target lye.Type
+		local has, missing, checkable = false, false, true
+		local targetKind = target:kind()
+		local isUnion = targetKind == KIND.union
+		-- A union of shapes read from table constructors is a list of object literals:
+		-- one member may carry a field the others do not, and a read of it is nil on
+		-- the rest rather than a mistake. This is how a program builds a heterogeneous
+		-- list, and TypeScript normalizes an object literal the same way. A declared
+		-- union stays strict, because its members were written down as the alternatives.
+		local isInferredUnion = isUnion and types.isInferredUnion(target)
+		if isUnion and not isInferredUnion then
+			for index = 1, target:memberCount() do
+				local member = target:memberAt(index)
+				local memberKind = member:kind()
+				if memberKind == KIND.class then
+					-- A class can grow a field from a method at runtime, and a union read
+					-- is a discriminant question for the branch checks, not a shape check.
+					checkable = false
+					break
+				end
+				if memberKind ~= KIND.object and memberKind ~= KIND["nil"] then
+					-- A union of callable, array, conditional, extern and object members
+					-- is a description of a value, not a shape: the field may belong to
+					-- whichever member the branch narrowed to.
+					checkable = false
+					break
+				end
+				if not simpleShape(member) and memberKind ~= KIND["nil"] then
+					checkable = false
+					break
+				end
+			end
+		end
+		if isUnion then
+			if checkable and not isInferredUnion then
+				for index = 1, target:memberCount() do
+					local member = target:memberAt(index)
+					local known = fieldKnown(member, field)
+					if known == true then has = true elseif known == false then missing = true end
+				end
+			end
+		else
+			local known = fieldKnown(target, field)
+			local mapped = targetKind == KIND.object and target:metatable() ~= nil
+			-- A method another file declares is missing from this file's copy of the class, and a
+			-- `:` call cannot tell that from a typo. Only a class the workspace index filled in is
+			-- complete; a batch check has no index, and `lye.lexer.Lexer`'s methods are declared as
+			-- fields the analyzer learns, not on the class type a reader resolves.
+			local classKnown = targetKind ~= KIND.class or not isCall
+				or (self.methodsComplete and (target:isFromDocument() or target:hasWorkspaceMethods()))
+			-- A colon call is only sure of a shape the document built itself: the fields other code
+			-- wrote later are learned here. A shape an annotation or a cast names is a view, and a
+			-- method on it may be declared where the view cannot see.
+			local shapeKnown = simpleShape(target) and (not isCall or target:isInferred())
+			if known == false and (shapeKnown or (targetKind == KIND.class and classKnown) or mapped) then
+				missing = true
+			end
+		end
+		if missing and has then
+			return string.format("`%s` is not a field of every member of this union", field)
+		elseif missing and (targetKind == KIND.object or targetKind == KIND.class) then
+			return string.format("`%s` is not a field of %s", field, types.display(target))
+		end
+		return nil
+	end
 	for _, node in ipairs(ctx.nodesOf(NODE_KIND.index)) do
 		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
 		local targetIdx = tree:target(node)
@@ -1961,73 +2109,8 @@ local function missingFieldReads(ctx)
 			local isWrite = parent and tree:kind(parent) == NODE_KIND.assignment
 				and tree:target(parent) == node
 			if not isWrite then
-				local target = infer.at(inferCtx, targetIdx)
-				---@cast field string
-				if isStringish(target) then
-					-- A string reads its metatable's `__index` table, which is the `string` library.
-					-- A name the library does not declare reads nil, so it is not a method.
-					local library = stringLibrary(ctx)
-					if library ~= nil and field:sub(1, 2) ~= "__" and not types.fieldOf(library, field) then
-						diagnostic.add(self, string.format("`%s` is not a field of string", field),
-							nodeStart, nodeStop, 1, "missing-field")
-					end
-				elseif target ~= nil and not types.isOpaque(target) and not types.isUnknownShape(target) then
-					---@cast target lye.Type
-					local has, missing, checkable = false, false, true
-					local targetKind = target:kind()
-					local isUnion = targetKind == KIND.union
-					-- A union of shapes read from table constructors is a list of object literals:
-					-- one member may carry a field the others do not, and a read of it is nil on
-					-- the rest rather than a mistake. This is how a program builds a heterogeneous
-					-- list, and TypeScript normalizes an object literal the same way. A declared
-					-- union stays strict, because its members were written down as the alternatives.
-					local isInferredUnion = isUnion and types.isInferredUnion(target)
-					if isUnion and not isInferredUnion then
-						for index = 1, target:memberCount() do
-							local member = target:memberAt(index)
-							local memberKind = member:kind()
-							if memberKind == KIND.class then
-								-- A class can grow a field from a method at runtime, and a union read
-								-- is a discriminant question for the branch checks, not a shape check.
-								checkable = false
-								break
-							end
-							if memberKind ~= KIND.object and memberKind ~= KIND["nil"] then
-								-- A union of callable, array, conditional, extern and object members
-								-- is a description of a value, not a shape: the field may belong to
-								-- whichever member the branch narrowed to.
-								checkable = false
-								break
-							end
-							if not simpleShape(member) and memberKind ~= KIND["nil"] then
-								checkable = false
-								break
-							end
-						end
-					end
-					if isUnion then
-						if checkable and not isInferredUnion then
-							for index = 1, target:memberCount() do
-								local member = target:memberAt(index)
-								local known = fieldKnown(member, field)
-								if known == true then has = true elseif known == false then missing = true end
-							end
-						end
-					else
-						local known = fieldKnown(target, field)
-						local mapped = targetKind == KIND.object and target:metatable() ~= nil
-						if known == false and (simpleShape(target) or targetKind == KIND.class or mapped) then
-							missing = true
-						end
-					end
-					if missing and has then
-						diagnostic.add(self, string.format("`%s` is not a field of every member of this union",
-							field), nodeStart, nodeStop, 1, "missing-field")
-					elseif missing and (targetKind == KIND.object or targetKind == KIND.class) then
-						diagnostic.add(self, string.format("`%s` is not a field of %s",
-							field, types.display(target)), nodeStart, nodeStop, 1, "missing-field")
-					end
-				end
+				local message = fieldProblem(infer.at(inferCtx, targetIdx), field)
+				if message then diagnostic.add(self, message, nodeStart, nodeStop, 1, "missing-field") end
 			end
 		end
 		end
@@ -2043,27 +2126,8 @@ local function missingFieldReads(ctx)
 		local callTarget = tree:target(node)
 		if not reused(ctx, nodeStart, nodeStop) and callField and callTarget
 			and not tree:is(node, NODE_FLAG.SAFE) then
-			local target = infer.at(inferCtx, callTarget)
-			if isStringish(target) then
-				local field = callField
-				local library = stringLibrary(ctx)
-				if library ~= nil and field:sub(1, 2) ~= "__" and not types.fieldOf(library, field) then
-					diagnostic.add(self, string.format("`%s` is not a field of string", field),
-						nodeStart, nodeStop, 1, "missing-field")
-				end
-			-- A value built from a table literal answers through the metatable it was given, and
-			-- this document holds that table's fields: no workspace method index is needed. A
-			-- class's methods may live in another file, so that half waits for the index.
-			elseif target ~= nil and not types.isOpaque(target)
-				and (target:kind() == KIND.object and target:metatable() ~= nil
-					or (self.methodsComplete and target:kind() == KIND.class
-						and (target:isFromDocument() or target:hasWorkspaceMethods()))) then
-				local known = fieldKnown(target, callField)
-				if known == false then
-					diagnostic.add(self, string.format("`%s` is not a field of %s",
-						callField, types.display(target)), nodeStart, nodeStop, 1, "missing-field")
-				end
-			end
+			local message = fieldProblem(infer.at(inferCtx, callTarget), callField, true)
+			if message then diagnostic.add(self, message, nodeStart, nodeStop, 1, "missing-field") end
 		end
 	end
 end
@@ -2336,6 +2400,12 @@ local function endsInLoop(tree, statements)
 	local last = statements and statements[#statements]
 	if not last then return false end
 	local kind = tree:kind(last)
+	-- `do ... end` is a scoping-only wrapper: it introduces no exit path, so a loop written as the
+	-- block's last statement decides the same way it would unwrapped. Reading the wrapper as a
+	-- plain statement reported `do while true do return end end` as a missing return.
+	if kind == NODE_KIND.doBlock then
+		return endsInLoop(tree, blockStatements(tree, last))
+	end
 	return kind == NODE_KIND["while"] or kind == NODE_KIND["repeat"] or kind == NODE_KIND.forLoop
 end
 

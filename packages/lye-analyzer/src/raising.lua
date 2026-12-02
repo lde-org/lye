@@ -141,6 +141,13 @@ end
 
 raising.bodyOf = bodyOf
 
+--- Functions by where they start. A module function, not a closure in `raising.of`: a closure
+--- there kept the function's locals open, and leaving it then needed an upvalue close the trace
+--- compiler aborts on for every document.
+---@param a { start: integer }
+---@param b { start: integer }
+local function startsFirst(a, b) return a.start < b.start end
+
 --- The raising bodies of this document, worked out once. Every declaration that holds a function
 --- and every assignment of a function literal to a name is a candidate: a local helper and a
 --- module field like `M.raise` are both reached by the name a call writes.
@@ -194,7 +201,7 @@ function raising.of(self)
 			node = node, start = tree:start(node), stop = tree:stop(node),
 		}
 	end
-	table.sort(functionNodes, function(a, b) return a.start < b.start end)
+	table.sort(functionNodes, startsFirst)
 	---@type table<integer, boolean>
 	local ownReturns = state.ownReturns
 	for at = 1, tree:kindCount(NODE_KIND.returnStmt) do

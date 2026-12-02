@@ -320,6 +320,29 @@ function classes.resolve(namespace, text)
 	return found, argsText and classes.splitList(argsText) or {}
 end
 
+--- Fill `fields` with a class's own fields and, first, its parents': a child's field written
+--- later replaces the parent's. Module level rather than a closure of `fieldsOf`: one made per
+--- read was a trace abort every time a class was looked up.
+---@param namespace lye.doc.Namespace
+---@param fields table<string, lye.doc.Field>
+---@param class lye.doc.Class
+---@param args string[]
+local function collectFields(namespace, fields, class, args)
+	for _, written in ipairs(class.parents or (class.parent and { class.parent }) or {}) do
+		local parentClass, parentArgs = classes.resolve(namespace, substitute(written, class.params, args))
+		if parentClass then collectFields(namespace, fields, parentClass, parentArgs) end
+	end
+	for _, field in ipairs(class.fields) do
+		fields[field.name] = {
+			name = field.name,
+			type = substitute(field.type, class.params, args),
+			optional = field.optional,
+			visibility = field.visibility,
+			deprecated = field.deprecated,
+		}
+	end
+end
+
 --- The fields a class has, its parents' included. A parameter is substituted with the argument
 --- its reader supplied, or with `unknown` when the reader supplied none: `Foo` means
 --- `Foo<unknown>`, so a generic class is usable before anyone says what it holds.
@@ -338,24 +361,7 @@ function classes.fieldsOf(namespace, text)
 	end
 
 	local fields = {}
-	---@param class lye.doc.Class
-	---@param args string[]
-	local function collect(class, args)
-		for _, written in ipairs(class.parents or (class.parent and { class.parent }) or {}) do
-			local parentClass, parentArgs = classes.resolve(namespace, substitute(written, class.params, args))
-			if parentClass then collect(parentClass, parentArgs) end
-		end
-		for _, field in ipairs(class.fields) do
-			fields[field.name] = {
-				name = field.name,
-				type = substitute(field.type, class.params, args),
-				optional = field.optional,
-				visibility = field.visibility,
-				deprecated = field.deprecated,
-			}
-		end
-	end
-	collect(found, args)
+	collectFields(namespace, fields, found, args)
 	return fields
 end
 
@@ -792,7 +798,21 @@ function classes.read(file)
 
 	for _, annotation in ipairs(file.annotations) do
 		if annotation.tag == "class" then
-			local name, params, parents, consts, constraints, defaults = readClass(annotation.text or "")
+			-- The annotation reader already split the name from its parameters and parent, and
+			-- dropped the prose that follows a class header. Reading `annotation.text` again put
+			-- that prose in the name: `---@class C a description` declared a class called
+			-- "C a description", so `C` was never a class and its fields did not exist. The
+			-- marker after a name — `file*` — is part of the spelling and the reader leaves it
+			-- out of `name`, so it is read back from the text beside the parsed parameters.
+			local header
+			if annotation.name then
+				local text = annotation.text or ""
+				local marker = text:sub(#annotation.name + 1):match("^(%*+)") or ""
+				header = annotation.name .. marker .. (annotation.type or "")
+			else
+				header = annotation.text or ""
+			end
+			local name, params, parents, consts, constraints, defaults = readClass(header)
 			local key = bareName(name)
 			local previous = namespace.classes[key]
 			if previous then

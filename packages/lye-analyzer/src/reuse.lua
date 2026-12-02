@@ -20,7 +20,7 @@ local reuse = {}
 
 -- The version of the reuse model itself. A cached result from another one is a miss even when
 -- every source hash happens to agree.
-reuse.VERSION = "lye-analyzer/reuse:4"
+reuse.VERSION = "lye-analyzer/reuse:5"
 
 ---@param list string[]
 local function sorted(list)
@@ -65,7 +65,24 @@ end
 
 ---@param text string
 local function annotationText(text)
-	return text:match("^%-%-%-?%s*@") ~= nil or text:match("^%-%-%[=*%[%s*@") ~= nil
+	-- `find`, not `match`: the match's text is a string allocated for a yes/no answer, once per
+	-- comment token of every analysis.
+	return text:find("^%-%-%-?%s*@") ~= nil or text:find("^%-%-%[=*%[%s*@") ~= nil
+end
+
+-- One interned prefix per token kind: the part of a token's digest text that says what kind it
+-- is. Kept here rather than concatenated per token — that garland was a string per token of every
+-- analysis, several megabytes of garbage, while the kinds are a handful of small constants.
+---@type table<integer, string>
+local KIND_TAGS = {}
+---@param kind integer
+local function kindTag(kind)
+	local held = KIND_TAGS[kind]
+	if held == nil then
+		held = "\2t" .. kind .. "\0"
+		KIND_TAGS[kind] = held
+	end
+	return held
 end
 
 --- The code a parse holds, as one hash: every token outside an ordinary comment, with the
@@ -94,14 +111,19 @@ function reuse.codeDigest(parsed)
 			end
 		else
 			for _, held in ipairs(pending) do
-				parts[#parts + 1] = "\2a" .. held.text .. "\0" .. (ordinary - held.at)
+				parts[#parts + 1] = "\2a"
+				parts[#parts + 1] = held.text
+				parts[#parts + 1] = "\0" .. (ordinary - held.at)
 			end
 			pending, ordinary = {}, 0
-			parts[#parts + 1] = "\2t" .. token.kind .. "\0" .. text
+			parts[#parts + 1] = kindTag(token.kind)
+			parts[#parts + 1] = text
 		end
 	end
 	for _, held in ipairs(pending) do
-		parts[#parts + 1] = "\2a" .. held.text .. "\0" .. (ordinary - held.at)
+		parts[#parts + 1] = "\2a"
+		parts[#parts + 1] = held.text
+		parts[#parts + 1] = "\0" .. (ordinary - held.at)
 	end
 	return rapidhash.hex(table.concat(parts, "\1"))
 end
@@ -127,14 +149,14 @@ end
 ---@param source string
 ---@param annotations lye.doc.File?
 function reuse.namespaceDigest(source, annotations)
-	local parts = {}
+	local digest = 0
 	for _, annotation in ipairs((annotations and annotations.annotations) or {}) do
 		if annotation.tag == "class" or annotation.tag == "alias" then
-			parts[#parts + 1] = annotation.tag
-			parts[#parts + 1] = source:sub(annotation.start, annotation.stop)
+			digest = rapidhash.hash(annotation.tag, digest)
+			digest = rapidhash.hash(source:sub(annotation.start, annotation.stop), digest)
 		end
 	end
-	return rapidhash.hex(table.concat(parts, "\0"))
+	return string.format("%016x", digest)
 end
 
 -- One digest per parsed annotation file: the file is read-only, so the text a cache keys on is

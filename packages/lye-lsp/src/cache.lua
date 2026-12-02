@@ -56,8 +56,8 @@ local function hashedVersion()
 	end
 
 	-- One function from each package, and the directory it was loaded from: every `.lua` beside it
-	-- is part of the code under test. A package that cannot be located — a bundled build — adds
-	-- nothing here, and the definitions below still say when the type system's input changed.
+	-- is part of the code under test. A package that cannot be located — a bundled build — is
+	-- versioned by the executable that carries it, below.
 	local sources = {
 		require("lye-analyzer").analyze,
 		require("lye-doc").parse,
@@ -67,15 +67,24 @@ local function hashedVersion()
 		require("lye-plugin").types,
 		cache.load,
 	}
+	local located = 0
 	for _, fn in ipairs(sources) do
 		local source = fn and debug.getinfo(fn, "S").source
 		local at = source and source:sub(1, 1) == "@" and source:sub(2) or nil
 		local dir = at and at:match("^(.*)/[^/]+$")
 		if dir and fs.isdir(dir) then
+			located += 1
 			for path in fs.scan(dir, "**/*.lua", { absolute = true, followSymlinks = false, ignore = function() return false end }) do
 				addFile(path)
 			end
 		end
+	end
+	-- A bundled build carries its code inside the executable, where none of the directories above
+	-- is found: the executable itself is what changes when the code does. Without it every bundled
+	-- build wrote under one version, and an upgraded lye answered with what the last one found.
+	if located < #sources then
+		local exe = require("env").execPath()
+		if exe then addFile(exe) end
 	end
 
 	local defined = {} ---@type string[]

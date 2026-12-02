@@ -5,9 +5,9 @@
 	with the modules and the definitions already read. A server runs for hours beside an editor:
 	a fork copies the whole heap once per worker, and a workspace large enough to split is exactly
 	the one whose heap is worth not copying. So the server reads its index in a small pool of
-	threads instead. Each thread has a Lua state of its own, built when the pool is made, and the
-	modules it requires stay loaded in it; a second workspace in the same session pays for reading
-	files, not for starting a runtime.
+	threads instead, each with a Lua state of its own. The pool lives for one build: a scan runs
+	when a session starts and rarely again, and two states kept for the next one held about 40 MiB
+	of an idle session that otherwise holds about 12.
 
 	What crosses is copied, so a thread answers with plain records — the same tables `Index:record`
 	makes — and the process that started it resolves their names and writes the entry. A file's
@@ -48,10 +48,6 @@ end
 ---@class lye.lsp.ThreadHandle
 ---@field join fun(self: lye.lsp.ThreadHandle): table<string, lye.lsp.IndexFile>, integer, number
 
----@type lye.lsp.ThreadPool?
-local pool
----@type integer
-local poolSize = 0
 ---@type boolean
 local isMissing = false
 
@@ -96,17 +92,12 @@ local function readFiles(files, kind)
 	return records, reads, collectgarbage("count")
 end
 
---- The pool, made when the first build wants one. A failure to make it is remembered: a host with
---- no native library and no bundled `threading` falls back to this process for the session rather
---- than failing every scan.
+--- A pool for one build. A failure to make one is remembered: a host with no native library and
+--- no bundled `threading` falls back to this process for the session rather than failing every
+--- scan.
 ---@param count integer
-local function getPool(count)
+local function newPool(count)
 	if isMissing then return nil end
-	if pool and poolSize == count then return pool end
-	if pool then
-		pcall(pool.close, pool)
-		pool, poolSize = nil, 0
-	end
 	local ok, made = pcall(function()
 		local threading = require("threading")
 		return threading.pool(count, readFiles)
@@ -116,8 +107,7 @@ local function getPool(count)
 		return nil
 	end
 	---@cast made lye.lsp.ThreadPool
-	pool, poolSize = made, count
-	return pool
+	return made
 end
 
 ---@class lye.lsp.ThreadBuild
@@ -127,19 +117,14 @@ end
 ---@field heaps number[] the Lua heap each thread held when it answered, KiB
 ---@field records table<string, lye.lsp.IndexFile>? the files each thread read, by path
 
---- Read a root's files in this process's thread pool. The answer holds every file's record and
---- the bytes of each thread's state, which is what the session reports when it is asked what a
---- scan costs.
+--- The build itself, in a pool the caller closes whatever this answers.
+---@param held lye.lsp.ThreadPool
+---@param workers integer
 ---@param paths string[]
 ---@param sizes table<string, integer>
 ---@param kind "workspace"|"package"
 ---@return lye.lsp.ThreadBuild
-function threads.build(paths, sizes, kind)
-	local workers = threads.workers(#paths)
-	if workers <= 1 then return { isOk = false, workers = 0, reads = 0, heaps = {} } end
-	local held = getPool(workers)
-	if not held then return { isOk = false, workers = 0, reads = 0, heaps = {} } end
-
+local function buildIn(held, workers, paths, sizes, kind)
 	-- The largest file goes onto the lightest slice, so no thread is handed twice what another is.
 	local slices = {} ---@type string[][]
 	local sliceBytes = {}
@@ -206,13 +191,21 @@ function threads.build(paths, sizes, kind)
 	return { isOk = true, workers = #used, reads = reads, heaps = heaps, records = merged }
 end
 
---- Stop every thread. A session that is going away does not need them, and a test that measures
---- the process it lives in should not carry a pool from the last one.
-function threads.close()
-	if pool then
-		pcall(pool.close, pool)
-		pool, poolSize = nil, 0
-	end
+--- Read a root's files in a pool of threads that ends with the build. The answer holds every
+--- file's record and the bytes of each thread's state, which is what the session reports when it
+--- is asked what a scan costs.
+---@param paths string[]
+---@param sizes table<string, integer>
+---@param kind "workspace"|"package"
+---@return lye.lsp.ThreadBuild
+function threads.build(paths, sizes, kind)
+	local workers = threads.workers(#paths)
+	if workers <= 1 then return { isOk = false, workers = 0, reads = 0, heaps = {} } end
+	local held = newPool(workers)
+	if not held then return { isOk = false, workers = 0, reads = 0, heaps = {} } end
+	local built = buildIn(held, workers, paths, sizes, kind)
+	pcall(held.close, held)
+	return built
 end
 
 return threads

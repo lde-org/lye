@@ -13,6 +13,8 @@ local lifecycle = {}
 ---@param self lye.Modules
 function lifecycle.fileChanged(self, uri)
 	local changed = uri:gsub("^file://", "")
+	-- What an earlier entry said this file came to is no longer an answer about it.
+	self.trusted[changed] = nil
 	for path, entry in pairs(self.entries) do
 		for _, required in pairs(entry.requires or {}) do
 			if required.path == changed then
@@ -37,6 +39,7 @@ function lifecycle.documentClosed(self)
 	-- records would block that question with the answer it is replacing.
 	self.entries = {}
 	self.blocked = {}
+	self.trusted = {}
 	self.bytes = 0
 	self.lastPath = nil
 end
@@ -52,6 +55,7 @@ end
 ---@param self lye.Modules
 function lifecycle.documentChanged(self, uri, declarations)
 	local changed = uri and uri:gsub("^file://", "") or nil
+	if changed then self.trusted[changed] = nil end
 	for path, entry in pairs(self.entries) do
 		local drop
 		for _, required in pairs(entry.requires or {}) do

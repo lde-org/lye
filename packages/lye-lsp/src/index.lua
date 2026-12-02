@@ -48,14 +48,19 @@ local sep = string.sub(package.config, 1, 1)
 ---@field location lye.lsp.IndexLocation
 ---@field lines string
 
----@class lye.lsp.IndexFile
+--- What a session keeps of a file once its entry is on disk: enough to tell whether the file
+--- moved, where its types are written and whether it is a definition.
+---@class lye.lsp.IndexRecord
 ---@field hash string
 ---@field size integer
 ---@field mtime number
 ---@field isDefinition boolean
+---@field types table<string, lye.lsp.IndexType>
+
+--- A file's whole record, as an entry is built and written.
+---@class lye.lsp.IndexFile : lye.lsp.IndexRecord
 ---@field annotations lye.lsp.IndexAnnotation[]
 ---@field pluginAnnotations lye.lsp.IndexAnnotation[]? the classes and aliases its plugins declare
----@field types table<string, lye.lsp.IndexType>
 ---@field methods lye.WorkspaceMethod[]
 
 ---@class lye.lsp.IndexEntry
@@ -82,6 +87,7 @@ local sep = string.sub(package.config, 1, 1)
 ---@field onShard fun(slice: lye.parallel.Slice, index: integer): string? a test hook
 ---@field declarations fun(path: string, source: string, annotations: lye.doc.File?): lye.doc.File[]? what the file's plugins declare
 ---@field base lye.doc.Namespace? the definitions every class is read through
+---@field thin boolean? once an entry is on disk, keep only each file's `IndexRecord` in memory
 --- "fail" makes a child end without a record; "short" makes it write one that does not read.
 
 ---@class lye.lsp.Index
@@ -89,7 +95,12 @@ local sep = string.sub(package.config, 1, 1)
 ---@field kind_ "workspace"|"package"
 ---@field read fun(path: string): string?
 ---@field stat fun(path: string): fs.Stat?
----@field entry_ lye.lsp.IndexEntry? the entry last adopted
+---@field entry_ lye.lsp.IndexEntry? the entry last adopted, until it is thinned
+---@field root_ string? the root of the entry last adopted
+---@field files_ table<string, lye.lsp.IndexRecord>? each file of the entry last adopted
+---@field known_ table<string, boolean|lye.Type>? what the entry last adopted declares
+---@field digest_ string? the annotations digest of the entry last adopted
+---@field linkDigest_ string? the link digest of the entry last adopted, for a package
 ---@field record fun(self: lye.lsp.Index, path: string): lye.lsp.IndexFile? the record one file is read into
 ---@field typeLocations_ table<string, lye.lsp.IndexType>? where each type the entry declares is written
 ---@field stats_ { index: number, built: integer, loaded: integer, files: integer, reads: integer, workers: integer, fellBack: integer, threadHeaps: number[]? }
@@ -257,30 +268,43 @@ function Index:build(root, opts)
 	return entry
 end
 
+--- The entry last adopted, whole; nil once it was thinned.
 ---@param self lye.lsp.Index
 function Index:entry()
 	return self.entry_
 end
 
---- The files the current entry holds, each with its hash, metadata, annotations and types.
+--- The files the current entry holds, each with its hash, metadata and types.
+---@param self lye.lsp.Index
+---@return table<string, lye.lsp.IndexRecord>
+function Index:files()
+	return self.files_ or {}
+end
+
+--- Every file's whole record, what it annotates included: the entry in memory while it is whole,
+--- the one on disk once it was thinned. Only a lookup of what a file annotates needs this, and that
+--- is rare enough to read the entry back for.
 ---@param self lye.lsp.Index
 ---@return table<string, lye.lsp.IndexFile>
-function Index:files()
-	return self.entry_ and self.entry_.files or {}
+function Index:fullFiles()
+	if self.entry_ then return self.entry_.files end
+	local root = self.root_
+	local held = root and self:open(root, { kind = self.kind_ }) or nil
+	return held and held.files or {}
 end
 
 ---@param path string
 ---@param self lye.lsp.Index
 function Index:file(path)
-	local entry = self.entry_
-	return entry and entry.files[path] or nil
+	local files = self.files_
+	return files and files[path] or nil
 end
 
 --- Each name the root declares, resolved to the type it stands for.
 ---@param self lye.lsp.Index
 ---@return table<string, boolean|lye.Type>
 function Index:known()
-	return self.entry_ and self.entry_.known or {}
+	return self.known_ or {}
 end
 
 --- Where each class or alias of the root is written.
@@ -292,13 +316,13 @@ end
 --- What every file of the root annotates, as the workspace digest a module is keyed on.
 ---@param self lye.lsp.Index
 function Index:digest()
-	return self.entry_ and self.entry_.annotationsDigest or ""
+	return self.digest_ or ""
 end
 
 --- What a package's links are, as the digest a module of that package is keyed on.
 ---@param self lye.lsp.Index
 function Index:linkDigest()
-	return self.entry_ and self.entry_.linkDigest
+	return self.linkDigest_
 end
 
 ---@param path string
@@ -334,6 +358,7 @@ Index.refresh = lifecycle.refresh
 Index.load = lifecycle.load
 Index.open = lifecycle.open
 Index.save = lifecycle.save
+Index.thin = lifecycle.thin
 Index.update = lifecycle.update
 Index.parallelBytes = parallelIndex.parallelBytes
 Index.parallelWanted = parallelIndex.parallelWanted

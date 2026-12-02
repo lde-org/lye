@@ -218,3 +218,55 @@ for _, argument in ipairs(arg) do looped = argument end
 	test.truthy(text:match("direct is declared as number but is assigned string"), text)
 	test.truthy(text:match("looped is declared as number but is assigned string"), text)
 end)
+
+--- The type the analysis settled for the first variable spelled `name`.
+---@param result lye.analyzer.Result
+---@param name string
+local function declaredOf(result, name)
+	for _, variable in ipairs(result.variables) do
+		if variable.name == name then
+			return variable.declared and require("lye-doc.type").display(variable.declared) or "nil"
+		end
+	end
+	return "missing"
+end
+
+test.it("reads an unannotated parameter from the body when the function documents only its result", function()
+	-- beat's `Queue:upcoming(limit)` writes `---@return` and no `---@param limit`; the comparison
+	-- says what `limit` is exactly as it does for the same function written without the line.
+	local plain = [[
+local function upcoming(limit)
+	if limit ~= nil and 1 >= limit then return 1 end
+	return 0
+end
+print(upcoming)
+]]
+	local documented = "---@return number\n" .. plain
+	local method = [[
+local Queue = {}
+---@return number
+function Queue:upcoming(limit)
+	if limit ~= nil and 1 >= limit then return 1 end
+	return 0
+end
+return Queue
+]]
+	for _, source in ipairs({ plain, documented, method }) do
+		local result = analyzeUnder(source, UNSAFE_ON)
+		test.equal(#result.diagnostics, 0, messages(result))
+		test.equal(declaredOf(result, "limit"), "number|string", source)
+	end
+
+	-- A type written over the function is a signature it is given: its `any` is the writer's word,
+	-- not a placeholder, so the body does not replace it and the strict rule reports the use.
+	local typed = analyzeUnder([[
+---@type fun(limit: any): number
+local upcoming = function(limit)
+	if limit ~= nil and 1 >= limit then return 1 end
+	return 0
+end
+print(upcoming)
+]], UNSAFE_ON)
+	test.equal(declaredOf(typed, "limit"), "any", messages(typed))
+	test.truthy(messages(typed):match("uses a value of type `any`"), messages(typed))
+end)

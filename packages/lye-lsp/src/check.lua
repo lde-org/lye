@@ -43,6 +43,8 @@ end
 ---@param reporter lye.Report?
 ---@param scopes table<string, table<string, boolean|lye.Type>>?
 function check.file(path, elsewhere, modules, reporter, scopes)
+	-- A single file is a run of its own: module resolution reads the filesystem again.
+	plugins.beginRun()
 	-- A file no active feature flag claims is not part of the program for this target: reading it
 	-- would report on code a build never ships.
 	if plugins.isInactiveFile(path) then return true end
@@ -71,10 +73,16 @@ function check.expand(paths)
 end
 
 --- Check every file of a batch and report what was found. Returns whether the batch is clean.
+--- `isExiting` says the process ends after this call, so its worker pool need not be torn down:
+--- closing the states is a walk over their heaps that nothing after it can read.
 ---@param paths string[]
 ---@param reporter lye.Report?
+---@param isExiting boolean?
 ---@return boolean
-function check.files(paths, reporter)
+function check.files(paths, reporter, isExiting)
+	-- A batch resolves each module name against the filesystem as it is now, not as an earlier
+	-- run in this process found it.
+	plugins.beginRun()
 	-- A source file that is an inactive module of its package is left out of the run, the way a
 	-- Rust module no `cfg` turns on is: nothing it contains is shipped, so nothing is reported.
 	local active = {} ---@type string[]
@@ -87,6 +95,7 @@ function check.files(paths, reporter)
 	-- writes its own, even under the same key.
 	shared.publishedInterfaces = {}
 	shared.notePublished = nil
+	shared.holdsInterfaces = nil
 	interface.reset()
 	if shared.isScheduleDebug then
 		shared.scheduleComputedBy = {}
@@ -137,102 +146,117 @@ function check.files(paths, reporter)
 
 	reporter = reporter or report.new()
 
-	local prepassed = prepass.run(paths, isKept)
+	-- The pool the pre-pass and the units share: a state that has read the batch is warm for
+	-- the analysis, and the process that starts it owns closing it however this returns.
+	local pool, poolWorkers = threaded.openPool(paths, reporter)
+	local isOk = false
+	local sectionOk, sectionErr = pcall(function()
+		local prepassed = prepass.run(paths, isKept, pool, poolWorkers)
 
-	-- What an earlier run kept, when this one can read it: everything a file is read against,
-	-- hashed, so an answer that is still the answer is reported without working it out again. A
-	-- cold run reads nothing an earlier one wrote, so it asks nothing of the cache here.
-	local store = nil ---@type lye.check.Store?
-	if cache.enabled() then
-		store = farm.Store.new(paths, prepassed.keysByPath, shared.docsByText, not isKept)
-	end
-	if store and isKept then
-		---@type table<string, { text: string, key: string, diagnostics: lye.DiagnosticEntry[] }>
-		local held = {}
-		local missing = false
-		for _, path in ipairs(paths) do
-			local key = prepassed.keysByPath[path]
-			local source = prepassed.sourcesByPath[path]
-			-- A file that could not be read, or could not be parsed, is not one a run kept an
-			-- answer for: it is checked, and the check reports what is wrong with it.
-			local entry = type(source) == "string" and key and shared.docsByText[key]
-			and store:hit(path, key, shared.packageOf(path))
-			if not entry then
-				missing = true
-				break
-			end
-			held[path] = entry
+		-- What an earlier run kept, when this one can read it: everything a file is read against,
+		-- hashed, so an answer that is still the answer is reported without working it out again. A
+		-- cold run reads nothing an earlier one wrote, so it asks nothing of the cache here.
+		local store = nil ---@type lye.check.Store?
+		if cache.enabled() then
+			store = farm.Store.new(paths, prepassed.keysByPath, shared.docsByText, not isKept)
 		end
-		-- Every file is what a previous run read: report what it found and analyse nothing. A
-		-- single file that is not is enough to make this an ordinary run. The debug view skips
-		-- this early answer so it can build and print the graph the warm schedule would use.
-		if not missing and not shared.isScheduleDebug then
-			local isOk = true
+		if store and isKept then
+			---@type table<string, { text: string, key: string, diagnostics: lye.DiagnosticEntry[] }>
+			local held = {}
+			local missing = false
 			for _, path in ipairs(paths) do
-				local source = prepassed.sourcesByPath[path] or ""
-				if not findings.entries(reporter, path, source, held[path].diagnostics) then
-					isOk = false
+				local key = prepassed.keysByPath[path]
+				local source = prepassed.sourcesByPath[path]
+				-- A file that could not be read, or could not be parsed, is not one a run kept an
+				-- answer for: it is checked, and the check reports what is wrong with it.
+				local entry = type(source) == "string" and key and shared.docsByText[key]
+				and store:hit(path, key, shared.packageOf(path))
+				if not entry then
+					missing = true
+					break
 				end
+				held[path] = entry
 			end
-			return finish(isOk)
+			-- Every file is what a previous run read: report what it found and analyse nothing. A
+			-- single file that is not is enough to make this an ordinary run. The debug view skips
+			-- this early answer so it can build and print the graph the warm schedule would use.
+			if not missing and not shared.isScheduleDebug then
+				local passed = true
+				for _, path in ipairs(paths) do
+					local source = prepassed.sourcesByPath[path] or ""
+					if not findings.entries(reporter, path, source, held[path].diagnostics) then
+						passed = false
+					end
+				end
+				isOk = finish(passed)
+				return
+			end
 		end
-	end
 
-	-- The names the declarations are serialized under, built before `classes.declare` can add to
-	-- the prepared definitions: a worker reads them against its own prelude, and both sides must
-	-- name the same handles.
-	shared.declarationNames()
-	local declared = declare.run(paths, prepassed.parsedFiles, prepassed.methodLists,
-		prepassed.filesByRoot, prepassed.methodsByRoot)
-	local scheduled = schedule.run({
-		paths = paths,
-		sourcesByPath = prepassed.sourcesByPath,
-		keysByPath = prepassed.keysByPath,
-		writtenByPath = prepassed.writtenByPath,
-		requiresByPath = prepassed.requiresByPath,
-		store = store,
-	})
-
-	-- The batch is worked through by worker threads when there is more than one worth starting.
-	-- The declarations cross once, serialized into shared memory; each worker reads them into its
-	-- own arena and runs only the units its slice owns. A pool that cannot start returns nil, and
-	-- this process runs the units itself.
-	if not shared.isScheduleDebug then
-		local fromThreads = threaded.run(paths, reporter, {
-			declared = declared, store = store, prepassed = prepassed, scheduled = scheduled,
+		-- The names the declarations are serialized under, built before `classes.declare` can add to
+		-- the prepared definitions: a worker reads them against its own prelude, and both sides must
+		-- name the same handles.
+		shared.declarationNames()
+		local declared = declare.run(paths, prepassed.parsedFiles, prepassed.methodLists,
+			prepassed.filesByRoot, prepassed.methodsByRoot)
+		local scheduled = schedule.run({
+			paths = paths,
+			sourcesByPath = prepassed.sourcesByPath,
+			keysByPath = prepassed.keysByPath,
+			writtenByPath = prepassed.writtenByPath,
+			requiresByPath = prepassed.requiresByPath,
+			store = store,
 		})
-		if fromThreads ~= nil then return finish(fromThreads) end
-	end
 
-	-- No pool took the batch, so this process runs every unit and nothing it writes has another
-	-- reader: a cold run's directory is this run's own. Its interface and finding entries exist
-	-- only so a worker can read what another wrote, and writing them here would be paid for
-	-- nobody. A warm store is kept for the runs after this one, so it still writes.
-	if store and store.isCold then store.isShared = false end
-
-	local ran = run.execute({
-		paths = paths, units = scheduled.units, plan = scheduled.plan,
-		declared = declared.declared, scopes = declared.scopes, store = store,
-		batchByKey = scheduled.batchByKey, cachedFindings = scheduled.cachedFindings,
-		unreadable = scheduled.unreadable, sourcesByPath = prepassed.sourcesByPath,
-		keysByPath = prepassed.keysByPath, reporter = reporter,
-	})
-	if shared.isScheduleDebug and runStarted ~= 0 then
-		local scheduleGraph = require("lye-lsp.schedule")
-		local display = scheduleGraph.graph(scheduled.groupOrder, scheduled.moduleAt, true)
-		local displayUnits = scheduleGraph.units(display)
-		local ranks = {} ---@type table<string, integer>
-		for _, unit in ipairs(scheduled.units) do
-			for _, node in ipairs(unit.members) do ranks[node.id] = unit.rank end
+		-- The batch is worked through by worker threads when there is more than one worth starting.
+		-- The declarations cross once, serialized into shared memory; each worker reads them into its
+		-- own arena and runs only the units its slice owns. A pool that cannot start returns nil, and
+		-- this process runs the units itself.
+		if not shared.isScheduleDebug then
+			local fromThreads = threaded.run(paths, reporter, {
+				declared = declared, store = store, prepassed = prepassed, scheduled = scheduled,
+			}, pool, poolWorkers)
+			if fromThreads ~= nil then
+				isOk = finish(fromThreads)
+				return
+			end
 		end
-		require("lye-lsp.schedule_report").print({
-			runStarted = runStarted, runEnded = timing.now(), cwd = shared.absolute(env.cwd()),
-			graph = display, units = displayUnits, events = ran.unitEvents or {}, ranks = ranks,
-			computed = shared.stats.schedule.computations, computedBy = shared.scheduleComputedBy,
-			computedPath = shared.scheduleComputedPath, workerCount = 1,
+
+		-- No pool took the batch, so this process runs every unit and nothing it writes has another
+		-- reader: a cold run's directory is this run's own. Its interface and finding entries exist
+		-- only so a worker can read what another wrote, and writing them here would be paid for
+		-- nobody. A warm store is kept for the runs after this one, so it still writes.
+		if store and store.isCold then store.isShared = false end
+
+		local ran = run.execute({
+			paths = paths, units = scheduled.units, plan = scheduled.plan,
+			declared = declared.declared, scopes = declared.scopes, store = store,
+			batchByKey = scheduled.batchByKey, cachedFindings = scheduled.cachedFindings,
+			unreadable = scheduled.unreadable, sourcesByPath = prepassed.sourcesByPath,
+			keysByPath = prepassed.keysByPath, reporter = reporter,
 		})
-	end
-	return finish(ran.isOk)
+		if shared.isScheduleDebug and runStarted ~= 0 then
+			local scheduleGraph = require("lye-lsp.schedule")
+			local display = scheduleGraph.graph(scheduled.groupOrder, scheduled.moduleAt, true)
+			local displayUnits = scheduleGraph.units(display)
+			local ranks = {} ---@type table<string, integer>
+			for _, unit in ipairs(scheduled.units) do
+				for _, node in ipairs(unit.members) do ranks[node.id] = unit.rank end
+			end
+			require("lye-lsp.schedule_report").print({
+				runStarted = runStarted, runEnded = timing.now(), cwd = shared.absolute(env.cwd()),
+				graph = display, units = displayUnits, events = ran.unitEvents or {}, ranks = ranks,
+				computed = shared.stats.schedule.computations, computedBy = shared.scheduleComputedBy,
+				computedPath = shared.scheduleComputedPath, workerCount = 1,
+			})
+		end
+		isOk = finish(ran.isOk)
+	end)
+	-- A check that ends the process leaves the pool to the kernel: closing four states measured
+	-- 110 ms of a run that exits right after.
+	if pool ~= nil and not isExiting then pcall(pool.close, pool) end
+	if not sectionOk then error(sectionErr, 0) end
+	return isOk
 end
 
 return check

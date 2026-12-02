@@ -801,6 +801,34 @@ function methods.scan(source, annotations, tokens)
 				if #parts > 1 then
 					local owner = table.concat(parts, ".", 1, #parts - 1)
 					local name = parts[#parts]
+					-- The names the body's own parameter list declares, in the order the arguments
+					-- arrive. An annotation names the type of one of them; it does not say where
+					-- that one sits, so the list here is what puts the types in their places.
+					local paramNames
+					local open = afterComments(last + 1)
+					if open <= tokenCount and texts[open] == "(" then
+						paramNames = {}
+						local depth, expectName = 0, true
+						for at = open, tokenCount do
+							local text = texts[at]
+							if text == "(" then
+								depth += 1
+							elseif text == ")" then
+								depth -= 1
+								if depth == 0 then break end
+							elseif depth == 1 then
+								if expectName and arena[at].kind == KIND.name then
+									paramNames[#paramNames + 1] = text
+									expectName = false
+								elseif expectName and text == "..." then
+									paramNames[#paramNames + 1] = "..."
+									expectName = false
+								elseif text == "," then
+									expectName = true
+								end
+							end
+						end
+					end
 					---@type string?
 					local typeText
 					---@type { name: string, type: string? }[]?
@@ -853,6 +881,7 @@ function methods.scan(source, annotations, tokens)
 						stop = arena[last].stop,
 						isMethod = isMethod,
 						class = classes[owner],
+						paramNames = paramNames,
 						typeText = typeText,
 						params = params,
 						returns = returns,
@@ -977,18 +1006,43 @@ local function signatureOf(method, classes, elsewhere)
 	---@type table<string, integer>
 	local positions = {}
 	local variadic
-	for _, param in ipairs(method.params or {}) do
-		-- `---@param self T` above a `:` method names the receiver the colon already supplies
-		-- (`implicitSelf`, below); kept as a parameter, it was counted twice and every argument was
-		-- checked one position over.
-		if not (method.isMethod and param.name == "self") then
-			local held = param.type and types.parse(param.type, resolve) or types.UNKNOWN_TYPE
-			if param.name == "..." then
-				variadic = held
-			else
-				params[#params + 1] = held
-				if param.name and positions[param.name] == nil then
-					positions[param.name] = #params
+	local isVariadic = false
+	local names = method.paramNames
+	if names ~= nil then
+		-- The body says the order the arguments arrive in; a `---@param` only says what one of
+		-- them takes. Reading the annotation lines in their own order shifted every argument
+		-- whenever a writer (or a merge) put them out of the body's order.
+		local byName = {}
+		for _, param in ipairs(method.params or {}) do
+			if param.name ~= nil and byName[param.name] == nil then byName[param.name] = param end
+		end
+		for index, name in ipairs(names) do
+			local param = byName[name]
+			if name == "..." then
+				isVariadic = true
+				if param and param.type then variadic = types.parse(param.type, resolve) end
+			-- `self` in a `:` method is the receiver the colon supplies, not an argument.
+			elseif not (method.isMethod and index == 1 and name == "self") then
+				params[#params + 1] = param and param.type and types.parse(param.type, resolve)
+					or types.ANY_TYPE
+				positions[name] = #params
+			end
+		end
+	else
+		for _, param in ipairs(method.params or {}) do
+			-- `---@param self T` above a `:` method names the receiver the colon already supplies
+			-- (`implicitSelf`, below); kept as a parameter, it was counted twice and every argument
+			-- was checked one position over.
+			if not (method.isMethod and param.name == "self") then
+				local held = param.type and types.parse(param.type, resolve) or types.UNKNOWN_TYPE
+				if param.name == "..." then
+					isVariadic = true
+					variadic = held
+				else
+					params[#params + 1] = held
+					if param.name and positions[param.name] == nil then
+						positions[param.name] = #params
+					end
 				end
 			end
 		end
@@ -1000,9 +1054,15 @@ local function signatureOf(method, classes, elsewhere)
 			values[index] = types.parse(text, resolve) or types.UNKNOWN_TYPE
 		end
 	end
-	local fn = types.fn(params, (values and values[1]) or types.mutable(), variadic ~= nil, false, variadic)
+	local fn = types.fn(params, (values and values[1]) or types.mutable(), isVariadic, false, variadic)
 	if values and #values > 1 then fn:setValues(values) end
 	if method.isMethod then fn:setFlag(TYPE_FLAG.IMPLICIT_SELF, true) end
+	-- `function A.f(self, x)` spells the receiver as its first parameter. A `:` call fills that
+	-- position whatever the receiver's own type is, so the callable says the parameter is there
+	-- rather than leaving the call site to guess from whether the receiver fits it.
+	if names ~= nil and names[1] == "self" and not method.isMethod then
+		fn:setFlag(TYPE_FLAG.RECEIVER, true)
+	end
 	-- The predicates travel with the callable, with the position of the parameter each names, so a
 	-- call through the field in another file narrows what its declaration said it would.
 	if method.predicates ~= nil then

@@ -28,6 +28,7 @@ local timing = require("lye-lsp.timing")
 local parallel = require("lye-lsp.parallel")
 local shared = require("lye-lsp.check.shared")
 local run = require("lye-lsp.check.run")
+local scheduling = require("lye-lsp.schedule")
 
 local threaded = {}
 
@@ -39,7 +40,7 @@ local threaded = {}
 ---@field done fun(self: lye.check.WorkerHandle): boolean
 
 ---@class lye.check.WorkerPool
----@field run fun(self: lye.check.WorkerPool, payload: lye.check.ThreadSetup|false, unitId: integer): lye.check.WorkerHandle?
+---@field run fun(self: lye.check.WorkerPool, payload: lye.check.ThreadSetup|lye.check.PrepassSlice|false, unitId: integer): lye.check.WorkerHandle?
 ---@field close fun(self: lye.check.WorkerPool)
 
 --- How many threads this run may start, or 0 when it does the work here. A schedule debug run
@@ -96,6 +97,22 @@ local function exportDeclarations(declared)
 	return block, #bytes, nil
 end
 
+--- The pool a check runs its workers in, or nil when the work stays here. The process that
+--- starts the check owns it: it is made before the pre-pass, so the same states read the batch
+--- and then the units, and closing it is that process's to do on every way out.
+---@param paths string[]
+---@param reporter lye.Report?
+---@return lye.check.WorkerPool? pool
+---@return integer workers
+function threaded.openPool(paths, reporter)
+	local workers = threaded.wanted(paths, reporter)
+	if workers == 0 then return nil, 0 end
+	local threading = require("threading")
+	---@type lye.check.WorkerPool
+	local pool = threading.pool(workers, runJob)
+	return pool, workers
+end
+
 --- Check `paths` across a pool of threads. The plan in this process hands one unit at a time to
 --- a free worker, so a module is analysed once for the batch and every worker's dependents read the
 --- interface it published. Findings are printed here, in the batch's path order, and the answer is
@@ -104,10 +121,13 @@ end
 ---@param paths string[]
 ---@param reporter lye.Report
 ---@param prepared { declared: lye.check.Declared, store: lye.check.Store?, prepassed: lye.check.Prepass, scheduled: lye.check.Scheduled }
+---@param given lye.check.WorkerPool? the pool the caller owns, when it made one
+---@param givenWorkers integer? how many workers that pool has
 ---@return boolean? isOk
-function threaded.run(paths, reporter, prepared)
-	local workers = threaded.wanted(paths, reporter)
-	if workers == 0 then return nil end
+function threaded.run(paths, reporter, prepared, given, givenWorkers)
+	local ownsPool = given == nil
+	local workers = given and givenWorkers or threaded.wanted(paths, reporter)
+	if workers == nil or workers == 0 then return nil end
 	local scheduled = prepared.scheduled
 	local plan = scheduled.plan
 	-- The graph bounds what more threads can win: a unit waits for every dependency's interface, so
@@ -141,11 +161,22 @@ function threaded.run(paths, reporter, prepared)
 	-- early release a one-process run makes from `Plan:interfaceReady`.
 	local publishBlock = threading.shared((#scheduled.units + 1) * 8)
 	local publishAddress = publishBlock:address()
+	-- How many units are unfinished, for the workers to read: the last few units of a batch are
+	-- the tail of a chain, and a collection there stalls the only unit that can run next for a
+	-- walk over the whole arena. The garbage it would sweep is only what the last units left.
+	local leftBlock = threading.shared(8)
+	local leftAddress = leftBlock:address()
+	local leftWord = threading.atomic(leftBlock)
+	---@param value integer
+	local function setLeft(value) leftWord:set(value) end
+	setLeft(plan:left())
 	-- What a worker is handed: the plan's units by identity, and where each member's file is. The
 	-- texts are not sent. A worker reads the file of the unit it runs and of every module it
 	-- requires, exactly as it does for a module no unit owns, so the batch's source is held once —
 	-- in the process that read it — rather than once per state.
-	local workerUnits = {} ---@type { id: integer, members: lye.schedule.Node[] }[]
+	-- The units that start the run's longest chain collect at a slower pace than the rest
+	-- (`schedule.collectorPause`).
+	local workerUnits = {} ---@type lye.check.WorkerUnit[]
 	for _, unit in ipairs(scheduled.units) do
 		local members = {} ---@type lye.schedule.Node[]
 		for _, node in ipairs(unit.members) do
@@ -156,7 +187,9 @@ function threaded.run(paths, reporter, prepared)
 				text = shared.textKey(node.written or node.source or ""),
 			}
 		end
-		workerUnits[#workerUnits + 1] = { id = unit.id, members = members }
+		workerUnits[#workerUnits + 1] = {
+			id = unit.id, members = members, startsChain = scheduling.startsChain(unit, criticalWork),
+		}
 	end
 	---@type lye.check.ThreadSetup
 	local payload = {
@@ -173,6 +206,7 @@ function threaded.run(paths, reporter, prepared)
 		cacheVersion = cacheModule.codeVersion(),
 		cacheEnabled = cacheModule.enabled(),
 		publishAddress = publishAddress,
+		leftAddress = leftAddress,
 	}
 
 	-- What the workers were not sent is not this process's to keep either. The parsed documents,
@@ -190,13 +224,14 @@ function threaded.run(paths, reporter, prepared)
 
 	local started = timing.now()
 	---@type lye.check.WorkerPool
-	local pool = threading.pool(workers, runJob)
+	local pool = given or threading.pool(workers, runJob)
 
 	---@param message string
 	local function abandon(message)
-		pool:close()
+		if ownsPool then pool:close() end
 		block:release()
 		publishBlock:release()
+		leftBlock:release()
 		timing.detail("check-threads-failed", started, "%s", message)
 		return nil
 	end
@@ -332,7 +367,7 @@ function threaded.run(paths, reporter, prepared)
 					flag = threading.atomic(publishBlock, job.unitId * 8)
 					publishFlag[job.unitId] = flag
 				end
-				if flag:load() ~= 0 then
+				if flag:get() ~= 0 then
 					earlyReleased[job.unitId] = true
 					earlyCount += 1
 					job.publishedAt = timing.now()
@@ -441,6 +476,7 @@ function threaded.run(paths, reporter, prepared)
 			list[#list + 1] = entry
 		end
 		plan:done(job.unitId)
+		setLeft(plan:left())
 		free[#free + 1] = slot
 	end
 
@@ -511,9 +547,10 @@ function threaded.run(paths, reporter, prepared)
 		end
 		reportBlock:release()
 	end
-	pcall(pool.close, pool)
+	if ownsPool then pcall(pool.close, pool) end
 	block:release()
 	publishBlock:release()
+	leftBlock:release()
 	if failure ~= nil then return abandon(failure) end
 
 	if isDetailed then

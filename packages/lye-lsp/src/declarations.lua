@@ -104,6 +104,9 @@ function Declarations:newIndex(kind, root)
 		-- for a scan it does once. The build reads the root in the session's thread pool instead,
 		-- and in this process when it names a plugin whose declarations only it can ask for.
 		parallel = false,
+		-- A session reads `known`, the digests and where types are written; what each file
+		-- annotates is on disk for the rare lookup that needs it.
+		thin = true,
 	}
 	if self:hasPluginDeclarations(root) then
 		options.threads = false

@@ -61,11 +61,37 @@ end
 ---@param self lye.lsp.Index
 function lifecycle.adopt(self, entry)
 	self.entry_ = entry
+	self.root_ = entry.root
 	self.typeLocations_ = entryHelpers.typesOf(entry)
 	if type(entry.known) ~= "table" then entry.known = entryHelpers.knownOf(entry, self.options.base) end
+	self.files_ = entry.files
+	self.known_ = entry.known
+	self.digest_ = entry.annotationsDigest
+	self.linkDigest_ = entry.linkDigest
 	local files = 0
 	for _ in pairs(entry.files) do files += 1 end
 	self.stats_.files = files
+end
+
+--- Keep only each file's `IndexRecord` once the entry is on disk. What a file annotates and the
+--- methods it declares are what `known` and the digests were made from, and both are already made;
+--- a change reads the entry back from disk before it edits it (`update`), and a lookup of an
+--- annotation reads it back too (`fullFiles`). In this repository that is about 14 MiB of a
+--- session's heap, for the workspace and its package together. An index not asked to be thin, or
+--- whose entry could not be written, keeps the whole entry.
+---@param self lye.lsp.Index
+function lifecycle.thin(self)
+	local entry = self.entry_
+	if not entry or not self.options.thin then return end
+	local records = {} ---@type table<string, lye.lsp.IndexRecord>
+	for path, file in pairs(entry.files) do
+		records[path] = {
+			hash = file.hash, size = file.size, mtime = file.mtime,
+			isDefinition = file.isDefinition, types = file.types,
+		}
+	end
+	self.files_ = records
+	self.entry_ = nil
 end
 
 
@@ -173,7 +199,8 @@ function lifecycle.load(self, root, opts)
 	end
 	if state == "updated" then self:refresh(entry, kind) end
 	self:adopt(entry)
-	if state == "updated" then self:save(entry) end
+	-- An entry read back unchanged is the one on disk; one brought in line is thin once written.
+	if state == "updated" then self:save(entry) else self:thin() end
 	self.stats_.loaded += 1
 	self.stats_.index += timing.now() - started
 	return entry
@@ -212,7 +239,9 @@ function lifecycle.save(self, entry)
 		files = entry.files,
 	}
 	if entry.linkDigest ~= nil then persisted.linkDigest = entry.linkDigest end
-	return cache.save(self:key(entry.root, self.kind_), persisted)
+	local isSaved = cache.save(self:key(entry.root, self.kind_), persisted)
+	if isSaved and entry == self.entry_ then self:thin() end
+	return isSaved
 end
 
 --- Apply what a file watcher reported, then bring the rest of the root in line. `changes` holds

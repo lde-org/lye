@@ -107,6 +107,10 @@ function views.analyze(server, uri, from)
 	if not document then return nil end
 	local view = packages.view(server, uri)
 	if not view then return nil end
+	-- The first analysis of a cold session needs the whole require closure worked out, and the
+	-- resolution it does on demand is one module at a time. Do the closure in the thread pool
+	-- first; a warm session, a small closure or one with no pool to run it leaves this as it was.
+	require("lye-lsp.modules.prewarm").first(server, uri, view.text)
 	local started = timing.now()
 	local incremental = os.getenv("LYE_INCREMENTAL") ~= "0"
 	---@type integer?

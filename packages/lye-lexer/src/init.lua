@@ -47,6 +47,13 @@ function Lexer:tokenize()
 	local len = #source
 	local pos = self.pos
 
+	-- Lua's own loader discards a first line that begins with `#`, which is how a script names
+	-- its interpreter. The byte is not syntax, so tokenizing it would report the shebang's path
+	-- as names and symbols and its words as undefined globals.
+	if pos == 1 and len > 0 and bytes[pos] == 35 then
+		while pos <= len and bytes[pos] ~= 10 do pos += 1 end
+	end
+
 	while pos <= len do
 		local byteAt = bytes[pos]
 		if SPACE[byteAt] then
@@ -207,6 +214,11 @@ function lexer.comments(source)
 	local scanner = Lexer.new(source, 0)
 	local bytes = scanner.bytes
 	local pos = 1
+	-- The same shebang the tokenizer skips: what is written on that line is not a comment, even
+	-- when the interpreter and its arguments look like one.
+	if len > 0 and bytes[pos] == 35 then
+		while pos <= len and bytes[pos] ~= 10 do pos += 1 end
+	end
 
 	while pos <= len do
 		local byteAt = bytes[pos]

@@ -16,6 +16,7 @@ instead of scanning the file.
 local fs = require("fs")
 local lexer = require("lye-lexer")
 local rapidhash = require("rapidhash")
+local cache = require("lye-lsp.cache")
 local methodIndex = require("lye-lsp.method_index")
 local occurrences = require("lye-lsp.workspace.occurrences")
 local scan = require("lye-lsp.workspace.scan")
@@ -40,6 +41,7 @@ local scan = require("lye-lsp.workspace.scan")
 ---@field class string? the class the owner table declares, when an annotation says so
 ---@field typeText string? the `---@type fun(...)` written above it
 ---@field params { name: string, type: string? }[]? its `---@param` lines, when it has no `@type`
+---@field paramNames string[]? the body's parameter names in order, which say where each type sits
 ---@field returns string[]? the result types it proves, from `---@return` or from a `return self.field` body
 ---@field predicates { param: string, type: string, negated: boolean }[]? its `---@return v is T` lines
 ---@field generics string[]? its `---@generic` lines
@@ -133,7 +135,7 @@ function Workspace:file(uri)
 		self:touch(uri)
 		return held.info
 	end
-	local result = scan.read(source, lexer.tokenize(source))
+	local result = self:scanOf(source, document ~= nil)
 	---@type lye.WorkspaceFile
 	local info = {
 		uri = uri, path = path, key = key,
@@ -142,6 +144,44 @@ function Workspace:file(uri)
 	}
 	self:remember(uri, key, info)
 	return info
+end
+
+-- What a file's lexical scan is written under: the text it read, and the shape this code writes.
+-- The version is in the key so a change to what a scan answers is a miss rather than an earlier
+-- run's structures read as this one's; the cache's code version covers the packages the scan
+-- calls, and this covers the scan itself.
+local SCAN_VERSION = "scan1"
+
+--- The scan of one file's text, from the cache when an earlier session worked it out. The scan is
+--- a lexer pass plus an annotation parse for every file of the workspace; it depends on the text
+--- alone, so a text seen before is not read again. A buffer being edited is read but not kept: its
+--- text is a keystroke's, and a file per keystroke would push the module answers out of the cache.
+---@param self lye.Workspace
+---@param source string
+---@param isBuffered boolean? the text is an editor's, not the file's
+---@return { bytes: string, names: string, methods: lye.WorkspaceMethod[], requires: lye.WorkspaceRequire[] }
+function Workspace:scanOf(source, isBuffered)
+	local key = cache.key("scan", SCAN_VERSION, rapidhash.hex(source))
+	---@type unknown
+	local held = cache.load(key)
+	if type(held) == "table" then
+		local bytes, names = held.bytes, held.names
+		local methods, requires = held.methods, held.requires
+		if type(bytes) == "string" and type(names) == "string"
+			and type(methods) == "table" and type(requires) == "table" then
+			return {
+				bytes = bytes, names = names, methods = methods, requires = requires,
+			}
+		end
+	end
+	local result = scan.read(source, lexer.tokenize(source))
+	if not isBuffered then
+		cache.save(key, {
+			bytes = result.bytes, names = result.names,
+			methods = result.methods, requires = result.requires,
+		})
+	end
+	return result
 end
 
 --- Say this file was just read. One move per lookup is all the order needs.

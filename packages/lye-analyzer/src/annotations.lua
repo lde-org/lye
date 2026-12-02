@@ -338,7 +338,10 @@ local function signatureOf(tree, file, start, anchorIdx)
 			-- it returns, so it is read apart. Everything else about a return is unchanged:
 			-- walking back, the first one written is the last met, and it is the value
 			-- `local x = f()` takes; a further `@return` says what follows it.
-			local param, rest = (annotation.type or ""):match("^(%w+)%s+is%s+(.+)$")
+			-- A parameter name may carry `_`, and the doc layer already keeps the whole word
+			-- (`^[%w_]+%s+is%s+`). Matching only `%w` read `some_value is Thing` as a return type
+			-- named `some_value`, so a predicate on any underscored name was silently dropped.
+			local param, rest = (annotation.type or ""):match("^([%w_]+)%s+is%s+(.+)$")
 			if param then
 				local negated = rest:sub(1, 1) == "-"
 				predicates[#predicates + 1] = {
@@ -413,6 +416,19 @@ local function genericResolver(generics, constraints, resolve, preserve)
 	end
 end
 
+-- The resolver made for one signature's generics, constraints and base resolver, in each mode. A
+-- signature keeps those tables for its whole life, so the closure is made once rather than per
+-- call site: making a function each time was the commonest trace abort in a check. Keys are weak
+-- so a signature or a document's resolver that is gone takes its entries with it, and the
+-- resolvers themselves are held weakly too: each one keeps its generics, constraints and base
+-- resolver as upvalues, and a weak-keyed table whose value reaches its own key never lets it go.
+-- A resolver the collector took is made again on the next ask.
+local WEAK_KEYS = { __mode = "k" }
+local WEAK_VALUES = { __mode = "v" }
+local NO_CONSTRAINTS = {}
+---@type table<table<string, boolean>, table<table, table<fun(text: string): lye.Type?, (fun(text: string): lye.Type?)[]>>>
+local resolvers = setmetatable({}, WEAK_KEYS)
+
 --- A generic name is a type variable, not a name to look up: `---@generic T` says the function
 --- works for any T, so a reader that has none to offer sees unknown rather than a mismatch
 --- against `T` itself. A constrained name stands for what it is limited to, so an argument is
@@ -425,7 +441,29 @@ end
 --- call site with nothing to offer still checks against the constraint.
 local function withGenerics(generics, constraints, resolve, preserve)
 	if not generics or not next(generics) then return resolve end
-	return genericResolver(generics, constraints, resolve, preserve)
+	local key = constraints or NO_CONSTRAINTS
+	local byConstraints = resolvers[generics]
+	if not byConstraints then
+		byConstraints = setmetatable({}, WEAK_KEYS)
+		resolvers[generics] = byConstraints
+	end
+	local byResolve = byConstraints[key]
+	if not byResolve then
+		byResolve = setmetatable({}, WEAK_KEYS)
+		byConstraints[key] = byResolve
+	end
+	local pair = byResolve[resolve]
+	if not pair then
+		pair = setmetatable({}, WEAK_VALUES)
+		byResolve[resolve] = pair
+	end
+	local slot = preserve and 2 or 1
+	local held = pair[slot]
+	if not held then
+		held = genericResolver(generics, constraints, resolve, preserve)
+		pair[slot] = held
+	end
+	return held
 end
 
 --- The type a `@param` gives a parameter, matched by the name the annotation carries. An

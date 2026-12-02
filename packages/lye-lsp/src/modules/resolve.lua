@@ -27,10 +27,20 @@ local resolve = {}
 ---@param target lye.Target?
 ---@return lye.Type?
 function resolve.resolve(self, name, from, target)
+	local path = self.lye.declarations:moduleFile(name, from)
+	if not path then return nil end
+	return resolve.resolvePath(self, path, target)
+end
+
+--- What the file at `path` returns, read from the kept entry or analysed. A pre-warm knows the
+--- file a module is before it knows a name that reaches it, so the answer is asked for by path.
+---@param self lye.Modules
+---@param path string
+---@param target lye.Target?
+---@return lye.Type?
+function resolve.resolvePath(self, path, target)
 	local lye = self.lye
 	local targetDigest = platform.digest(target)
-	local path = lye.declarations:moduleFile(name, from)
-	if not path then return nil end
 	if self.requiring[path] then return nil end
 
 	local uri = "file://" .. path
@@ -112,15 +122,18 @@ function resolve.resolve(self, name, from, target)
 		local requiresOk = requiresModule.requiresStored(self, entry)
 		if typeOk and foreignOk and requiresOk then
 			-- The entry was built against its requires' answers, and a later lookup of this module
-			-- checks it against what the session holds for them. A session that read this one from
-			-- disk holds none of them yet, so that check would throw the answer away and analyse the
-			-- module again; reading them now, from their own entries, is what keeps the hit a hit.
-			self.requiring[path] = true
-			for name in pairs(entry.requires or {}) do
-				---@cast name string
-				self:type(name, uri, target)
+			-- checks it against what the session knows for them. A session that has not read them
+			-- holds nothing to compare, and reading them only to compare a hash decodes the whole
+			-- require closure — which was most of a warm lookup's cost. The entry names what each
+			-- of them came to, so remember that as the witness instead: a later `requiresCurrent`
+			-- compares against it, and a module that is actually read gets its own entry first.
+			for _, required in pairs(entry.requires or {}) do
+				if required.path and not self.entries[required.path] then
+					self.trusted[required.path] = {
+						textHash = required.textHash, typeHash = required.typeHash,
+					}
+				end
 			end
-			self.requiring[path] = nil
 			-- `false` is the answer a module that returns nothing came to: it is kept too, so a
 			-- run after this one is not made to read the file again to learn nothing.
 			local kept = stored

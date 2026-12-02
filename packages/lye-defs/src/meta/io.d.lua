@@ -101,12 +101,16 @@ function io.write(...: string|number) end
 ---@class file*
 local file = {}
 
----@alias readmode integer|"*n"|"*a"|"*all"|"*l"|"*L"
+---@alias readmode integer|"*n"|"n"|"*a"|"a"|"*all"|"*l"|"l"|"*L"|"L"
 ---| "*n" # Reads a numeral and returns it as number.
----| "*a" # Reads the whole file; LuaJIT also spells it "*all".
----| "*all" # Reads the whole file.
+---| "n"  # LuaJIT's spelling without the `*`.
+---| "*a" # Reads the whole file.
+---| "a"  # LuaJIT's spelling without the `*`.
+---| "*all" # Reads the whole file; LuaJIT spells this one `a` or `*a`.
 ---|>"*l" # Reads the next line skipping the end of line.
+---| "l"  # LuaJIT's spelling without the `*`.
 ---| "*L" # Reads the next line keeping the end of line.
+---| "L"  # LuaJIT's spelling without the `*`.
 
 ---Close `file`.
 ---@return true?    suc
@@ -131,15 +135,15 @@ function file:flush() end
 function file:lines(...: readmode) end
 
 ---Reads the `file`, according to the given formats, which specify what to read.
----@overload fun(self: file*, fmt: "*a"|"*all"): string
----@overload fun(self: file*, fmt: "*l"|"*L"): string?
----@overload fun(self: file*, fmt: "*n"): number?
+---@overload fun(self: file*, fmt: "*a"|"a"|"*all"): string
+---@overload fun(self: file*, fmt: "*l"|"l"|"*L"|"L"): string?
+---@overload fun(self: file*, fmt: "*n"|"n"): number?
 ---@overload fun(self: file*, fmt: integer): string?
 ---@overload fun(self: file*): string?
 ---@return any
 ---@return any ...
 ---@nodiscard
-function file:read(...: "*n"|"*a"|"*all"|"*l"|"*L"|integer) end
+function file:read(...: readmode) end
 
 ---@alias seekwhence
 ---| "set" # Base is beginning of the file.

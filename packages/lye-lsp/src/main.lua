@@ -251,7 +251,8 @@ if isCheck or #paths > 0 then
 	-- What an earlier build left here cannot be read by this one: drop it before this run adds to
 	-- the directory, so a cache is never more than one budget even when a check is interrupted.
 	cache.startupSweep()
-	local isOk = check.files(named, reporter)
+	-- The process exits after this check: its worker states have nothing to say to anyone else.
+	local isOk = check.files(named, reporter, true)
 	report.summary(reporter, #named)
 	os.exit(isOk and 0 or 1)
 end

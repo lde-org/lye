@@ -43,6 +43,20 @@ function farm.mergeDeclared(preferred, linked)
 	return merged
 end
 
+--- Whether a document declares anything a namespace can hold: a class, an alias or an enum. A file
+--- with only `@param`/`@return` annotations declares no name, and `classes.declare` reads nothing
+--- from it; most linked files of this repository are like that, and skipping them is most of what
+--- resolving a package's links costs.
+---@param file lye.doc.File
+---@return boolean
+function farm.declares(file)
+	for _, annotation in ipairs(file.annotations) do
+		local tag = annotation.tag
+		if tag == "class" or tag == "alias" or tag == "enum" then return true end
+	end
+	return false
+end
+
 --- The names the modules linked into a package's `target/` declare. A dependency's class is as
 --- real to a file as its own package's, and a check that only knew the files it was handed reported
 --- every `clap.Args` and `process.Child` as a type nothing declares — which is what the editor,
@@ -85,7 +99,7 @@ function farm.linkedDeclarations(root, cache, paths)
 				if isOk then parsed = one else parsed = nil end
 			end
 			if type(parsed) == "table" then
-				parsedFiles[#parsedFiles + 1] = parsed
+				if farm.declares(parsed) then parsedFiles[#parsedFiles + 1] = parsed end
 				local analysis = plugins.analysisKey(file, source)
 				local declarations = shared.declarationsByKey[analysis]
 				if not declarations then
@@ -93,7 +107,7 @@ function farm.linkedDeclarations(root, cache, paths)
 					shared.declarationsByKey[analysis] = declarations
 				end
 				for _, declaration in ipairs(declarations) do
-					parsedFiles[#parsedFiles + 1] = declaration
+					if farm.declares(declaration) then parsedFiles[#parsedFiles + 1] = declaration end
 				end
 				local methods = shared.methodsByText[shared.textKey(source)]
 				if not methods then

@@ -324,3 +324,187 @@ test.it("narrows a bare table to the strict table, whose fields read unknown", f
 	---@cast held lye.analyzer.Variable
 	test.equal(types.display(lye.typeAt(result, held, at)), "unknown")
 end)
+
+-- A boolean discriminant is read the way a string one is: `tag: true` and `tag: false` members are
+-- told apart by the field, and a field declared `nil` can never equal `true`.
+local BOOL_TAG = table.concat({
+	"---@class BoolTag\n",
+	"---@field tag nil\n",
+	"---@field b string\n",
+	"---@class TrueTag\n",
+	"---@field tag true\n",
+	"---@field a number\n",
+}, "")
+
+test.it("narrows a union by a boolean-literal discriminant on both branches of ==", function()
+	local source = BOOL_TAG .. table.concat({
+		"---@param x TrueTag\n",
+		"local function onlyA(x) return x.a end\n",
+		"---@param x BoolTag\n",
+		"local function onlyB(x) return x.b end\n",
+		"---@param w BoolTag|TrueTag\n",
+		"local function k(w)\n",
+		"\tif w.tag == true then return onlyA(w) end\n",
+		"\treturn onlyB(w)\n",
+		"end\n",
+		"return k\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+end)
+
+test.it("narrows a union by a boolean-literal discriminant on both branches of ~=", function()
+	local source = BOOL_TAG .. table.concat({
+		"---@param x TrueTag\n",
+		"local function onlyA(x) return x.a end\n",
+		"---@param x BoolTag\n",
+		"local function onlyB(x) return x.b end\n",
+		"---@param w BoolTag|TrueTag\n",
+		"local function k(w)\n",
+		"\tif w.tag ~= true then return onlyB(w) end\n",
+		"\treturn onlyA(w)\n",
+		"end\n",
+		"return k\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+end)
+
+test.it("narrows a union by a false-literal discriminant", function()
+	local source = table.concat({
+		"---@class FalseTag\n",
+		"---@field tag false\n",
+		"---@field f string\n",
+		"---@class YesTag\n",
+		"---@field tag true\n",
+		"---@field a number\n",
+		"---@param x FalseTag\n",
+		"local function onlyF(x) return x.f end\n",
+		"---@param x YesTag\n",
+		"local function onlyA(x) return x.a end\n",
+		"---@param w FalseTag|YesTag\n",
+		"local function k(w)\n",
+		"\tif w.tag == false then return onlyF(w) end\n",
+		"\treturn onlyA(w)\n",
+		"end\n",
+		"return k\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+end)
+
+test.it("rules out a member whose discriminant field is nil or absent on == true", function()
+	local source = BOOL_TAG .. table.concat({
+		"---@param x TrueTag\n",
+		"local function onlyA(x) return x.a end\n",
+		"---@param w BoolTag|TrueTag\n",
+		"local function declaredNil(w)\n",
+		"\tif w.tag == true then return onlyA(w) end\n",
+		"\treturn 0\n",
+		"end\n",
+		"---@param v { b: string }|TrueTag\n",
+		"local function absent(v)\n",
+		"\tif v.tag == true then return onlyA(v) end\n",
+		"\treturn 0\n",
+		"end\n",
+		"return declaredNil, absent\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+end)
+
+test.it("narrows through an `and` chain and keeps the other side past an early return", function()
+	local source = table.concat({
+		"---@class BoolRest\n",
+		"---@field tag nil\n",
+		"---@field b string\n",
+		"---@class TrueRest\n",
+		"---@field tag true\n",
+		"---@field a number\n",
+		"---@param x TrueRest\n",
+		"local function onlyA(x) return x.a end\n",
+		"---@param z BoolRest|TrueRest|false\n",
+		"local function h(z)\n",
+		"\tif z ~= false and z.tag == true then\n",
+		"\t\treturn onlyA(z)\n",
+		"\tend\n",
+		"\tlocal rest = z\n",
+		"\treturn rest\n",
+		"end\n",
+		"return h\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+	-- Both guards failing leaves the member whose tag is nil and the `false` member, but not the
+	-- member the guard accepted.
+	local at = assert(source:find("local rest = z", 1, true)) + #"local rest = "
+	local result = analyzeResult(source)
+	local variable = lye.lookupAt(result, "z", at)
+	test.truthy(variable, "the parameter is in scope at the join")
+	---@cast variable lye.analyzer.Variable
+	test.equal(types.display(lye.typeAt(result, variable, at)), "BoolRest|false")
+end)
+
+test.it("narrows a string-literal discriminant on both branches", function()
+	local source = table.concat({
+		"---@class OneKind\n",
+		"---@field kind \"one\"\n",
+		"---@field a number\n",
+		"---@class TwoKind\n",
+		"---@field kind \"two\"\n",
+		"---@field b string\n",
+		"---@param x OneKind\n",
+		"local function onlyOne(x) return x.a end\n",
+		"---@param x TwoKind\n",
+		"local function onlyTwo(x) return x.b end\n",
+		"---@param y OneKind|TwoKind\n",
+		"local function g(y)\n",
+		"\tif y.kind == \"one\" then return onlyOne(y) end\n",
+		"\treturn onlyTwo(y)\n",
+		"end\n",
+		"return g\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+end)
+
+test.it("does not narrow an indexed table to never when a field test finds no declared field", function()
+	-- A `table<string, unknown>` does not declare its keys, so a field comparison is no proof
+	-- that the value cannot hold it. Treating the miss as a contradiction made `entry` `never`
+	-- and silenced every check inside the guard.
+	local source = table.concat({
+		"---@param entry table<string, unknown>\n",
+		"local function f(entry)\n",
+		"\tif entry.isParsed ~= true then return false end\n",
+		"\treturn entry.isParsed\n",
+		"end\n",
+		"return f\n",
+	}, "")
+	local diagnostics = analyze(source)
+	test.equal(#diagnostics, 0, messages(diagnostics))
+	local at = assert(source:find("return entry.isParsed", 1, true))
+	local result = analyzeResult(source)
+	local variable = lye.lookupAt(result, "entry", at)
+	test.truthy(variable, "the parameter is in scope at its read")
+	---@cast variable lye.analyzer.Variable
+	test.equal(types.display(lye.typeAt(result, variable, at)), "table<string, unknown>")
+end)
+
+test.it("keeps a field read off a bare table from turning into an any use through a discriminant", function()
+	-- The bare `table` reads every field as `any`, and a discriminant comparison cannot refine
+	-- it: keeping the loose map in the branch made `message.page` an `any` use where the branch
+	-- used to be left unentered.
+	local source = table.concat({
+		"---@param message table\n",
+		"local function f(message)\n",
+		"\tif message.type == \"navigate\" then return message.page end\n",
+		"\treturn nil\n",
+		"end\n",
+		"return f\n",
+	}, "")
+	local anyUses = {}
+	for _, entry in ipairs(analyze(source)) do
+		if entry.message:match("uses a value of type") then anyUses[#anyUses + 1] = entry.message end
+	end
+	test.equal(#anyUses, 0, table.concat(anyUses, "\n"))
+end)

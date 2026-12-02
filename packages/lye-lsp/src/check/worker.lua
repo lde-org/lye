@@ -11,10 +11,13 @@
 local worker = {}
 
 --- A unit as a worker sees it: identity and members. The plan and the ranks stay in the process
---- that schedules; a worker only needs to know which nodes its unit owns.
+--- that schedules; a worker only needs to know which nodes its unit owns, and whether the run's
+--- longest chain starts with it. A one-process run hands its own units over and says nothing of
+--- chains: it has no worker whose pace to set.
 ---@class lye.check.WorkerUnit
 ---@field id integer
 ---@field members lye.schedule.Node[]
+---@field startsChain boolean?
 
 ---@class lye.check.ThreadSetup
 ---@field paths string[]
@@ -30,6 +33,8 @@ local worker = {}
 ---@field cacheVersion string?
 ---@field cacheEnabled boolean
 ---@field publishAddress string? eight bytes a unit's publish word is set in
+---@field leftAddress string eight bytes holding how many units this run has left
+---@field isPrepass nil a setup is never a pre-pass share; the field is what tells the two apart
 
 --- The declarations a serialized batch reads back as. A boundary: the reader answers `unknown`,
 --- and these two tables are what the payload promises.
@@ -53,6 +58,10 @@ local unitsRan = 0
 --- free, so the process that started them cannot tell which state ran what: a job answers with
 --- this, and every count the run reports is grouped by it.
 local workerId = ""
+
+--- Which units the run's longest chain starts with, from the batch this state read: they run with
+--- a slower collector pace than the rest (`schedule.collectorPause`).
+local startsChain = {} ---@type table<integer, boolean>
 
 --- A job that only asks what this state still holds. The states answer at the same time: each
 --- waits at a barrier until the job count it was given have all arrived, so the pool cannot hand
@@ -113,15 +122,21 @@ local function setup(payload)
 	local declared, scopes = names.declared, names.scopes
 	require("lye-lsp.check.interface").useBatch(declared)
 
+	local leftWord = threading.atomic(threading.sharedFromAddress(payload.leftAddress))
 	local store = payload.store
 	if store ~= nil then store = setmetatable(store, require("lye-lsp.check.farm").Store) end
 
+	startsChain = {}
+	for _, unit in ipairs(payload.units) do
+		if unit.startsChain then startsChain[unit.id] = true end
+	end
 	session = require("lye-lsp.check.run").prepare({
 		paths = payload.paths, units = payload.units,
 		declared = declared, scopes = scopes, store = store,
 		batchByKey = payload.batchByKey, cachedFindings = payload.cachedFindings,
 		unreadable = payload.unreadable, keysByPath = payload.keysByPath,
 		evictInterfaces = true,
+		unitsLeft = function() return leftWord:get() end,
 	})
 	if not isDetailed then
 		return { copyMs = 0, decodeMs = 0, prepareMs = 0, heap = 0 }
@@ -198,7 +213,7 @@ local function reportHeld(request)
 	local arrived = threading.atomic(block)
 	arrived:add(1)
 	local deadline = timing.now() + 10000
-	while arrived:load() < request.reportCount and timing.now() < deadline do
+	while arrived:get() < request.reportCount and timing.now() < deadline do
 		threading.sleep(2)
 	end
 	block:release()
@@ -214,13 +229,18 @@ end
 --- for one more unit from the session already made; a report request asks what this state holds.
 --- Nothing here closes over a module-local, so the function the pool dumps has no upvalues to
 --- copy.
----@param payload lye.check.ThreadSetup|false
+---@param payload lye.check.ThreadSetup|lye.check.PrepassSlice|false
 ---@param unitId integer a unit id, -1 for a setup job, -2 for a report of what is held
 ---@param request lye.check.ReportRequest? the barrier a report job answers at
 ---@param publishAddress string? eight bytes this state sets a unit's publish word in, when its
 ---	interface is in the run's cache and the units that need it may start
 ---@return lye.check.UnitAnswer
 function worker.run(payload, unitId, request, publishAddress)
+	-- A pre-pass job is the other thing a worker is handed: a share of the batch to read before
+	-- any unit runs, whose answers go to the run's cache for the process that holds the plan.
+	if payload ~= false and payload.isPrepass == true then
+		return require("lye-lsp.check.prepass").runSlice(payload)
+	end
 	if request ~= nil then return reportHeld(request) end
 	local setupMarks ---@type lye.check.SetupMarks?
 	if payload ~= false then setupMarks = setup(payload) end
@@ -254,9 +274,10 @@ function worker.run(payload, unitId, request, publishAddress)
 		local word = threading.atomic(publishBlock, unitId * 8)
 		publish = function()
 			if isDetailed and publishedAt == nil then publishedAt = timing.now() end
-			word:store(1)
+			word:set(1)
 		end
 	end
+	collectgarbage("setpause", require("lye-lsp.schedule").collectorPause(startsChain[unitId]))
 	session.runUnit(unitId, collector, publish)
 	if publishBlock ~= nil then publishBlock:release() end
 	unitsRan += 1

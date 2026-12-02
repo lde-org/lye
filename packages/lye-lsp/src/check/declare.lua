@@ -71,7 +71,13 @@ function declare.run(paths, parsedFiles, methodLists, filesByRoot, methodsByRoot
 		declared = {}
 		for root, files in pairs(filesByRoot) do
 			local links = prelinked[root] or {}
-			local own = classes.declare(files, shared.prelude(), links)
+			-- Only a file that declares a class, alias or enum contributes a name; the rest are
+			-- read by their own analysis, not by the batch namespace.
+			local declaring = {}
+			for _, file in ipairs(files) do
+				if farm.declares(file) then declaring[#declaring + 1] = file end
+			end
+			local own = classes.declare(declaring, shared.prelude(), links)
 			for _, list in ipairs(methodsByRoot[root] or {}) do methodIndex.add(own, list, false, links) end
 			local scope = {}
 			for name, value in pairs(links) do scope[name] = value end
@@ -91,7 +97,11 @@ function declare.run(paths, parsedFiles, methodLists, filesByRoot, methodsByRoot
 		end
 		for name, value in pairs(plain) do declared[name] = value end
 	else
-		declared = classes.declare(parsedFiles, shared.prelude(), elsewhere)
+		local declaring = {}
+		for _, file in ipairs(parsedFiles) do
+			if farm.declares(file) then declaring[#declaring + 1] = file end
+		end
+		declared = classes.declare(declaring, shared.prelude(), elsewhere)
 		for _, list in ipairs(methodLists) do methodIndex.add(declared, list, nil, elsewhere) end
 		for root, held in pairs(prelinked) do
 			local scope = {}

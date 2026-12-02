@@ -51,6 +51,18 @@ end
 ---@type string[]
 local analysisStack = {}
 
+--- What each analysis on the stack has read, its own table. A unit reads a cycle's members again
+--- when one of them settles to a different answer, and this says which members that answer
+--- reached: a member nothing read is not read again.
+---@type table<string, boolean>[]
+local readsStack = {}
+
+---@param key string
+local function noteRead(key)
+	local reads = readsStack[#readsStack]
+	if reads then reads[key] = true end
+end
+
 --- Say that the analysis now running met a cycle, and so may have stored a placeholder's unknown
 --- in what it exports. Every analysis it is nested in carries the same risk: the value it returns
 --- may hold it.
@@ -59,22 +71,31 @@ local function noteCycle()
 end
 
 ---@param key string
-function analyze.enter(key) analysisStack[#analysisStack + 1] = key end
+function analyze.enter(key)
+	analysisStack[#analysisStack + 1] = key
+	readsStack[#readsStack + 1] = {}
+end
 
 function analyze.leave()
+	local key = analysisStack[#analysisStack]
+	local reads = readsStack[#readsStack]
+	readsStack[#readsStack] = nil
 	analysisStack[#analysisStack] = nil
+	if key ~= nil and reads ~= nil then shared.readsByText[key] = reads end
 end
 
 --- Forget the analyses this process was in the middle of. A run that follows one which failed part
 --- way must not be told a module is still being read.
 function analyze.reset()
 	analysisStack = {}
+	readsStack = {}
 end
 
 --- Work a text out again, so a call after a cycle's members have settled sees the answer they now
 --- give rather than the one they gave while they were still being read.
 ---@param key string
 function analyze.forget(key)
+	shared.readsByText[key] = nil
 	shared.analysesByText[key] = nil
 	shared.moduleOnlyByText[key] = nil
 	shared.interfacesByText[key] = nil
@@ -212,12 +233,14 @@ function analyze.moduleOf(path, name, modules, analysing, elsewhere, scopes, bat
 	local cached = modules[key] or shared.interfacesByText[key]
 	if cached then
 		shared.stats.interfaces.hits += 1
+		noteRead(key)
 		return interfaceValue(cached.type)
 	end
 	-- A module that requires its way back here is still being read: give the caller a placeholder
 	-- that is promoted when the outer analysis finishes, rather than dropping the interface.
 	if analysing[key] then
 		noteCycle()
+		noteRead(key)
 		return cyclePlaceholder(key)
 	end
 
@@ -234,6 +257,7 @@ function analyze.moduleOf(path, name, modules, analysing, elsewhere, scopes, bat
 			shared.stats.interfaces.loaded += 1
 			modules[key] = kept
 			shared.interfacesByText[key] = kept
+			noteRead(key)
 			return interfaceValue(kept.type)
 		end
 	end
@@ -266,6 +290,7 @@ function analyze.moduleOf(path, name, modules, analysing, elsewhere, scopes, bat
 			shared.stats.interfaces.stored += 1
 		end
 	end
+	noteRead(key)
 	return interfaceValue(names.module)
 end
 
@@ -384,12 +409,34 @@ function analyze.ensureInterface(node, state, elsewhere, store, batch, isForced)
 	local held = { type = names.module }
 	state.modules[key] = held
 	shared.interfacesByText[key] = held
-	if store and shares and not shared.publishedInterfaces[key] then
+	-- A unit whose members are settled together publishes nothing before it finishes, so the
+	-- passes that read its members again would each write the same interface: the write that
+	-- matters is the one after the last pass (`saveInterface`).
+	if store and shares and not shared.publishedInterfaces[key] and not shared.holdsInterfaces then
 		if interface.save(key, store, digestOf(node), names.module) then
 			shared.stats.interfaces.stored += 1
 		end
 	end
 	return names.module
+end
+
+--- Keep a member's interface for the workers that read it, once its unit has settled every member.
+--- A unit of one already wrote it as it was read; a unit of many reads its members again pass by
+--- pass and has nothing to publish until the last one. The last answer replaces any earlier write
+--- of the same key: another state may have worked the text out on demand, and that shape is not
+--- the one the unit settled on.
+---@param node lye.schedule.Node
+---@param state lye.check.State
+---@param store lye.check.Store?
+function analyze.saveInterface(node, state, store)
+	local held = state.modules[node.id]
+	if not held then return end
+	if node.owner == nil and node.isBuiltin ~= true then return end
+	if store then
+		if interface.save(node.id, store, digestOf(node), held.type) then
+			shared.stats.interfaces.stored += 1
+		end
+	end
 end
 
 return analyze

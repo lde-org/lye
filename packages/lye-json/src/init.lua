@@ -26,6 +26,20 @@ function json.object(t)
 	return setmetatable(t or {}, OBJECT_MT)
 end
 
+local RAW_MT = { lyeJson = "raw" }
+
+--- A value that is already JSON text, written as it is. A value that crossed a thread or was read
+--- back from disk has lost the tags `array` and `object` put on it, so the side that still has
+--- them encodes it and hands the text along.
+---@param text string
+---@return lye.json.Raw
+function json.raw(text)
+	return setmetatable({ text = text }, RAW_MT)
+end
+
+---@class lye.json.Raw
+---@field text string
+
 local sub, byte, char, floor = string.sub, string.byte, string.char, math.floor
 local find, tonumber, format = string.find, tonumber, string.format
 
@@ -358,6 +372,7 @@ function encodeValue(value)
 	if t == "number" then return encodeNumber(value) end
 	if t == "string" then return encodeString(value) end
 	assert(t == "table", "cannot encode " .. t .. " as JSON")
+	if getmetatable(value) == RAW_MT then return value.text end
 	return encodeTable(value)
 end
 

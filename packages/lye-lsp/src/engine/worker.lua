@@ -17,20 +17,24 @@ local rpc = require("lye-rpc")
 local cache = require("lye-lsp.cache")
 local language = require("lye-lsp.language")
 local document = require("lye-lsp.language.document")
+local json = require("lye-json")
 
 local worker = {}
 
 --- The connection `language.attach` expects, with every outbound message going to the server's
 --- outbox. A request the session makes of its client — a capability registration — is answered
 --- with nothing: the main thread is the one that talks to the client, and it does not ask the
---- engine to negotiate.
+--- engine to negotiate. A notification crosses as JSON text: the channel copies values without
+--- their metatables, and an empty `json.array` would reach the client as `{}`.
 ---@param outbox threading.Channel
 local function connection(outbox)
 	local held = rpc.Connection.new()
 	held.respond = function() end
 	held.respondError = function() end
+	---@param method string
+	---@param params unknown
 	held.notify = function(_, method, params)
-		outbox:push({ kind = "notification", method = method, params = params })
+		outbox:push({ kind = "notification", method = method, paramsJson = json.encode(params) })
 	end
 	held.request = function() return nil end
 	held.setIdleHandler = function() end
@@ -113,13 +117,38 @@ function worker.run(config, inboxAddress, outboxAddress)
 		return
 	end
 	local lye = built
+	local timing = require("lye-lsp.timing")
+	-- What an answered request left behind is collected once the inbox has stayed empty for a whole
+	-- wait, so a burst of keystrokes is not slowed and an editor that pauses gives the garbage back:
+	-- at the collector's own pace, twenty edits of one file left the process at 98 MiB, and a
+	-- collection when quiet held it at 77-81 MiB.
+	local owesCollection, isQuiet = false, false
+	-- Compiled traces keep alive what they were compiled against, so every keystroke's tree and
+	-- types stay reachable from a trace that read them until the traces are flushed: after a
+	-- hundred edits of one file that was half the engine's heap (41 MiB live, 19 MiB once flushed;
+	-- the process at 72 MiB against 53). A flush costs the next analysis its warm traces, so it
+	-- waits for a pause in the typing rather than the gap between two keystrokes.
+	local FLUSH_QUIET_MS = 2000
+	local owesFlush, lastMessageAt = false, 0
 	while true do
 		local message = inbox:pop()
 		if message == nil then
+			if owesFlush and timing.now() - lastMessageAt >= FLUSH_QUIET_MS then
+				owesFlush, owesCollection = false, false
+				jit.flush()
+				collectgarbage("collect")
+			elseif owesCollection and isQuiet then
+				owesCollection = false
+				collectgarbage("collect")
+			end
+			isQuiet = true
 			inbox:wait(50)
 		elseif type(message) == "table" and message.kind == "quit" then
 			break
 		elseif type(message) == "table" then
+			isQuiet = false
+			lastMessageAt = timing.now()
+			if message.kind ~= "notify" then owesCollection, owesFlush = true, true end
 			local answered, answer = pcall(handle, lye, message)
 			-- The bound the session runs between messages: the arena reclaims what the analysis it
 			-- just finished left unreachable, and a heap that is not growing pays one comparison.
@@ -131,6 +160,17 @@ function worker.run(config, inboxAddress, outboxAddress)
 				if answered then
 					reply = answer
 					reply.id = message.id
+					-- The answer crosses as JSON text, encoded here where its `json.array` tags
+					-- still are: a copied empty list is an object to the client, and Zed refuses
+					-- `{}` for highlights, inlay hints and code actions.
+					if reply.result ~= nil then
+						local encoded, text = pcall(json.encode, reply.result)
+						if encoded then
+							reply.resultJson, reply.result = text, nil
+						else
+							reply = { id = message.id, ok = false, error = tostring(text) }
+						end
+					end
 				else
 					reply = { id = message.id, ok = false, error = tostring(answer) }
 				end

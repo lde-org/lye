@@ -18,6 +18,7 @@
 local fs = require("fs")
 local timing = require("lye-lsp.timing")
 local cache = require("lye-lsp.cache")
+local json = require("lye-json")
 
 local engine = {}
 
@@ -55,6 +56,11 @@ local lastActivity = 0
 local dirty = {}
 ---@type table<string, integer?>
 local versions = {}
+--- Notifications the router answered itself, held until something actually needs the engine. The
+--- engine's session needs the open that came before a change or a request, and replaying it then
+--- costs the same start it would have cost then; a document answered from its record never pays.
+---@type lye.engine.Message[]
+local deferred = {}
 
 ---@param host lye.engine.Host
 function engine.configure(host)
@@ -114,7 +120,9 @@ local function deliver(message)
 	end
 	local method = message.method
 	if type(method) ~= "string" then return end
-	target.server:notify(method, message.params)
+	-- The engine encoded the parameters where their `json.array` tags still were.
+	local text = message.paramsJson
+	target.server:notify(method, type(text) == "string" and json.raw(text) or message.params)
 end
 
 --- Pop and deliver every notification already in the outbox, without waiting.
@@ -150,6 +158,13 @@ local function start()
 	state = { inbox = inbox, outbox = outbox, handle = handle, startedAt = timing.now(), closed = false }
 	errorMessage = nil
 	lastActivity = timing.now()
+	if #deferred > 0 then
+		-- The notifications a record answered are the session's history: replay them before
+		-- whatever asked for the thread, so its documents and versions are where the caller's are.
+		local held = deferred
+		deferred = {}
+		for _, message in ipairs(held) do state.inbox:push(message) end
+	end
 	if #pending_ > 0 then
 		local held = pending_
 		pending_ = {}
@@ -230,7 +245,12 @@ end
 ---@return unknown
 function engine.request(method, params)
 	local reply = roundTrip({ kind = "request", method = method, params = params }, true)
-	return reply and reply.result or nil
+	if not reply then return nil end
+	-- The engine encoded its answer where its `json.array` tags still were; the copy that crossed
+	-- the channel would write an empty list as `{}`.
+	local text = reply.resultJson
+	if type(text) == "string" then return json.raw(text) end
+	return reply.result
 end
 
 --- Wait until every notification already forwarded has been handled and its answers delivered.
@@ -242,39 +262,77 @@ function engine.flush()
 	drain()
 end
 
+---@class lye.engine.Message
+---@field kind string
+---@field method string
+---@field params lye.lsp.Params
+
+--- Note what a document notification says about the buffer, without sending it anywhere. A
+--- notification the router answered from a record is held by `defer`; the notes keep `isDirty`
+--- and `version` answering as they would after the engine had it.
+---@param method string
+---@param params lye.lsp.Params
+function engine.observe(method, params)
+	local textDocument = params.textDocument
+	if not textDocument then return end
+	local uri = textDocument.uri
+	if method == "textDocument/didChange" then
+		dirty[uri] = true
+	elseif method == "textDocument/didOpen" then
+		versions[uri] = textDocument.version
+		-- An editor may have restored an unsaved buffer; one whose text differs from the file
+		-- is dirty from its first message.
+		local path = pathOf(uri)
+		local onDisk = path and fs.read(path)
+		if onDisk ~= nil and textDocument.text ~= nil and onDisk ~= textDocument.text then
+			dirty[uri] = true
+		end
+	elseif method == "textDocument/didSave" or method == "textDocument/didClose" then
+		dirty[uri] = nil
+		versions[uri] = nil
+	end
+end
+
 --- Forward a notification to the engine without waiting for anything. The engine answers the
 --- notifications it makes on its own — diagnostics, a log line — through the same channel.
 ---@param method string
----@param params unknown
+---@param params lye.lsp.Params
 function engine.notify(method, params)
-	if type(params) == "table" then
-		---@cast params { textDocument: { uri: string, version: integer?, text: string? }? }
-		local textDocument = params.textDocument
-		if textDocument then
-			local uri = textDocument.uri
-			if method == "textDocument/didChange" then
-				dirty[uri] = true
-			elseif method == "textDocument/didOpen" then
-				versions[uri] = textDocument.version
-				-- An editor may have restored an unsaved buffer; one whose text differs from the file
-				-- is dirty from its first message.
-				local path = pathOf(uri)
-				local onDisk = path and fs.read(path)
-				if onDisk ~= nil and textDocument.text ~= nil and onDisk ~= textDocument.text then
-					dirty[uri] = true
-				end
-			elseif method == "textDocument/didSave" or method == "textDocument/didClose" then
-				dirty[uri] = nil
-				versions[uri] = nil
+	engine.observe(method, params)
+	lastActivity = timing.now()
+	if method == "textDocument/didClose" and state == nil then
+		-- A document answered from its record was never opened in a session. Closing it needs no
+		-- session either: the open waiting to be replayed would only be analysed to be closed.
+		local uri = params.textDocument?.uri
+		for index = #deferred, 1, -1 do
+			local held = deferred[index]
+			if held.method == "textDocument/didOpen"
+				and held.params.textDocument?.uri == uri then
+				table.remove(deferred, index)
 			end
 		end
+		return
 	end
-	lastActivity = timing.now()
 	local current = usable(true)
 	if not current then return end
 	if not current.inbox:push({ kind = "notify", method = method, params = params }) then
 		usable(false)
 	end
+end
+
+--- Hold a notification the router has already answered, until the engine is needed. The caller
+--- has observed it: `isDirty` and `version` must answer as they would had the engine received it.
+---@param method string
+---@param params lye.lsp.Params
+function engine.defer(method, params)
+	lastActivity = timing.now()
+	local message = { kind = "notify", method = method, params = params }
+	local current = usable(false)
+	if current then
+		if current.inbox:push(message) then return end
+		usable(false)
+	end
+	deferred[#deferred + 1] = message
 end
 
 --- The document names and versions the router routes by.

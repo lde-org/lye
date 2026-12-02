@@ -18,6 +18,7 @@ local methodIndex = require("lye-lsp.method_index")
 local schedule = require("lye-lsp.schedule")
 local timing = require("lye-lsp.timing")
 local plugin = require("lye-plugin")
+local parallel = require("lye-lsp.parallel")
 local shared = require("lye-lsp.check.shared")
 local plugins = require("lye-lsp.check.plugins")
 
@@ -275,12 +276,98 @@ end
 ---@field loaded integer
 ---@field parsed integer
 
+--- A worker's share of the pre-pass, as the pool runs it: the files are all it needs, and the
+--- state it fills is thrown away with the thread. What it works out goes to the run's cache, entry
+--- by entry, so the process that started the pool reads back an answer rather than the work.
+---@class lye.check.PrepassSlice
+---@field isPrepass true tells the pool's job which payload it holds
+---@field isWorker boolean? whether the share runs in a pool state, which holds nothing afterwards
+---@field paths string[] this worker's share of the batch's readable files
+---@field cacheRoot string
+---@field cacheVersion string?
+---@field cacheEnabled boolean
+
+---@param settings lye.check.PrepassSlice
+---@return { ready: boolean, loaded: integer, parsed: integer }
+function prepass.runSlice(settings)
+	cache.setRoot(settings.cacheRoot)
+	cache.setEnabled(settings.cacheEnabled)
+	if settings.cacheVersion then cache.setVersion(settings.cacheVersion) end
+	local records = cache.enabled() and indexedFiles(settings.paths) or nil
+	local loaded, parsed = 0, 0
+	for _, path in ipairs(settings.paths) do
+		local source = shared.readSource(path)
+		if type(source) == "string" then
+			local isLoaded = select(7, prepared(path, source, records, false, true))
+			if isLoaded then loaded += 1 else parsed += 1 end
+		end
+	end
+	if settings.isWorker then
+		-- A state that read the batch keeps nothing of it: the run reaches a unit's document
+		-- through the cache entry, as it does for a file another state read, and the pool state
+		-- that read a share is not always one that runs a unit later.
+		shared.docsByText = {}
+		shared.methodsByText = {}
+		shared.declarationsByKey = {}
+	end
+	return { ready = true, loaded = loaded, parsed = parsed }
+end
+
+--- Work the batch out in the run's own workers, each writing what it found to the run's cache.
+--- `false` says no worker read everything and the caller should parse here.
+---@param paths string[] the batch's readable files
+---@param pool lye.check.WorkerPool
+---@param workers integer
+---@return boolean isDone
+local function parseInWorkers(paths, pool, workers)
+	local cacheRoot, cacheVersion, cacheEnabled = cache.root(), cache.codeVersion(), cache.enabled()
+	-- One share more than there are workers: this process reads a share itself while they read
+	-- theirs, which is what it would otherwise spend waiting for the last of them.
+	local shares = workers + 1
+	local chunk = math.ceil(#paths / shares)
+	---@type lye.check.WorkerHandle[]
+	local handles = {}
+	local mine ---@type lye.check.PrepassSlice?
+	for index = 1, shares do
+		local start = (index - 1) * chunk + 1
+		local stop = math.min(index * chunk, #paths)
+		if start <= stop then
+			local slice = {}
+			for at = start, stop do slice[#slice + 1] = paths[at] end
+			---@type lye.check.PrepassSlice
+			local settings = {
+				isPrepass = true, isWorker = index ~= shares, paths = slice,
+				cacheRoot = cacheRoot, cacheVersion = cacheVersion, cacheEnabled = cacheEnabled,
+			}
+			if index == shares then
+				mine = settings
+			else
+				local handle = pool:run(settings, 0)
+				if handle ~= nil then handles[#handles + 1] = handle end
+			end
+		end
+	end
+	local isDone = #handles > 0 or mine ~= nil
+	local isMineRead = true
+	if mine ~= nil then
+		local read = pcall(prepass.runSlice, mine)
+		isMineRead = read
+	end
+	for _, handle in ipairs(handles) do
+		local answer = handle:join()
+		if type(answer) ~= "table" or answer.ready ~= true then isDone = false end
+	end
+	return isDone and isMineRead
+end
+
 --- Read every file of the batch and work out what lye reads of it. A cold run hands the work to
 --- its workers when it can, so their answers are in the cache the parent reads back.
 ---@param paths string[]
 ---@param isKept boolean whether a previous run's entries may answer
+---@param pool lye.check.WorkerPool? the run's pool, when the pre-pass may read in its workers
+---@param workers integer? how many workers that pool has
 ---@return lye.check.Prepass
-function prepass.run(paths, isKept)
+function prepass.run(paths, isKept, pool, workers)
 	local records = cache.enabled() and indexedFiles(paths) or nil
 	local started = timing.detailed() and timing.now() or nil
 	local sourcesByPath = {} ---@type table<string, string>
@@ -305,6 +392,26 @@ function prepass.run(paths, isKept)
 	-- entries an earlier run kept. Either way the same loop below asks `prepared`, which reads a
 	-- kept entry when there is one and writes a miss on its way out.
 	local isRead = isKept
+	local t0 = timing.detailed() and timing.now() or 0
+	-- A cold run that has workers hands them the reading: each file's answer needs no other file,
+	-- and the answer travels through the same cache entry a warm run reads. The loop below then
+	-- asks `prepared` with `isRead`, and finds what the workers wrote.
+	if not isKept and not shared.isScheduleDebug and not parallel.inThread() then
+		local readable = {} ---@type string[]
+		for _, path in ipairs(paths) do
+			if type(sourcesByPath[path]) == "string" then readable[#readable + 1] = path end
+		end
+		local share = workers or parallel.workers(#readable)
+		if pool ~= nil and share > 1 then
+			local didWork = false
+			local ok = pcall(function() didWork = parseInWorkers(readable, pool, share) end)
+			if ok and didWork then isRead = true end
+		end
+	end
+	if t0 ~= 0 then
+		timing.detail("check-index-workers", t0, "workers=%d files=%d", parallel.workers(#paths), #paths)
+		t0 = timing.now()
+	end
 
 	for _, path in ipairs(paths) do
 		local source = sourcesByPath[path]
@@ -342,6 +449,7 @@ function prepass.run(paths, isKept)
 			end
 		end
 	end
+	if t0 ~= 0 then timing.detail("check-index-readback", t0, "loaded=%d parsed=%d", loaded, parsed) end
 	shared.stats.documents.loaded += loaded
 	shared.stats.documents.parsed += parsed
 	if started then timing.detail("check-index", started, "loaded=%d parsed=%d", loaded, parsed) end

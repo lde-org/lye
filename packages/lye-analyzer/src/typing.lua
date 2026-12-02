@@ -147,20 +147,19 @@ local function declaredAnswers(alternatives, declared)
 	if not ((sawTrue and sawFalse) or (givesValue and givesError)) then return nil end
 	local count = declared:valueCount()
 	local spread = declared:isSpread()
-	---@param position integer
-	local function upperAt(position)
-		if position <= count then return declared:valueAt(position) end
-		if spread and count > 0 then return declared:valueAt(count) end
-		if position == 1 then return declared:returns() end
-		return nil
-	end
+	-- The declared value at each position is read inline rather than through a closure: a function
+	-- made per call here was a trace abort on every return a check inferred.
 	---@type lye.analyzer.ValueList[]
 	local out = {}
 	for index, values in ipairs(alternatives) do
 		---@type lye.analyzer.ValueList
 		local list = {}
 		for position, value in ipairs(values) do
-			local upper = upperAt(position)
+			---@type lye.Type?
+			local upper
+			if position <= count then upper = declared:valueAt(position)
+			elseif spread and count > 0 then upper = declared:valueAt(count)
+			elseif position == 1 then upper = declared:returns() end
 			if upper == nil then
 				list[position] = value
 			elseif value ~= nil and value:kind() == KIND["nil"] then
@@ -845,7 +844,16 @@ function typing.inferParameters(ctx, only, reused)
 			if owner then needed[owner] = true end
 		end
 	end
-	local bodyNodesByFunction = buildBodyNodes(ctx, needed)
+	-- A document whose parameters are all declared has no body to read for an answer: building
+	-- the map of nodes inside each function is only worth it when some parameter needs it.
+	local bodyNodesByFunction
+	if next(needed) == nil then
+		-- Every parameter of the document is declared, so no body read can answer anything:
+		-- the node map below is built only for a document with a parameter to infer.
+		bodyNodesByFunction = {}
+	else
+		bodyNodesByFunction = buildBodyNodes(ctx, needed)
+	end
 
 	-- A name read before the parameter's type was learned is cached as `any`; the node has to
 	-- be read again or the body keeps the type the first pass invented for it. The names are
@@ -916,10 +924,13 @@ function typing.inferParameters(ctx, only, reused)
 		elseif kind == NODE_KIND.unary then
 			local operand = tree:operand(node)
 			local op = tree:op(node)
+			-- `#name` reads a length from a string or a table and says nothing about which: the
+			-- union is not a type a value can have, and storing it as the parameter's type made
+			-- the checker report the very code that produced it (`pairs(#v, …)` wanted a table
+			-- from `string|table`, and a callback's `#v` widened the generic it was matched with).
+			-- The use still types as a number; only the guess about the parameter is dropped.
 			if operand and tree:callee(operand) == name and (op == "-" or op == "~") then
 				held = types.NUMBER
-			elseif operand and tree:callee(operand) == name and op == "#" then
-				held = types.union({ types.STRING, types.TABLE })
 			end
 		elseif kind == NODE_KIND.index then
 			local target = tree:target(node)
@@ -1401,7 +1412,14 @@ end
 ---@param only table<lye.analyzer.Variable, boolean>? the names a later pass has to read again
 ---@param reused fun(start: integer, stop: integer): boolean? whether a span belongs to an item
 --- whose cached result is being reused — its nodes are not typed and its diagnostics are copied
-function typing.typeAll(ctx, only, reused)
+---@param passKind string? why the pass runs, when it is not a full walk of the document:
+--- `"secondRead"` reads again only the names whose value was still a placeholder, `"settle"`
+--- retypes after a shape write landed. Both are followed by a full walk wherever their answers
+--- reach a decision, so the phases that only that walk needs are left out of them. Refinement is
+--- not one of those: it promotes the narrowed reads the value it settled now reaches.
+function typing.typeAll(ctx, only, reused, passKind)
+	local isSecondRead = passKind == "secondRead"
+	local isSettle = passKind == "settle"
 	local tree, self = ctx.tree, ctx.self
 	local inferCtx, signatures = ctx.inferCtx, ctx.signatures
 	local counters = ctx.counters
@@ -1649,13 +1667,14 @@ function typing.typeAll(ctx, only, reused)
 			-- The initializer of a name the explicit list did not reach is the value at its position in what
 			-- the last expression gives: `local a, b = find(x)` takes the second value of `find`.
 			local initialPosition = declaration:valuePosition() or 1
+			local declarationValue = declaration:valueIndex()
 			-- What the name holds before each write. A compound assignment reads it: `i += x` is
 			-- `i = i + x`, and the left side is the value the statement starts from, which is the
 			-- promise for an annotated name and the previous write's answer otherwise.
 			---@type lye.Type
 			local running = variable.declared or variable.initializer or types.mutable()
 			for _, assignment in ipairs(variable.assignments) do
-				local position = assignment.valueIdx == declaration:valueIndex()
+				local position = assignment.valueIdx == declarationValue
 				and initialPosition or (assignment.valuePosition or 1)
 				---@type lye.Type
 				local settled = infer.valuesAt(inferCtx, assignment.valueIdx, position)
@@ -1719,7 +1738,6 @@ function typing.typeAll(ctx, only, reused)
 				end
 			end
 			local position = declaration:valuePosition() or 1
-			local declarationValue = declaration:valueIndex()
 			if declaration:start() == -1 and variable.qualifier == "global" then
 				-- An assigned global's base is unknown: a read before the write has no value, and
 				-- the writes below are combined onto it at each offset.
@@ -1780,6 +1798,10 @@ function typing.typeAll(ctx, only, reused)
 		end
 	end
 	phaseAt = markPhase(counters, "tyVars", phaseAt)
+	-- A settle pass exists to re-read the names a landed shape write may have changed. What a
+	-- function returns is derived from those names by the next full walk, which also owns the
+	-- checks this phase writes; deriving it here walked every body for an answer already held.
+	if not isSettle then
 	-- What a function returns is read off its body: the union of every value it returns, or nil when it
 	-- returns nothing. Annotations are left alone, so a `@return` can be compared later.
 	-- Innermost function bodies first: `inner` returns the value `outer` hands back, and a
@@ -1832,9 +1854,15 @@ function typing.typeAll(ctx, only, reused)
 			local declarationName = ownerDeclaration and ownerDeclaration:name() or nil
 			local returnsNow = fnType:returns()
 			local previous = returnsNow and types.display(returnsNow) or nil
-			fnType:setReturns(inferred)
-			fnType:setValues(values)
-			fnType:setAlternatives(alternatives)
+			-- A `---@field f fun(self: T, x: number)` that wrote no result says the call gives
+			-- nothing back. The body's own answers describe the body, not this callable, and
+			-- writing them here both contradicted the field and made its value unfit for itself.
+			local promisedByField = fieldReturns[index]
+			if not (promisedByField ~= nil and promisedByField:kind() == KIND.void) then
+				fnType:setReturns(inferred)
+				fnType:setValues(values)
+				fnType:setAlternatives(alternatives)
+			end
 			if spread ~= nil then fnType:setFlag(FLAG.SPREAD, true) end
 			if previous ~= nil and inferred ~= returnsNow and types.display(inferred) ~= previous then
 				if declarationName and not declarationName:find("[%.:]") then
@@ -1950,15 +1978,27 @@ function typing.typeAll(ctx, only, reused)
 		end
 		::continue_fn::
 	end
+	end
 	phaseAt = markPhase(counters, "tyReturns", phaseAt)
+	-- A second read of the names that held a placeholder re-derives their values and the results
+	-- read off them. The calls were bound by the pass that produced the placeholders, and the
+	-- next full walk binds them again; binding them here paid a document scan for nothing.
+	if not isSecondRead then
 	-- Generic names are bound from the arguments before the results are read, so `id(5)` is
-	-- number and `unpack(t)` is whatever `t` holds.
-	for _, node in ipairs(callNodes) do
+	-- number and `unpack(t)` is whatever `t` holds. The first walk keeps the calls later walks
+	-- have to bind again — one whose signature or callee carries generics, one whose callee
+	-- nothing has typed yet, and a pattern or `setmetatable` call — and later walks read only
+	-- that list instead of every call in the document.
+	local bindNodes = ctx.boundCalls or callNodes
+	local collected
+	if not ctx.boundCalls then collected = {} end
+	for _, node in ipairs(bindNodes) do
 		local nodeStart, nodeStop = tree:start(node), tree:stop(node)
 		if not (reused and reused(nodeStart, nodeStop)) then
 			---@type lye.analyzer.Signature?
 			local signature = signatureOfCall(node)
 			local argCount = tree:argCount(node)
+			local interesting = false
 			-- A metatable is a relationship of the value it is set on rather than a replacement for its type,
 			-- but a class used as one is how a Lua object is written, so `setmetatable({}, Point)` is a `Point`.
 			if tree:kind(node) == NODE_KIND.call and argCount >= 0 then
@@ -1978,6 +2018,7 @@ function typing.typeAll(ctx, only, reused)
 				if type(literal) == "string" then
 					local values = pattern.values(subject, literal)
 					if values then
+						interesting = true
 						local cached = inferCtx.cache[node]
 						if cached and types.isMutable(cached) then types.promote(cached, values[1]) end
 						inferCtx.callValues[node] = values
@@ -1994,9 +2035,14 @@ function typing.typeAll(ctx, only, reused)
 				local callSignature = signatureOfCall(node)
 				---@type lye.Type?
 				local callee = callSignature == nil and infer.calleeTypeOf(inferCtx, node) or nil
+				if callSignature == nil and (callee == nil or not types.isFn(callee)) then
+					-- Nothing has typed the callee yet: a later walk may find it generic.
+					interesting = true
+				end
 				if callee ~= nil and types.isFn(callee) then
 					local calleeGenerics = types.booleanMapOf(callee:generics())
 					if calleeGenerics and next(calleeGenerics) then
+						interesting = true
 						---@type table<string, lye.Type>
 						local bindings = {}
 						-- A method's own parameters leave the receiver out; a plain library
@@ -2042,6 +2088,7 @@ function typing.typeAll(ctx, only, reused)
 				end
 			end
 			if tree:kind(node) == NODE_KIND.call and tree:calleeId(node) == STR.setmetatable and argCount >= 0 then
+				interesting = true
 				local firstArg = argCount >= 1 and tree:argAt(node, 1) or nil
 				local secondArg = argCount >= 2 and tree:argAt(node, 2) or nil
 				local held = infer.at(inferCtx, firstArg)
@@ -2049,7 +2096,25 @@ function typing.typeAll(ctx, only, reused)
 				checkMetatable(self, tree, metatable, held, secondArg)
 				---@type lye.Type?
 				local bound
-				if held and metatable and metatable:kind() == KIND.class then
+				-- A generic class used bare — `setmetatable({ value = v }, Box)` — was built with
+				-- every parameter `unknown`, so its declared fields say nothing about the value
+				-- being wrapped. The instance is the literal, made a value of the class: keeping
+				-- the literal's own fields is what knows `value` is `v`.
+				local bareGeneric = false
+				if metatable and metatable:kind() == KIND.class then
+					local raw = metatable:raw()
+					local params = type(raw) == "table" and raw.params or nil
+					if type(params) == "table" and #params > 0 and metatable:argCount() > 0 then
+						bareGeneric = true
+						for index = 1, metatable:argCount() do
+							if metatable:argAt(index):kind() ~= KIND.unknown then
+								bareGeneric = false
+								break
+							end
+						end
+					end
+				end
+				if held and metatable and metatable:kind() == KIND.class and not bareGeneric then
 					-- The instance is a value of the class. A class type is shared, so the copy
 					-- keeps the metatable from reaching every other reader while the fields stay
 					-- the class's own table: a field the constructor learns is on the class too.
@@ -2078,6 +2143,7 @@ function typing.typeAll(ctx, only, reused)
 					inferCtx.cache[node] = nil
 				end
 			elseif signature and signature.generics and next(signature.generics) then
+				interesting = true
 				local returned = signature.returns and signature.returns.type
 				local bindings = {}
 				for index = 1, argCount do
@@ -2134,7 +2200,10 @@ function typing.typeAll(ctx, only, reused)
 					end
 				end
 			end
+			if collected and interesting then collected[#collected + 1] = node end
 		end
+	end
+	if collected then ctx.boundCalls = collected end
 	end
 	phaseAt = markPhase(counters, "tyCalls", phaseAt)
 	-- `local a, b = unpack(list)` gives every name the spread's type. The model links one
@@ -2163,6 +2232,9 @@ function typing.typeAll(ctx, only, reused)
 			if deps then shadow.touch(variable) end
 		end
 	end
+	-- Refinement stays in every pass: the value a second read settles here is what the narrowed
+	-- reads around it need, and a test (`issues-fpflow`) reads the narrow one typeAt after the
+	-- analysis, without another full walk to repair it.
 	infer.refine(inferCtx, returns, "typing")
 	phaseAt = markPhase(counters, "tySpreadsRefine", phaseAt)
 	-- Refine may have replaced the cached answer of a value a running type was built from.
@@ -2171,6 +2243,10 @@ function typing.typeAll(ctx, only, reused)
 	-- assignment was typed. Only an unknown a condition narrowed is stale here; rewriting every
 	-- settled assignment would disturb multi-value positions and call results.
 	local assignmentsChanged = false
+	-- This refresh hands a value refinement found to the assignment that read it. A pass that
+	-- retypes names against the settled values already reads them, and a second read re-derives
+	-- them; only the full walk needs the hand-off between its own typing and returning phases.
+	if not (isSecondRead or isSettle) then
 	for _, variable in ipairs(self.variables) do
 		for _, assignment in ipairs(variable.assignments) do
 			if types.isNarrowed(assignment.type) then
@@ -2183,6 +2259,7 @@ function typing.typeAll(ctx, only, reused)
 				end
 			end
 		end
+	end
 	end
 	-- Return expressions were inferred before that refresh too. Read them again now that
 	-- the names they depend on have their final values.
@@ -2212,6 +2289,9 @@ function typing.typeAll(ctx, only, reused)
 	-- A call typed before its callee's body settled still holds the unknown the first
 	-- pass cached, while the callable now names a result. Rebind those calls, and let the
 	-- caller type the declarations reading them once more.
+	-- A call typed before its callee's body settled is rebound by the next full walk; a second
+	-- read of a few names has no new callable answer to hand it.
+	if not isSecondRead then
 	for index = 1, tree:kindCount(NODE_KIND.call) do
 		local node = tree:kindAt(NODE_KIND.call, index)
 		local cached = inferCtx.cache[node]
@@ -2236,6 +2316,7 @@ function typing.typeAll(ctx, only, reused)
 				end
 			end
 		end
+	end
 	end
 	phaseAt = markPhase(counters, "tyTail", phaseAt)
 	if counters then counters.typeAllCalls = (counters.typeAllCalls or 0) + 1 end

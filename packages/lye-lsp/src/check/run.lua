@@ -49,6 +49,10 @@ local INTERFACE_LIMIT = 256
 -- what decides how much garbage stands at each walk. A worker thread measures the same.
 local COLLECT_FACTOR = 3
 
+-- How few unfinished units make a collection not worth its walk: the units left are a serial tail,
+-- so the walk is charged to the chain, and what it frees is memory the run is about to drop.
+local ENDGAME_UNITS = 12
+
 -- `malloc_trim` gives the allocator's free pages back instead of keeping them for the next
 -- analysis. A worker state runs many units, so what one analysis left behind is held for the
 -- whole run unless it is trimmed; the symbol is asked for and not insisted on, the way the
@@ -104,6 +108,7 @@ local run = {}
 ---@field sourcesByPath table<string, string>? the batch's texts, when this state read them
 ---@field keysByPath table<string, string>
 ---@field evictInterfaces boolean? drop interfaces this state no longer needs at each unit's end
+---@field unitsLeft fun(): integer? how many units the run has not finished, when it can say
 
 --- What a session keeps: the worker state, the answers it has read, and the function that works
 --- one unit. A worker thread hands this to the plan one unit at a time.
@@ -118,10 +123,12 @@ local run = {}
 ---@return lye.check.Session
 local function prepare(input)
 	local units = input.units
+	local unitCount = #units
 	local declared, scopes, store = input.declared, input.scopes, input.store
 	local batchByKey = input.batchByKey
 	local sourcesByPath, keysByPath = input.sourcesByPath or {}, input.keysByPath or {}
 	local evictInterfaces = input.evictInterfaces == true
+	local unitsLeft = input.unitsLeft
 	local isDebug, stats = shared.isScheduleDebug, shared.stats
 
 	local unitEvents = isDebug and {} or nil
@@ -157,6 +164,8 @@ local function prepare(input)
 		-- before it finishes.
 		local previousNote = shared.notePublished
 		shared.notePublished = #unit.members == 1 and memberPublished or nil
+		local previousHolds = shared.holdsInterfaces
+		shared.holdsInterfaces = #unit.members > 1
 
 		-- What each member's answer says, for telling a pass that settled something from one that
 		-- read the same answer again.
@@ -167,39 +176,81 @@ local function prepare(input)
 		end
 		local settled = {} ---@type table<string, string|false>
 		for _, node in ipairs(unit.members) do settled[node.id] = interfaceText(node.id) or false end
-		-- Read every member for its interface, and read the unit again when a member met a cycle:
-		-- the placeholder it took stands for a module that has since settled, and a value stored
-		-- from the placeholder was unknown when it was stored. The last pass to change nothing is
-		-- the answer, so no finding depends on which member was read first.
-		for pass = 1, MAX_INTERFACE_PASSES do
-			shared.analysisConsumers = {}
-			local isForced = pass > 1
-			for _, node in ipairs(unit.members) do
-				if isForced then
-					analyze.forget(node.id)
-					workerState.modules[node.id] = nil
-				end
-				analyze.ensureInterface(node, workerState, declared, store, batchByKey, isForced)
+		---@param node lye.schedule.Node
+		---@param isForced boolean?
+		---@return boolean isChanged
+		local function readMember(node, isForced)
+			if isForced then
+				analyze.forget(node.id)
+				workerState.modules[node.id] = nil
 			end
-			local isChanged = false
-			for _, node in ipairs(unit.members) do
-				local shown = interfaceText(node.id) or false
-				if shown ~= settled[node.id] then
-					isChanged = true
-					settled[node.id] = shown
+			analyze.ensureInterface(node, workerState, declared, store, batchByKey, isForced)
+			local shown = interfaceText(node.id) or false
+			if shown == settled[node.id] then return false end
+			settled[node.id] = shown
+			return true
+		end
+		-- Read every member once for its interface. A dependency is analysed before the unit that
+		-- needs it, so this pass usually settles everything; only a require cycle's placeholder
+		-- can make a later pass say something different.
+		shared.analysisConsumers = {}
+		for _, node in ipairs(unit.members) do readMember(node, false) end
+		-- Then read again what may still hold a placeholder: the analyses that met a cycle, which
+		-- is what a require cycle makes of its members. A member whose answer changes brings the
+		-- members that read it back too, so a pass reads only what the one before it left
+		-- doubtful, and the unit stops when nothing it re-read said anything new.
+		local pending, inPending = {}, {} ---@type lye.schedule.Node[], table<string, boolean>
+		---@param list lye.schedule.Node[]
+		local function requeue(list)
+			for _, node in ipairs(list) do
+				if not inPending[node.id] then
+					inPending[node.id] = true
+					pending[#pending + 1] = node
 				end
-			end
-			local metCycle = next(shared.analysisConsumers) ~= nil
-			-- A first pass that met no cycle left every answer what its settled dependencies give;
-			-- only a cycle's placeholder can make a later pass say something different. A later
-			-- pass reads every member again, so it runs until one changes nothing.
-			if not isForced then
-				if not metCycle then break end
-			elseif not isChanged and not metCycle then
-				break
 			end
 		end
+		if next(shared.analysisConsumers) then
+			local cycleMet = shared.analysisConsumers
+			---@type lye.schedule.Node[]
+			local consumers = {}
+			for _, node in ipairs(unit.members) do
+				if cycleMet[node.id] then consumers[#consumers + 1] = node end
+			end
+			requeue(consumers)
+		end
 		shared.analysisConsumers = {}
+		for _ = 2, MAX_INTERFACE_PASSES do
+			local take = pending
+			pending, inPending = {}, {}
+			if #take == 0 then break end
+			---@type lye.schedule.Node[]
+			local changed = {}
+			for _, node in ipairs(take) do
+				if readMember(node, true) then changed[#changed + 1] = node end
+			end
+			-- What read a changed member reads it again: its analysis stored the answer the member
+			-- has just stopped giving.
+			---@type lye.schedule.Node[]
+			local nextList = {}
+			for _, node in ipairs(changed) do
+				for _, reader in ipairs(unit.members) do
+					local reads = shared.readsOf(reader.id)
+					if reads and reads[node.id] then nextList[#nextList + 1] = reader end
+				end
+			end
+			requeue(nextList)
+		end
+		shared.analysisConsumers = {}
+		shared.resetReads()
+		-- Every member's answer is final now: write each once, for the workers that will read it.
+		-- A file member's own check reuses this analysis rather than saving again, so it owes the
+		-- write too; only a unit of one publishes from inside its analysis.
+		if shared.holdsInterfaces then
+			for _, node in ipairs(unit.members) do
+				analyze.saveInterface(node, workerState, store)
+			end
+		end
+		shared.holdsInterfaces = previousHolds
 
 		-- Files next: their analysis is already in hand, unless a member changed in a later pass,
 		-- in which case reading them is what reports the final answer.
@@ -252,7 +303,14 @@ local function prepare(input)
 		-- A worker's state is one of several: what this unit read is kept only while it is worth
 		-- more than the read that brings it back.
 		if evictInterfaces then analyze.evict(workerState, INTERFACE_LIMIT) end
-		if arena.global():maybeCollect(COLLECT_FACTOR) ~= nil then trimFree() end
+		-- The last units of a big batch are the tail of a chain: one walk stalls the only unit that
+		-- can run next, and the garbage it would sweep is only what those units left behind. A
+		-- batch no bigger than the tail collects as it always did, so a session that keeps the
+		-- result does not carry a small check's garbage; the walk also still happens on the big
+		-- batch's last unit for the same reason.
+		local left = unitsLeft and (unitsLeft() or 0) or 0
+		local isEndgame = unitCount > ENDGAME_UNITS and left >= 2 and left <= ENDGAME_UNITS
+		if not isEndgame and arena.global():maybeCollect(COLLECT_FACTOR) ~= nil then trimFree() end
 	end
 
 	---@return table<string, integer>
@@ -342,6 +400,7 @@ end
 ---@param input lye.check.RunInput
 ---@return lye.check.RunResult
 function run.execute(input)
+	input.unitsLeft = input.unitsLeft or function() return input.plan:left() end
 	local session = prepare(input)
 	local paths, plan = input.paths, input.plan
 	local found = {} ---@type table<string, lye.Report.Finding[]>

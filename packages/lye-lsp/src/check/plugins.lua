@@ -23,24 +23,71 @@ local shared = require("lye-lsp.check.shared")
 
 local plugins = {}
 
+--- What a run's files already answered about module resolution. A run reads a `lye.json` and asks
+--- the filesystem once per `(owner, name)`: a batch resolves the same names from every file that
+--- requires them, and re-reading every file's `lye.json` per name was most of the pre-pass. The
+--- tables are cleared by `beginRun`, so a later run in the same process, or an editor that created
+--- a module file, sees the filesystem again; before the first `beginRun` call nothing is cached and
+--- every question reaches the disk exactly as it did before.
+local runCwd = nil
+local requirePathsByDir = {}
+local candidateByKey = {}
+local pathByKey = {}
+local binaryByKey = {}
+local seenCandidate = {}
+local seenPath = {}
+local seenBinary = {}
+
+--- Begin a run: the memoized answers of the previous one are no longer the filesystem's.
+--- Called by `check.files` and `check.file`; a caller that resolves modules directly — a worker
+--- process, which is one run from start to exit — starts one on its first question instead.
+function plugins.beginRun()
+	requirePathsByDir = {}
+	candidateByKey = {}
+	pathByKey = {}
+	binaryByKey = {}
+	seenCandidate = {}
+	seenPath = {}
+	seenBinary = {}
+	runCwd = shared.absolute(env.cwd())
+end
+
+--- A run that has not begun yet, or one whose directory changed under it, starts now.
+local function ensureRun()
+	local cwd = shared.absolute(env.cwd())
+	if runCwd ~= cwd then plugins.beginRun() end
+end
+
 --- The `requirePaths` a directory's `lye.json` names, each resolved the way `package.path`
 --- resolves one: an absolute pattern is left alone, a relative one is read from the directory
 --- that declared it. The same rule `Lye:requirePaths` follows.
 ---@param dir string
 ---@return string[]
 local function requirePathsOf(dir)
+	local held = requirePathsByDir[dir]
+	if held then return held end
 	local out = {}
 	local written = shared.readSource(dir .. "/lye.json")
-	if type(written) ~= "string" then return out end
+	if type(written) ~= "string" then
+		requirePathsByDir[dir] = out
+		return out
+	end
 	local ok, config = pcall(json.decode, written)
-	if not ok or type(config) ~= "table" then return out end
+	if not ok or type(config) ~= "table" then
+		requirePathsByDir[dir] = out
+		return out
+	end
 	local patterns = config.requirePaths
-	if type(patterns) ~= "table" then return out end
+	if type(patterns) ~= "table" then
+		requirePathsByDir[dir] = out
+		return out
+	end
 	for _, pattern in ipairs(patterns) do
 		if type(pattern) == "string" and pattern ~= "" then
 			out[#out + 1] = pattern:sub(1, 1) == "/" and pattern or (dir .. "/" .. pattern)
 		end
 	end
+	requirePathsByDir[dir] = out
 	return out
 end
 
@@ -70,7 +117,7 @@ end
 ---@param owner string
 ---@param name string
 ---@return boolean
-function plugins.binaryModulePath(owner, name)
+local function binaryModuleAt(owner, name)
 	-- A dependency a feature flag disabled has no modules, C libraries included.
 	if features.disabledDependency(owner, name, shared.absolute(env.cwd())) then return false end
 	local base = shared.absolute(owner)
@@ -81,14 +128,43 @@ function plugins.binaryModulePath(owner, name)
 	return false
 end
 
+---@param owner string
+---@param name string
+---@return boolean
+function plugins.binaryModulePath(owner, name)
+	ensureRun()
+	local key = owner .. "\0" .. name
+	if seenBinary[key] then return binaryByKey[key] end
+	local found = binaryModuleAt(owner, name)
+	seenBinary[key] = true
+	binaryByKey[key] = found
+	return found
+end
+
 --- The file a module name resolves to inside a package's `target/`, without reading it: lde
 --- links every module a package can reach under that directory, so one rule answers a dependency
 --- and a sibling alike. A name a feature flag disabled, or one that only names an inactive
 --- module, is not found even when the file is there.
+local moduleAt, candidateAt
+
 ---@param owner string
 ---@param name string
 ---@return string? path
 function plugins.modulePath(owner, name)
+	ensureRun()
+	local key = owner .. "\0" .. name
+	if seenPath[key] then return pathByKey[key] end
+	local found = moduleAt(owner, name)
+	seenPath[key] = true
+	pathByKey[key] = found
+	return found
+end
+
+--- The answer `modulePath` gives before its memo: the candidate, then the feature flags.
+---@param owner string
+---@param name string
+---@return string? path
+function moduleAt(owner, name)
 	local found = plugins.modulePathCandidate(owner, name)
 	if not found then return nil end
 	local workspaceRoot = shared.absolute(env.cwd())
@@ -104,6 +180,20 @@ end
 ---@param name string
 ---@return string? path
 function plugins.modulePathCandidate(owner, name)
+	ensureRun()
+	local key = owner .. "\0" .. name
+	if seenCandidate[key] then return candidateByKey[key] end
+	local found = candidateAt(owner, name)
+	seenCandidate[key] = true
+	candidateByKey[key] = found
+	return found
+end
+
+--- The filesystem walk `modulePathCandidate` does once per run and name.
+---@param owner string
+---@param name string
+---@return string? path
+function candidateAt(owner, name)
 	local base = shared.absolute(owner)
 	local tail = (name:gsub("%.", "/"))
 	-- A project that named its search paths wins: they are what its own `require` reads, and a
