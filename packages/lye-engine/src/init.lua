@@ -29,6 +29,8 @@ local skeletonHash = require("lye-skeleton.hash")
 local lexer = require("lye-lexer")
 local ops = require("lye-lower.ops")
 local resolve = require("lye-resolve")
+local Uri = require("lye-resolve.uri")
+local env = require("env")
 local doc = require("lye-doc")
 local checkResult = require("lye-check.result")
 
@@ -80,6 +82,19 @@ engine.ENGINE = "v3"
 local activeStore = types.global
 
 local oneShot = 0
+
+-- This process's id, which keeps the one-shot workspaces of two processes apart. Windows' C
+-- runtime exports only `_getpid`; the POSIX name does not resolve there.
+local PID = 0
+if ffi.os == "Windows" then
+	pcall(ffi.cdef, "int _getpid(void);")
+	local ok, value = pcall(function() return ffi.C._getpid() end)
+	if ok then PID = value end
+else
+	pcall(ffi.cdef, "int getpid(void);")
+	local ok, value = pcall(function() return ffi.C.getpid() end)
+	if ok then PID = value end
+end
 
 --- The text of a type id. A missing id (`nil` from an absent answer, `0` for a row that holds
 --- no type) displays as `"unknown"`/`"nil"` rather than addressing row 0.
@@ -337,8 +352,9 @@ end
 ---@param path string
 ---@return integer?
 function engine.moduleTypeOfPath(path)
-	if path:sub(1, 1) ~= "/" then
-		path = (os.getenv("PWD") or "/") .. "/" .. path
+	if not Uri.isAbsolute(path) then
+		-- The working directory is the OS's spelling; lye's own is the one `Uri.toPath` writes.
+		path = Uri.toPath(env.cwd() or "/") .. "/" .. path
 	end
 	for index = 1, #live do
 		local ws = live[index]
@@ -454,7 +470,7 @@ function engine.classBlock(ref, name)
 		if (annotation.tag == "class" or annotation.tag == "alias" or annotation.tag == "opaque")
 			and annotation.name == name then
 			local built = {
-				uri = "file://" .. record.path,
+				uri = Uri.fromPath(record.path),
 				start = annotation.nameStart or annotation.start,
 				stop = annotation.nameStop or annotation.stop,
 				lines = doc.declarationLines(text, annotations, at),
@@ -519,7 +535,7 @@ function engine.classLocation(ref, name)
 			local start = nameStart or class.start
 			if start ~= nil then
 				local stop = nameStop or ((class.start or start) + #name - 1)
-				return { uri = "file://" .. record.path, start = start, stop = stop }
+				return { uri = Uri.fromPath(record.path), start = start, stop = stop }
 			end
 		end
 	end
@@ -529,7 +545,7 @@ function engine.classLocation(ref, name)
 		if alias.name == name then
 			local start = nameStart or alias.start
 			local stop = nameStop or alias.stop
-			return { uri = "file://" .. record.path, start = start, stop = stop }
+			return { uri = Uri.fromPath(record.path), start = start, stop = stop }
 		end
 	end
 	return nil
@@ -564,7 +580,7 @@ function engine.typeFiles(ref, name)
 			local record = signatureWorkspace.files[list[index]]
 			if record ~= nil and not record.removed and record.path ~= nil and not seen[record.path] then
 				seen[record.path] = true
-				out[#out + 1] = { uri = "file://" .. record.path, path = record.path }
+				out[#out + 1] = { uri = Uri.fromPath(record.path), path = record.path }
 			end
 		end
 	end
@@ -631,7 +647,7 @@ function engine.cdefBlocks(ref, discover)
 		if blocks == nil or #blocks == 0 then return end
 		seen[record.path] = true
 		out[#out + 1] = {
-			uri = uri or ("file://" .. record.path), path = record.path, blocks = blocks,
+			uri = uri or Uri.fromPath(record.path), path = record.path, blocks = blocks,
 		}
 	end
 	local caller = file and file.sigFile or nil
@@ -690,7 +706,7 @@ function engine.workspaceFiles(ref)
 		local record = files[index]
 		if record ~= nil and not record.removed and record.path ~= nil and not seen[record.path] then
 			seen[record.path] = true
-			out[#out + 1] = { uri = "file://" .. record.path, path = record.path }
+			out[#out + 1] = { uri = Uri.fromPath(record.path), path = record.path }
 		end
 	end
 	return out
@@ -1274,11 +1290,10 @@ function engine.analyze(source, options)
 	if options.root ~= nil then
 		root = options.root
 	else
-		pcall(ffi.cdef, "int getpid(void);")
 		local tmp = os.tmpname()
 		local dir = tmp:match("^(.*)[/\\]") or (os.getenv("TMPDIR") or "/tmp")
 		os.remove(tmp)
-		root = dir .. "/lye-engine-" .. tostring(ffi.C.getpid()) .. "-" .. tostring(oneShot + 1)
+		root = dir .. "/lye-engine-" .. tostring(PID) .. "-" .. tostring(oneShot + 1)
 		pcall(fs.mkdirAll, root)
 	end
 	if options.root == nil then
@@ -1308,12 +1323,12 @@ local function rootOf(options)
 	local root = options and options.root
 	if type(root) == "string" and root ~= "" then return root end
 	local uri = options and options.uri
-	if type(uri) == "string" and uri:sub(1, 7) == "file://" then
-		local path = uri:sub(8)
+	if type(uri) == "string" and uri:match("^[Ff][Ii][Ll][Ee]:") then
+		local path = Uri.toPath(uri)
 		local directory = path:match("^(.*)/[^/]+$")
 		if directory and directory ~= "" then return directory end
 	end
-	return os.getenv("PWD") or "/"
+	return Uri.toPath(env.cwd() or "/")
 end
 
 ---@param root string

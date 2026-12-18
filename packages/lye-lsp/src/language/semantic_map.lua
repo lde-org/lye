@@ -17,6 +17,7 @@ local fs = require("fs")
 local Parser = require("lye-parser")
 local doc = require("lye-doc")
 local resolver = require("lye-resolve")
+local Uri = require("lye-resolve.uri")
 
 local INDEX = layout.declare("semantic.index", {
 	start = "uint32", stop = "uint32", node = "uint32", reach = "uint32",
@@ -316,8 +317,7 @@ end
 function semantic.lineOfLocation(location, uri, text)
 	local source = text
 	if location.uri ~= uri then
-		local path = location.uri:gsub("^file://", "")
-		source = fs.read(path)
+		source = fs.read(Uri.toPath(location.uri))
 	end
 	if type(source) ~= "string" then return nil end
 	local line = 1
@@ -1318,8 +1318,7 @@ local SCAN_KEEP = 24
 local function textOfUri(server, uri)
 	local document = server.server.documents:get(uri)
 	if document and type(document.text) == "string" then return document.text end
-	local path = uri:gsub("^file://", "")
-	local text = fs.read(path)
+	local text = fs.read(Uri.toPath(uri))
 	return type(text) == "string" and text or nil
 end
 

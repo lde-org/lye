@@ -2,7 +2,8 @@ require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local fs = require("fs")
 local resolve = require("lye-resolve")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
+TESTS_DIR = TESTS_DIR:gsub("^(%a):", function(drive) return drive:lower() .. ":" end)
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("lye-lexer.testing.scratch")(PACKAGE_DIR)
 local FIXTURES = TESTS_DIR .. "/fixtures"
@@ -207,7 +208,7 @@ test.it("finds a dependency's owner when its package name is shorter than the ro
 	local base = SCRATCH .. "/owner-length"
 	local root = base .. "/longer-package-name"
 	local dep = base .. "/pkg"
-	for _, dir in ipairs({ root, dep, dep .. "/src" }) do os.execute("mkdir -p '" .. dir .. "'") end
+	for _, dir in ipairs({ root, dep, dep .. "/src" }) do fs.mkdirAll(dir) end
 	---@param path string
 	---@param text string
 	local function write(path, text)

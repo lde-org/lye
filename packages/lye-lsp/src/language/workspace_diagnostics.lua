@@ -22,6 +22,7 @@ local diagnostics = require("lye-lsp.language.diagnostics")
 local document = require("lye-lsp.language.document")
 local shared = require("lye-lsp.check.shared")
 local plugins = require("lye-lsp.check.plugins")
+local Uri = require("lye-resolve.uri")
 
 local workspaceDiagnostics = {}
 
@@ -81,7 +82,9 @@ local function start(server, sweep)
 		if root then
 			for _, path in ipairs(expand.run({ root })) do
 				local absolute = shared.absolute(path)
-				if not plugins.isInactiveFile(absolute) then enqueue(sweep, "file://" .. absolute) end
+				if not plugins.isInactiveFile(absolute) then
+					enqueue(sweep, server.server.documents:uriFor(absolute))
+				end
 			end
 		end
 	end
@@ -172,7 +175,8 @@ function workspaceDiagnostics.step(server)
 		if uri == nil then break end
 		sweep.queued[uri] = nil
 		if not isOpen(server, uri) then
-			local text = fs.read(uri:sub(8))
+			-- A Windows URI encodes its drive (`file:///c%3A/x`); only the decoder reads it back.
+			local text = fs.read(Uri.toPath(uri))
 			if type(text) == "string" then
 				server.server.documents:open(uri, text, 0)
 				sweep.current = uri

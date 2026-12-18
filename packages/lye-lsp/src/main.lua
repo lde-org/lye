@@ -351,7 +351,9 @@ while args[index] do
 		io.stderr:write(string.format("lye: unknown option '%s'\n", value) .. usageText(currentReporter().color))
 		os.exit(2)
 	else
-		paths[#paths + 1] = value
+		-- A path enters lye here in the shell's spelling; lye's own is the one `Uri.toPath` writes,
+		-- `/` separators and a lower-case drive, which every walk over a path splits on.
+		paths[#paths + 1] = require("lye-resolve.uri").toPath(value)
 	end
 end
 

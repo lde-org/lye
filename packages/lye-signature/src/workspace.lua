@@ -11,6 +11,7 @@ local hash = require("lye-skeleton.hash")
 local expr = require("lye-skeleton.expr")
 local columns = require("lye-skeleton.columns")
 local resolve = require("lye-resolve")
+local Uri = require("lye-resolve.uri")
 local query = require("lye-signature.query")
 local EMPTY_TYPES = {}
 local prelude = require("lye-signature.prelude")
@@ -157,7 +158,7 @@ end
 ---@return string
 function workspace.declFullPath(ws, path)
 	if path == "." then return ws.config.root end
-	if path:sub(1, 1) == "/" then return path end
+	if Uri.isAbsolute(path) then return path end
 	local root = ws.config.root
 	if root:sub(-1) == "/" then return root .. path end
 	return root .. "/" .. path

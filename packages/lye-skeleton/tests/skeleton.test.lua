@@ -6,8 +6,9 @@ local lexer = require("lye-lexer")
 local ast = require("lye-parser.ast")
 local bit = require("bit")
 local columns = require("lye-skeleton.columns")
+local sources = require("lye-lexer.testing.sources")
 local info = assert(debug.getinfo(1, "S"))
-local TESTS_DIR = assert(info.source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((info.source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 ---@param source string
 ---@return lye.skeleton.Skeleton
@@ -146,9 +147,8 @@ test.it("matches a full build over 200 random body edits", function()
 	end
 end)
 test.it("round-trips the skeletons of the parser's own sources", function()
-	local handle = assert(io.popen("find " .. string.format("%q", PACKAGE_DIR .. "/../lye-parser/src") .. " -type f -name '*.lua' | sort"))
 	local checked = 0
-	for path in handle:lines() do
+	for _, path in ipairs(sources.files(PACKAGE_DIR .. "/../lye-parser/src")) do
 		local file = assert(io.open(path, "rb"))
 		local text = file:read("*a")
 		file:close()
@@ -157,7 +157,6 @@ test.it("round-trips the skeletons of the parser's own sources", function()
 		test.truthy(deepEqual(result, decoded), "round trip of " .. path)
 		checked = checked + 1
 	end
-	handle:close()
 	test.greater(checked, 0, "at least one parser source was checked")
 end)
 test.it("learns class fields independent of where the class source is written", function()
@@ -275,9 +274,7 @@ end)
 test.it("patches random body edits on real sources to the same hashes a cold build gives", function()
 	local paths = {}
 	for _, directory in ipairs({ PACKAGE_DIR .. "/src", PACKAGE_DIR .. "/../lye-parser/src" }) do
-		local handle = assert(io.popen("find " .. string.format("%q", directory) .. " -maxdepth 1 -type f -name '*.lua' | sort"))
-		for path in handle:lines() do paths[#paths + 1] = path end
-		handle:close()
+		for _, path in ipairs(sources.files(directory)) do paths[#paths + 1] = path end
 	end
 	test.greater(#paths, 0, "at least one source file was found")
 	local random = 20261211

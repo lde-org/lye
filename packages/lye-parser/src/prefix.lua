@@ -136,6 +136,10 @@ local function new(parseExpression)
 		while not check(self, "}") and kinds[self.index] ~= T.eof do
 			local fieldKind, fieldName, nameStart, nameStop, keyIdx, valueIdx
 			if check(self, "[") then
+				-- The `[` is where the field starts, so an annotation block above the field sits on
+				-- it: `["covers:find"] = function(message)` is a handler whose name is not a Lua
+				-- name, and its `@param` lines belong to it.
+				local bracketIdx = self.index
 				self.index += 1
 				keyIdx = parseExpression(self)
 				keyIds = keyIds or {}
@@ -152,7 +156,7 @@ local function new(parseExpression)
 					if type(keyName) == "string" then
 						mapIds = mapIds or {}
 						mapIndex = mapIndex or {}
-						addMap(tree, mapIds, mapIndex, keyName, self.lastKind or "unknown", valueIdx, nil)
+						addMap(tree, mapIds, mapIndex, keyName, self.lastKind or "unknown", valueIdx, bracketIdx)
 					end
 				end
 			elseif (kinds[self.index] == T.name or isName(self, self.index))

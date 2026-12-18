@@ -2,7 +2,7 @@ require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local fs = require("fs")
 local harness = require("tests.harness")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local ROOT = SCRATCH .. "/feature-skipif"
@@ -32,7 +32,7 @@ test.it("keeps the OS gate on utf8's backend and skipIf feature requires", funct
 	fs.mkdirAll(ROOT .. "/src/raw")
 	fs.mkdirAll(ROOT .. "/tests")
 	fs.mkdirAll(ROOT .. "/target/lde-test")
-	assert(os.execute("ln -s " .. ROOT .. "/src " .. ROOT .. "/target/pkg") == 0)
+	assert(fs.mklink(ROOT .. "/src", ROOT .. "/target/pkg"))
 	write(ROOT .. "/lde.json", '{"name":"pkg","features":{"windows":["pkg.raw.windows"]}}\n')
 	write(ROOT .. "/src/raw/windows.lua", "return { value = 1 }\n")
 	write(ROOT .. "/target/lde-test/init.lua", table.concat({

@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local sig = require("lye-signature")
 local sigQuery = require("lye-signature.query")
 local util = require("tests.util")
@@ -11,12 +12,13 @@ local function classSources(ws)
 end
 test.it("counts one declaration when a seeded symlink alias names the same file", function()
 	local root = util.SCRATCH .. "/duplicate-symlink"
-	os.execute("mkdir -p " .. root .. "/src")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/src")
 	local real = root .. "/src/shared.lua"
 	local alias = root .. "/src/alias.lua"
 	local text = "---@class Shared\nlocal Shared = {}\nreturn Shared\n"
 	util.write(real, text)
-	os.execute("ln -sf " .. real .. " " .. alias)
+	assert(fs.mklink(real, alias))
 	local ws = util.workspace(nil, root)
 	local file = util.add(ws, real, text)
 	require("lye-signature.workspace").seedTypeNames(ws, { Shared = { alias } })

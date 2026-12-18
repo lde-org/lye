@@ -69,8 +69,39 @@ if ffi.os ~= "Windows" and pcall(ffi.cdef, "int getpid(void);") then
 	pid = ffi.C.getpid()
 end
 
----@return integer?
+local memoryInfo = false
+if ffi.os == "Windows" and pcall(ffi.cdef, [[
+	typedef struct {
+		unsigned long cb;
+		unsigned long PageFaultCount;
+		size_t PeakWorkingSetSize;
+		size_t WorkingSetSize;
+		size_t QuotaPeakPagedPoolUsage;
+		size_t QuotaPagedPoolUsage;
+		size_t QuotaPeakNonPagedPoolUsage;
+		size_t QuotaNonPagedPoolUsage;
+		size_t PagefileUsage;
+		size_t PeakPagefileUsage;
+	} lye_trace_PROCESS_MEMORY_COUNTERS;
+	void *lye_trace_GetCurrentProcess(void) __asm__("GetCurrentProcess");
+	int lye_trace_K32GetProcessMemoryInfo(void *process, lye_trace_PROCESS_MEMORY_COUNTERS *counters,
+		unsigned long cb) __asm__("K32GetProcessMemoryInfo");
+]]) then
+	memoryInfo = true
+end
+
+---@return integer? KiB resident
 function trace.rss()
+	if memoryInfo then
+		local counters = ffi.new("lye_trace_PROCESS_MEMORY_COUNTERS")
+		local size = ffi.sizeof(counters)
+		counters.cb = size
+		if ffi.C.lye_trace_K32GetProcessMemoryInfo(ffi.C.lye_trace_GetCurrentProcess(), counters, size) == 0 then
+			return nil
+		end
+		local bytes = tonumber(counters.WorkingSetSize) or 0 ---@type number
+		return math.floor(bytes / 1024)
+	end
 	local handle = io.open("/proc/self/status", "rb")
 	if handle then
 		local value = nil ---@type number?
@@ -234,7 +265,8 @@ local function location(func, pc)
 	end
 	local debugged = debug.getinfo(func, "S")
 	local source = debugged and debugged.source or info.source or "?"
-	return tostring(source):gsub("^@", ""), line
+	-- A chunk's source is the OS's spelling of its path; lye's own writes `/`.
+	return (tostring(source):gsub("^@", ""):gsub("\\", "/")), line
 end
 
 ---@return nil
@@ -532,7 +564,8 @@ function trace.installCoverage()
 		local info = debug.getinfo(2, "S")
 		local src = info and info.source
 		if not src or src:sub(1, 1) ~= "@" then return end
-		local path = src:sub(2)
+		-- A chunk's source is the OS's spelling of its path; the keys below are written with `/`.
+		local path = src:sub(2):gsub("\\", "/")
 		local rel = path:match("/lye%-lsp/src/(.+)$") or path:match("/target/lye%-lsp/(.+)$")
 		if not rel then return end
 		local key = rel .. ":" .. tostring(line or 0)

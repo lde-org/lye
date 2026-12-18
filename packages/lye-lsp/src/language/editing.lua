@@ -3,6 +3,7 @@
 ]]
 
 local json = require("lye-json")
+local Uri = require("lye-resolve.uri")
 local analyzer = require("lye-engine")
 local position = require("lye-framework.position")
 local ast = require("lye-parser.ast")
@@ -84,7 +85,7 @@ function editing.onDocumentLink(server, params)
 				if path then
 					out[#out + 1] = {
 						range = positions.toRange(server, document.text, document.lineIndex, start + 1, stop - 1),
-						target = "file://" .. path,
+						target = Uri.fromPath(path),
 						tooltip = path,
 					}
 				end

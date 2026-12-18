@@ -8,6 +8,9 @@
 		"lye-framework": {
 			"path": "../lye-framework"
 		},
+		"lye-resolve": {
+			"path": "../lye-resolve"
+		},
 		"lye-json": {
 			"path": "../lye-json"
 		},

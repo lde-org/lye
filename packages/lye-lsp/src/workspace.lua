@@ -19,6 +19,11 @@ local rapidhash = require("rapidhash")
 local cache = require("lye-lsp.cache")
 local occurrences = require("lye-lsp.workspace.occurrences")
 local scan = require("lye-lsp.workspace.scan")
+local Uri = require("lye-resolve.uri")
+
+-- `fs` matches a glob against a path spelled with the platform's separator and leaves the
+-- separator in the pattern as written, so `**/*.lua` matches nothing on Windows.
+local sep = string.sub(package.config, 1, 1)
 
 ---@class lye.WorkspaceOccurrence
 ---@field start integer
@@ -101,7 +106,7 @@ end
 ---@param uri string
 ---@return lye.WorkspaceFile?
 function Workspace:file(uri)
-	local path = scan.pathOf(uri)
+	local path = Uri.toPath(uri)
 	local document = self.lye.server.documents and self.lye.server.documents:get(uri)
 	local source, key
 	if document then
@@ -227,8 +232,11 @@ function Workspace:files()
 	local seen = {}
 	---@param uri string
 	local function add(uri)
-		if seen[uri] then return end
-		seen[uri] = true
+		-- The editor keys an open buffer by the URI it sent; the walk names the same file by the
+		-- URI built from its path. One path is one file, or a reference search sees it twice.
+		local key = Uri.pathKey(uri)
+		if seen[key] then return end
+		seen[key] = true
 		local info = self:file(uri)
 		if info then out[#out + 1] = info end
 	end
@@ -239,10 +247,10 @@ function Workspace:files()
 	local roots = self.lye.server.rootPaths or { self.lye.server.rootPath }
 	for _, root in ipairs(roots) do
 		if root and root ~= "" and fs.isdir(root) then
-			for path in fs.scan(root, "**/*.lua", {
+			for path in fs.scan(root, "**" .. sep .. "*.lua", {
 				absolute = true, followSymlinks = false, ignore = workspaceIgnore,
 			}) do
-				add(scan.uriOf(path))
+				add(Uri.fromPath(path))
 			end
 		end
 	end
@@ -338,8 +346,6 @@ function Workspace:clear()
 	self.files_ = nil
 end
 
-Workspace.pathOf = scan.pathOf
-Workspace.uriOf = scan.uriOf
 Workspace.unquote = scan.unquote
 
 return Workspace

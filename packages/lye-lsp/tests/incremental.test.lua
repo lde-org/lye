@@ -2,7 +2,7 @@ require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local json = require("lye-json")
 local fs = require("fs")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
@@ -20,8 +20,10 @@ do
 		os.time()
 	) .. "-" .. tostring(math.random(1, 1e9))
 end
+local runProcess = require("lye-lexer.testing.process")
+-- Windows has no `flock`, and its `cmd.exe` no `command -v` to ask with.
 local LOCK
-if os.execute("command -v flock >/dev/null 2>&1") == 0 then
+if jit.os ~= "Windows" and os.execute("command -v flock >/dev/null 2>&1") == 0 then
 	LOCK = "flock " .. string.format("%q", SCRATCH .. "/.session-lock")
 end
 ---@class lye.test.IncrementalFrame
@@ -88,27 +90,17 @@ local function run(messages, options)
 	handle:write(frame(initialize()))
 	for _, message in ipairs(messages) do handle:write(frame(message)) end
 	handle:close()
-	local env = { "LYE_CACHE_DIR=" .. string.format("%q", cacheDir), "LYE_CACHE=off" }
+	local env = { "LYE_CACHE_DIR=" .. cacheDir, "LYE_CACHE=off" }
 	if options.incremental == false then env[#env + 1] = "LYE_INCREMENTAL=0" end
 	if options.timing then env[#env + 1] = "LYE_TRACE=timing" end
-	local lock = LOCK and (LOCK .. " ") or ""
-	local pipe = assert(
-		io.popen(
-			string.format(
-				"cd %q && cat %q | %s %slde run %q 2> %q; echo \"EXIT:$?\"",
-				PACKAGE_DIR,
-				input,
-				table.concat(env, " "),
-				lock,
-				FIXTURE,
-				stderrPath
-			)
-		)
-	)
-	local output = pipe:read("*a")
-	pipe:close()
-	local code = tonumber(output:match("EXIT:(%d+)%s*$")) or 0
-	output = output:gsub("EXIT:%d+%s*$", "")
+	local output, code = runProcess({
+		script = FIXTURE,
+		input = input,
+		cwd = PACKAGE_DIR,
+		env = env,
+		stderr = stderrPath,
+		prefix = LOCK
+	})
 	local frames = parseFrames(output)
 	local stderr = fs.read(stderrPath) or ""
 	fs.rmdir(cacheDir)

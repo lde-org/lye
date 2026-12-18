@@ -7,6 +7,7 @@ local fs = require("fs")
 local rapidhash = require("rapidhash")
 local env = require("env")
 local path = require("path")
+local Uri = require("lye-resolve.uri")
 
 local shared = {}
 
@@ -76,12 +77,14 @@ end
 --- it, so a run started in a directory has to say where that directory is before walking it.
 --- The segments are collapsed so two spellings of one file — `../src` and an absolute path, or
 --- a path with `.` inside — have one identity for configuration and module resolution.
+--- The answer is lye's own spelling, the one `Uri.toPath` writes: `/` separators and a lower-case
+--- drive. `path.normalize` answers in the platform's, and every walk above a path splits on `/`.
 ---@param value string
 ---@return string
 function shared.absolute(value)
-	if value:sub(1, 1) == "/" or value:match("^%a:[/\\]") then return path.normalize(value) end
+	if Uri.isAbsolute(value) then return Uri.toPath(path.normalize(value)) end
 	local cwd = assert(env.cwd())
-	return path.normalize(cwd .. "/" .. value)
+	return Uri.toPath(path.normalize(cwd .. "/" .. value))
 end
 
 --- The directory a file's own configuration is read from: the path itself when it is a
@@ -154,11 +157,14 @@ function shared.installedLdeTest(name)
 	local found, foundTime = nil, -1
 	local git = home .. "/git"
 	if fs.isdir(git) then
-		for path in fs.scan(git, "**/lde-*/packages/lde-test/src/init.lua", {
+		-- `fs` matches the glob against the platform's separator and leaves the pattern's as written.
+		for path in fs.scan(git, ("**/lde-*/packages/lde-test/src/init.lua"):gsub("/", string.sub(package.config, 1, 1)), {
 			absolute = true, followSymlinks = true,
 		}) do
 			local stat = fs.stat(path)
 			local time = stat and stat.modifyTime or 0
+			-- The walk yields the platform's separator; the tie-break compares the `/` spelling kept.
+			path = path:gsub("\\", "/")
 			if found == nil or time > foundTime or (time == foundTime and path < found) then
 				found, foundTime = path, time
 			end

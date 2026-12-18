@@ -14,6 +14,10 @@ local cache = require("lye-lsp.cache")
 local shared = require("lye-lsp.check.shared")
 local engineOptions = require("lye-lsp.check.engine_options")
 
+-- `fs` matches a glob against a path spelled with the platform's separator and leaves the
+-- separator in the pattern as written, so `**/*.lua` matches nothing on Windows.
+local sep = string.sub(package.config, 1, 1)
+
 local engineCache = {}
 
 local VERSION = "engine-diagnostics3"
@@ -76,7 +80,7 @@ function engineCache.prepare(paths)
 		local target = root .. "/target"
 		local linked = {}
 		if fs.isdir(target) then
-			for file in fs.scan(target, "**/*.lua", {
+			for file in fs.scan(target, "**" .. sep .. "*.lua", {
 				absolute = true, followSymlinks = true, ignore = function() return false end,
 			}) do linked[#linked + 1] = file end
 		end

@@ -4,7 +4,7 @@ local fs = require("fs")
 local cache = require("lye-lsp.cache")
 local definitions = require("lye-lsp.definitions")
 local check = require("lye-lsp.check")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 ---@param path string

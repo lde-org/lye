@@ -16,6 +16,10 @@ local types = require("lye-types")
 local ast = require("lye-parser.ast")
 local signatureState = require("lye-signature.state")
 
+-- `fs` matches a glob against a path spelled with the platform's separator and leaves the
+-- separator in the pattern as written, so `**/*.lua` matches nothing on Windows.
+local LUA_GLOB = "**" .. string.sub(package.config, 1, 1) .. "*.lua"
+
 ---@class lye.sig.FfiApi
 local ffi = {}
 
@@ -709,7 +713,8 @@ end
 ---@param rawPath string
 ---@return nil
 local function processDiscoveredFile(ws, index, state, rawPath)
-	local path = resolver.canonical(rawPath, ws.config)
+	-- The walk yields the platform's separator; every path lye keys a file by is written with `/`.
+	local path = resolver.canonical((rawPath:gsub("\\", "/")), ws.config)
 	local source = resolver.sourceOfCopy(ws.config, path)
 	if source ~= nil then path = source end
 	if state.seen[path] or ws.removedPaths[path] ~= nil or ws.fileByPath[path] ~= nil then return end
@@ -761,14 +766,14 @@ function ffi.discover(ws)
 			if not seenRoot[candidate] and type(candidate) == "string" and candidate ~= "/"
 				and candidate ~= "" and fs.isdir(candidate) then
 				seenRoot[candidate] = true
-				for path in fs.scan(candidate, "**/*.lua", {
+				for path in fs.scan(candidate, LUA_GLOB, {
 					absolute = true, followSymlinks = true, ignore = skipDirectory,
 				}) do
 					processDiscoveredFile(ws, index, state, path)
 				end
 				local target = candidate .. "/target"
 				if fs.isdir(target) then
-					for path in fs.scan(target, "**/*.lua", {
+					for path in fs.scan(target, LUA_GLOB, {
 						absolute = true, followSymlinks = true, ignore = skipDirectory,
 					}) do
 						processDiscoveredFile(ws, index, state, path)

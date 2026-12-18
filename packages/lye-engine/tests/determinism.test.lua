@@ -62,7 +62,7 @@ main()
 	end
 end)
 local fs = require("fs")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("lye-lexer.testing.scratch")(PACKAGE_DIR)
 ---@param path string

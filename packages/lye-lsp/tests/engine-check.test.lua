@@ -1,11 +1,13 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local fs = require("fs")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local ROOT = SCRATCH .. "/engine-check-fixture"
 local MAIN = PACKAGE_DIR .. "/src/main.lua"
+local STDERR = SCRATCH .. "/engine-check-stderr.txt"
+local runProcess = require("lye-lexer.testing.process")
 ---@param path string
 ---@param text string
 local function write(path, text)
@@ -29,11 +31,10 @@ local function fixture()
 end
 ---@return string
 local function check()
-	local command = string.format("cd %q && LYE_CACHE=off lde run %q -- check %q 2>&1", PACKAGE_DIR, MAIN, ROOT .. "/src")
-	local pipe = assert(io.popen(command))
-	local output = pipe:read("*a")
-	pipe:close()
-	return output
+	local output = runProcess({
+		script = MAIN, args = { "check", ROOT .. "/src" }, cwd = PACKAGE_DIR, env = { "LYE_CACHE=off" }, stderr = STDERR
+	})
+	return output .. (fs.read(STDERR) or "")
 end
 local engine = require("lye-engine")
 local directives = require("lye-doc.directives")

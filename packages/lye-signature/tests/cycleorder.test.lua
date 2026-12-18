@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local types = require("lye-types")
 local sig = require("lye-signature")
 local columns = require("lye-skeleton.columns")
@@ -35,7 +36,7 @@ return M
 ---@return lye.sig.File
 ---@return integer
 local function buildMutual()
-	os.execute("mkdir -p " .. MUTUAL_ROOT)
+	fs.mkdirAll(MUTUAL_ROOT)
 	local path = MUTUAL_ROOT .. "/m.lua"
 	util.write(path, MUTUAL_SOURCE)
 	local ws = util.workspace(nil, MUTUAL_ROOT)

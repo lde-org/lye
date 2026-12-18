@@ -3,6 +3,7 @@
 	registered in memory and each workspace owns its memo and holders.
 ]]
 
+local fs = require("fs")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
 local resolve = require("lye-resolve")
@@ -11,7 +12,7 @@ local prelude = require("lye-signature.prelude")
 
 local util = {}
 
-local TESTS_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$") --[[@as string]]
+local TESTS_DIR = (debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$") --[[@as string]]
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 ---@type string
 util.SCRATCH = require("lye-lexer.testing.scratch")(PACKAGE_DIR)
@@ -26,7 +27,7 @@ end
 ---@return lye.sig.Workspace
 function util.workspace(cacheDir, root)
 	root = root or util.SCRATCH .. "/signature-root"
-	os.execute("mkdir -p " .. root)
+	fs.mkdirAll(root)
 	local config = resolve.config(root)
 	return sigWorkspace.new(config, util.preludeBytes(), cacheDir)
 end
@@ -43,6 +44,8 @@ end
 ---@param path string
 ---@param source string
 function util.write(path, source)
+	local dir = path:match("^(.*)[/\\][^/\\]+$")
+	if dir then fs.mkdirAll(dir) end
 	local handle = assert(io.open(path, "wb"), "open " .. path)
 	handle:write(source)
 	handle:close()

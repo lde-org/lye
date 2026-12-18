@@ -1,6 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local CHILD = TESTS_DIR .. "/fixtures/echo.lua"
@@ -15,19 +15,12 @@ local function writeInput(input)
 	handle:write(input)
 	handle:close()
 end
----@param command string
----@return string
-local function readPipe(command)
-	local pipe = assert(io.popen(command))
-	local output = pipe:read("*a")
-	pipe:close()
-	return output
-end
+local runProcess = require("lye-lexer.testing.process")
 ---@param input string
 ---@return string
 local function runChild(input)
 	writeInput(input)
-	return readPipe(string.format("cat %q | lde run %q 2>/dev/null", INPUT, CHILD))
+	return (runProcess({ script = CHILD, input = INPUT }))
 end
 ---@param output string
 ---@return string[]
@@ -105,7 +98,7 @@ test.it("reports a malformed body and keeps parsing what follows", function()
 end)
 test.it("reassembles a frame that arrives in small pieces", function()
 	writeInput(frame('{"jsonrpc":"2.0","id":1,"method":"initialize"}'))
-	local output = readPipe(string.format("dd if=%q bs=5 2>/dev/null | lde run %q 2>/dev/null", INPUT, CHILD))
+	local output = runProcess({ script = CHILD, input = INPUT, chunk = 5 })
 	test.truthy(hasFrame(output, '"method":"initialize"', 1))
 end)
 test.it("stops cleanly when the input ends between messages", function()

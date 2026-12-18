@@ -13,6 +13,7 @@ local features = require("lye-lsp.features")
 local tokensLegend = require("lye-lsp.language.tokens_legend")
 local router = require("lye-lsp.language.router")
 local autosync = require("lye-lsp.autosync")
+local Uri = require("lye-resolve.uri")
 
 local registration = {}
 
@@ -377,7 +378,7 @@ local function registerRouterNotifications(host, method)
 		if params then
 			router.notify(host, method.didOpen, params)
 			local uri = params.textDocument?.uri
-			if type(uri) == "string" then startAutoSync(server, uri:gsub("^file://", "")) end
+			if type(uri) == "string" then startAutoSync(server, Uri.toPath(uri)) end
 		end
 	end
 	server:on(method.didOpen, onDidOpen)
@@ -421,7 +422,7 @@ local function registerRouterNotifications(host, method)
 		---@type { uri: string }[]
 		for _, folder in ipairs(event.removed or {}) do
 			local uri = folder.uri
-			if type(uri) == "string" then removed[uri:gsub("^file://", ""):gsub("[/\\]+$", "")] = true end
+			if type(uri) == "string" then removed[Uri.rootPath(uri)] = true end
 		end
 		local roots = {} ---@type string[]
 		for _, root in ipairs(server.rootPaths or {}) do
@@ -431,7 +432,7 @@ local function registerRouterNotifications(host, method)
 		for _, folder in ipairs(event.added or {}) do
 			local uri = folder.uri
 			if type(uri) == "string" then
-				local path = uri:gsub("^file://", ""):gsub("[/\\]+$", "")
+				local path = Uri.rootPath(uri)
 				if path ~= "" then roots[#roots + 1] = path end
 			end
 		end
@@ -456,7 +457,7 @@ local function registerRouterNotifications(host, method)
 				if uri:match("lde%.json$") or uri:match("lde%.lock$") then
 					changedFeatures = true
 					changedManifest = true
-					manifestPath = uri:gsub("^file://", "")
+					manifestPath = Uri.toPath(uri)
 				end
 			end
 		end
@@ -672,8 +673,8 @@ function registration.registerEngine(lye, handlers)
 				-- (or dropped when it is gone), so a memoized answer that walked its closure
 				-- recomputes against the file now on disk. One notification is one batch: the
 				-- name index is patched once for all of its paths.
-				local path = uri:sub(1, 7) == "file://" and uri:sub(8) or uri
-				if path:sub(1, 1) == "/" then changedPaths[#changedPaths + 1] = path end
+				local path = Uri.toPath(uri)
+				if Uri.isAbsolute(path) then changedPaths[#changedPaths + 1] = path end
 			end
 		end
 		if #changedPaths > 0 then require("lye-engine").invalidatePaths(changedPaths) end

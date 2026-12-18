@@ -17,6 +17,7 @@ local platform = require("lye-doc.platform")
 local config = require("lye-lsp.config")
 local features = require("lye-lsp.features")
 local shared = require("lye-lsp.check.shared")
+local Uri = require("lye-resolve.uri")
 local requiresModule = require("lye-lsp.requires")
 
 local plugins = {}
@@ -83,7 +84,7 @@ local function requirePathsOf(dir)
 	end
 	for _, pattern in ipairs(patterns) do
 		if type(pattern) == "string" and pattern ~= "" then
-			out[#out + 1] = pattern:sub(1, 1) == "/" and pattern or (dir .. "/" .. pattern)
+			out[#out + 1] = Uri.isAbsolute(pattern) and pattern or (dir .. "/" .. pattern)
 		end
 	end
 	requirePathsByDir[dir] = out
@@ -269,7 +270,7 @@ function plugins.pluginsFor(path)
 		if not ok or type(config) ~= "table" or type(config.plugins) ~= "table" then return end
 		for _, entry in ipairs(config.plugins) do
 			if type(entry) == "string" and entry ~= "" then
-				local named = entry:sub(1, 1) ~= "!" and entry:sub(1, 1) ~= "/"
+				local named = entry:sub(1, 1) ~= "!" and not Uri.isAbsolute(entry)
 				and (entry:sub(1, 1) == "." or entry:sub(-4) == ".lua")
 				entries[#entries + 1] = named and (shared.absolute(dir .. "/" .. entry:gsub("^%./", ""))) or entry
 			end
@@ -290,7 +291,7 @@ function plugins.pluginsFor(path)
 	end
 
 	---@param name string
-	local function moduleAt(name) return plugins.modulePath(owner or env.cwd(), name) end
+	local function moduleAt(name) return plugins.modulePath(owner or shared.absolute(env.cwd()), name) end
 	---@param message string
 	local function reportPlugin(message) io.stderr:write("check: " .. message .. "\n") end
 	local specs = plugin.load(entries, owner and shared.absolute(owner) or shared.absolute(env.cwd()),

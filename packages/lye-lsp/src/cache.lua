@@ -23,6 +23,10 @@ local rapidhash = require("rapidhash")
 local buffer = require("string.buffer")
 local ffi = require("ffi")
 
+-- A glob is matched against a path spelled with the platform's separator, so `**/*.lua` matches
+-- nothing on Windows. The separator in `package.config` is the one the filesystem uses.
+local sep = string.sub(package.config, 1, 1)
+
 local cache = {}
 
 -- A name no other session's write shares, so two of them can write the same file at once without
@@ -84,7 +88,7 @@ local function hashedVersion()
 		local dir = found and found:match("^(.*)/[^/]+$")
 		if dir and fs.isdir(dir) then
 			located += 1
-			for path in fs.scan(dir, "**/*.lua", { absolute = true, followSymlinks = false, ignore = function() return false end }) do
+			for path in fs.scan(dir, "**" .. sep .. "*.lua", { absolute = true, followSymlinks = false, ignore = function() return false end }) do
 				addFile(path)
 			end
 		end
@@ -324,13 +328,13 @@ function cache.entries()
 	local found = {}
 	if not cache.enabled() then return found end
 	for _, dir in ipairs(versionDirectories()) do
-		for path in fs.scan(dir.path, "**/*.entry", {
+		for path in fs.scan(dir.path, "**" .. sep .. "*.entry", {
 			absolute = true, followSymlinks = false, ignore = function() return false end,
 		}) do
 			local held = fs.stat(path)
 			if held then
 				found[#found + 1] = {
-					path = path,
+					path = (path:gsub("\\", "/")),
 					size = tonumber(held.size) or 0,
 					mtime = tonumber(held.modifyTime) or 0,
 					version = dir.name,
@@ -387,7 +391,7 @@ function cache.sweep(maxBytes)
 	local bytes, oldRemoved, versions = 0, 0, 0
 	for _, dir in ipairs(versionDirectories()) do
 		if dir.name ~= current then
-			for path in fs.scan(dir.path, "**/*.entry", {
+			for path in fs.scan(dir.path, "**" .. sep .. "*.entry", {
 				absolute = true, followSymlinks = false, ignore = function() return false end,
 			}) do
 				oldRemoved += 1
@@ -396,7 +400,7 @@ function cache.sweep(maxBytes)
 			fs.rmdir(dir.path)
 			versions += 1
 		else
-			for path in fs.scan(dir.path, "**/*.entry", {
+			for path in fs.scan(dir.path, "**" .. sep .. "*.entry", {
 				absolute = true, followSymlinks = false, ignore = function() return false end,
 			}) do
 				local held = fs.stat(path)
@@ -409,7 +413,7 @@ function cache.sweep(maxBytes)
 					}
 				end
 			end
-			oldRemoved += removeAbandonedFiles(dir.path, "**/*.tmp.*")
+			oldRemoved += removeAbandonedFiles(dir.path, "**" .. sep .. "*.tmp.*")
 		end
 	end
 	for _, entry in ipairs(found) do bytes = bytes + entry.size + BLOCK_BYTES end
@@ -433,7 +437,7 @@ function cache.sweep(maxBytes)
 	-- A build's shard records live beside the entries, not inside a version directory: one whose
 	-- process died is not read again and would otherwise stay for the life of the workspace.
 	local records = cache.root() .. "/index-records"
-	if fs.isdir(records) then oldRemoved += removeAbandonedFiles(records, "**/*") end
+	if fs.isdir(records) then oldRemoved += removeAbandonedFiles(records, "**" .. sep .. "*") end
 	lastSweepAt, lastSweepRoot = os.time(), cache.root()
 	return {
 		entries = before,

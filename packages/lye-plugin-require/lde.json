@@ -10,10 +10,13 @@
 		"fs": {
 			"version": "^0.3.0"
 		},
-		"lye-json": {
-			"path": "../lye-json"
-		}
-	},
+    "lye-json": {
+      "path": "../lye-json"
+    },
+    "lye-resolve": {
+      "path": "../lye-resolve"
+    }
+  },
 	"devDependencies": {
 		"lde-test": {
 			"path": "../../../lde/packages/lde-test"

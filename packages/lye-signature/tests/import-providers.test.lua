@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local types = require("lye-types")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
@@ -10,8 +11,8 @@ local util = require("tests.util")
 ---@return string
 local function fixtureRoot(name)
 	local root = util.SCRATCH .. "/" .. name
-	os.execute("rm -rf '" .. root .. "'")
-	os.execute("mkdir -p '" .. root .. "/fixture'")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/fixture")
 	util.write(root .. "/lde.json", "{}\n")
 	return root
 end

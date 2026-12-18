@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
 local sigPersist = require("lye-signature.persist")
@@ -7,8 +8,8 @@ local sigFields = require("lye-signature.fields")
 local util = require("tests.util")
 local query = require("lye-signature.query")
 local root = util.SCRATCH .. "/query-protect"
-os.execute("rm -rf '" .. root .. "'")
-os.execute("mkdir -p '" .. root .. "/fixture'")
+fs.rmdir(root)
+fs.mkdirAll(root .. "/fixture")
 util.write(root .. "/lde.json", "{}\n")
 util.write(root .. "/fixture/base.lua", [[
 ---@class Fixture.Store

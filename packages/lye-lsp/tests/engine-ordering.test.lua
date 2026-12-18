@@ -2,12 +2,13 @@ require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local json = require("lye-json")
 local fs = require("fs")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local INPUT = SCRATCH .. "/engine-ordering-input.bin"
 local CACHE = SCRATCH .. "/engine-ordering-cache"
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
+local runProcess = require("lye-lexer.testing.process")
 local URI = "file:///f.lua"
 fs.rmdir(CACHE)
 local BEFORE = table.concat({ "local m = require(\"math\")\n", "local x = m.floor(1)\n", "return x\n" }, "")
@@ -64,13 +65,11 @@ local function session(text, change)
 	for _, step in ipairs(steps) do handle:write(frame(step)) end
 	handle:write(frame({ jsonrpc = "2.0", method = "exit" }))
 	handle:close()
-	local pipe = assert(
-		io.popen(
-			string.format("cat %q | LYE_CACHE_DIR=%q LYE_WORKER_DELAY_MS=80 lde run %q 2>/dev/null", INPUT, CACHE, FIXTURE)
-		)
-	)
-	local output = pipe:read("*a")
-	pipe:close()
+	local output = runProcess({
+		script = FIXTURE,
+		input = INPUT,
+		env = { "LYE_CACHE_DIR=" .. CACHE, "LYE_WORKER_DELAY_MS=80" }
+	})
 	---@type table<string, unknown>
 	local byId = {}
 	local at = 1

@@ -11,6 +11,7 @@
 		"rapidhash": { "git": "https://github.com/lde-org/rapidhash.git" }
 	},
 	"devDependencies": {
-		"lde-test": { "path": "../../../lde/packages/lde-test" }
+		"lde-test": { "path": "../../../lde/packages/lde-test" },
+		"fs": { "version": "^0.3.0" }
 	}
 }

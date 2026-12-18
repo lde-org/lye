@@ -25,6 +25,8 @@ local sigPrelude = require("lye-signature.prelude")
 local sigFfi = require("lye-signature.ffi")
 local sigModule = require("lye-signature.module")
 local resolve = require("lye-resolve")
+local Uri = require("lye-resolve.uri")
+local env = require("env")
 local types = require("lye-types")
 local typesAccess = require("lye-types.access")
 local lower = require("lye-lower")
@@ -550,13 +552,6 @@ local function compactStore()
 	return true
 end
 
----@param uri string
----@return string
-local function pathOf(uri)
-	if uri:sub(1, 7) == "file://" then return uri:sub(8) end
-	return uri
-end
-
 ---@param options lye.engine.Options
 ---@return lye.check.Options
 local function checkOptions(options)
@@ -594,8 +589,11 @@ local constructor = {}
 ---@return lye.engine.Workspace
 function workspace.new(opts)
 	opts = opts or {}
-	local root = opts.root or os.getenv("PWD") or "/"
-	if root:sub(1, 1) ~= "/" then root = "/" .. root end
+	-- The working directory is the OS's spelling, and a relative root is read from it; lye's own
+	-- spelling is the one `Uri.toPath` writes.
+	local cwd = Uri.toPath(env.cwd() or "/")
+	local root = Uri.toPath(opts.root or cwd)
+	if not Uri.isAbsolute(root) then root = (cwd == "/" and "" or cwd) .. "/" .. root end
 	local config = resolve.config(root)
 	config.modules = opts.modules
 	config.platformTarget = opts.target or { os = "Linux", arch = "x64" }
@@ -739,7 +737,7 @@ end
 ---@param text string
 ---@return lye.engine.File
 local function buildFile(self, uri, text)
-	local path = pathOf(uri)
+	local path = Uri.toPath(uri)
 	-- A `.d.lua` file writes its types inline, where a caller reads them; the parser only knows
 	-- that from the flag or from a `---@meta` marker, and the name is what the editor opened.
 	local definition = path ~= nil and path:match("%.d%.lua$") ~= nil
@@ -4636,7 +4634,7 @@ end
 ---@param deferChecks boolean? leave the bodies for the step cursor and queries
 ---@return lye.engine.Result
 function Workspace:open(uri, text, deferChecks)
-	local path = pathOf(uri)
+	local path = Uri.toPath(uri)
 	-- `.lye/defs` files are generated cache, not workspace source. Opening one must not register
 	-- classes or globals that change every other file's diagnostics; the on-disk definitions are
 	-- loaded by the definitions layer, not by an editor buffer.

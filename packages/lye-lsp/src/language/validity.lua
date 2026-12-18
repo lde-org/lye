@@ -9,6 +9,7 @@
 ]]
 
 local position = require("lye-framework.position")
+local Uri = require("lye-resolve.uri")
 
 local validity = {}
 
@@ -123,7 +124,7 @@ local function inspect(value, options, issues, depth, uri, seen)
 	elseif options.textOf ~= nil then
 		text, index = options.textOf(uri)
 		if text == nil then
-			add(issues, string.format("%s: uri names a file that cannot be read: %s", uri, uri:gsub("^file://", "")))
+			add(issues, string.format("%s: uri names a file that cannot be read: %s", uri, Uri.toPath(uri)))
 		end
 	end
 	if type(record.line) == "number" and type(record.character) == "number" then

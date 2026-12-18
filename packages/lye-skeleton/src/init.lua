@@ -1279,7 +1279,21 @@ local function buildFunctions()
 				for at = 1, count do
 					local fieldRecord = state.fields[state.ids[state.sliceHeads[slice] + at - 1]]
 					if fieldRecord and fieldRecord.value == record.node then
-						first, last = annotationText.blockAbove(blocks, list, source, fieldRecord.nameStart)
+						local fieldStart = fieldRecord.nameStart
+						if fieldStart == 0 then
+							-- `["covers:find"] = function(...)`: a key that is not a Lua name has no name
+							-- span; the block above it sits on the `[` its map entry is anchored to.
+							for entry = 1, state.tree:mapCount(parent) do
+								if state.tree:mapValue(parent, entry) == record.node then
+									local anchor = state.tree:mapAnchor(parent, entry)
+									if anchor then fieldStart = state.tokens.arena[anchor].start end
+									break
+								end
+							end
+						end
+						if fieldStart ~= 0 then
+							first, last = annotationText.blockAbove(blocks, list, source, fieldStart)
+						end
 						break
 					end
 				end

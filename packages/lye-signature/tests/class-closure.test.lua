@@ -12,7 +12,7 @@ os.remove(root)
 fs.mkdirAll(root .. "/vendor/a/winit")
 fs.mkdirAll(root .. "/vendor/b/winit")
 fs.mkdirAll(root .. "/vendor/c/winit")
-test.afterAll(function() os.execute("rm -rf " .. root) end)
+test.afterAll(function() fs.rmdir(root) end)
 ---@param path string
 ---@param text string
 local function write(path, text)

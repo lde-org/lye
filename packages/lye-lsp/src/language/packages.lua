@@ -6,6 +6,7 @@ local fs = require("fs")
 local framework = require("lye-framework")
 local position = require("lye-framework.position")
 local json = require("lye-json")
+local Uri = require("lye-resolve.uri")
 local cache = require("lye-lsp.cache")
 local config = require("lye-lsp.config")
 local features = require("lye-lsp.features")
@@ -137,7 +138,7 @@ end
 function packages.packageRoot(server, uri)
 	local root = server.server.rootPath
 	if not uri or not root then return nil end
-	local path = uri:gsub("^file://", "")
+	local path = Uri.toPath(uri)
 	local at = path:match("^(.*)/[^/]+$")
 	while at and #at >= #root do
 		if server.packageRoots then
@@ -165,7 +166,7 @@ end
 ---@return boolean
 function packages.isInactiveFile(server, uri)
 	if not uri then return false end
-	local path = uri:gsub("^file://", "")
+	local path = Uri.toPath(uri)
 	local workspaceRoot = server.server:rootFor(uri) or server.server.rootPath
 	return features.isInactiveFile(path, workspaceRoot)
 end
@@ -212,7 +213,7 @@ function packages.pluginConfig(server, uri)
 			if type(entry) == "string" and entry ~= "" then
 				-- A relative path is read from the file that wrote it, and a name is left as it is
 				-- for the package's own resolution.
-				local named = entry:sub(1, 1) ~= "!" and entry:sub(1, 1) ~= "/"
+				local named = entry:sub(1, 1) ~= "!" and not Uri.isAbsolute(entry)
 				and (entry:sub(1, 1) == "." or entry:sub(-4) == ".lua")
 				out[#out + 1] = named and (dir .. "/" .. entry:gsub("^%./", "")) or entry
 			end

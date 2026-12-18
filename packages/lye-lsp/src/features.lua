@@ -13,6 +13,7 @@
 local fs = require("fs")
 local json = require("lye-json")
 local config = require("lye-lsp.config")
+local Uri = require("lye-resolve.uri")
 
 local features = {}
 
@@ -305,7 +306,7 @@ end
 ---@return string? modulePath
 local function moduleLocation(path)
 	local absolute = path
-	if absolute:sub(1, 1) ~= "/" then
+	if not Uri.isAbsolute(absolute) then
 		local cwd = require("env").cwd()
 		if cwd then absolute = cwd .. "/" .. absolute:gsub("^%./", "") end
 	end

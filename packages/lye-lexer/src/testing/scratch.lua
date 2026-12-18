@@ -17,7 +17,12 @@ local test = require("lde-test")
 ---@param packageDir string the package whose tests write here, so two checkouts never share files
 ---@return string
 return function(packageDir)
-	local base = (os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
+	-- Windows names its temp dir in `TEMP`/`TMP`; lye spells it with `/` and a lowercase drive.
+	local base = jit.os == "Windows"
+			and assert(os.getenv("TEMP") or os.getenv("TMP")):gsub("\\", "/"):gsub("^%a:", string.lower)
+		or os.getenv("TMPDIR")
+		or "/tmp"
+	base = base:gsub("/+$", "")
 	local temporary = os.tmpname()
 	os.remove(temporary)
 	local token = temporary:gsub("\\", "/"):match("([^/]+)$") or tostring(os.time())

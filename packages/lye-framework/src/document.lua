@@ -1,6 +1,7 @@
 
 
 local position = require("lye-framework.position")
+local Uri = require("lye-resolve.uri")
 
 ---@class lye.framework.Position
 ---@field line integer zero-based, as the protocol counts lines
@@ -104,12 +105,13 @@ end
 
 ---@class lye.framework.DocumentStore
 ---@field byUri table<string, lye.framework.Document>
+---@field byPath table<string, lye.framework.Document> keyed by `Uri.pathKey`, not by the URI string
 local DocumentStore = {}
 DocumentStore.__index = DocumentStore
 
 ---@return lye.framework.DocumentStore
 function DocumentStore.new()
-	return setmetatable({ byUri = {} }, DocumentStore)
+	return setmetatable({ byUri = {}, byPath = {} }, DocumentStore)
 end
 
 ---@param self lye.framework.DocumentStore
@@ -120,6 +122,7 @@ end
 function DocumentStore:open(uri, text, version)
 	local document = Document.new(uri, text, version)
 	self.byUri[uri] = document
+	self.byPath[Uri.pathKey(uri)] = document
 	return document
 end
 
@@ -130,10 +133,25 @@ function DocumentStore:get(uri)
 	return self.byUri[uri]
 end
 
+--- The URI to publish or point at for a path: the one the client opened it with, when it is open,
+--- and otherwise the form `Uri.fromPath` builds. A client keys a document by the string it sent,
+--- and need not escape a path the way `Uri.fromPath` does; a publication under another spelling
+--- is a second document to it.
+---@param self lye.framework.DocumentStore
+---@param path string a path or a URI
+---@return string
+function DocumentStore:uriFor(path)
+	local document = self.byPath[Uri.pathKey(path)]
+	if document then return document.uri end
+	return Uri.fromPath(path)
+end
+
 ---@param self lye.framework.DocumentStore
 ---@param uri string
 ---@return nil
 function DocumentStore:close(uri)
+	local document = self.byUri[uri]
+	if document then self.byPath[Uri.pathKey(document.uri)] = nil end
 	self.byUri[uri] = nil
 end
 

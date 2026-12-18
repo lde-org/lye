@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local types = require("lye-types")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
@@ -8,7 +9,7 @@ local sigQuery = require("lye-signature.query")
 local util = require("tests.util")
 test.it("turns a removed dependency into an unresolved module", function()
 	local root = util.SCRATCH .. "/incremental-remove"
-	os.execute("mkdir -p " .. root)
+	fs.mkdirAll(root)
 	local source = "return { value = 1 }\n"
 	util.write(root .. "/b.lua", source)
 	local ws = util.workspace(nil, root)

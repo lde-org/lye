@@ -220,11 +220,19 @@ function plugin.spec(hooks, name, report)
 	return protect(hooks, name, nil, report)
 end
 
+--- Whether a path starts at the root: POSIX writes `/opt/x.lua`, Windows writes `C:/x.lua`. This
+--- package resolves nothing on disk, so it reads the drive itself rather than depend on
+--- `lye-resolve` for one pattern.
+---@param path string
+local function isAbsolute(path)
+	return path:sub(1, 1) == "/" or path:match("^[A-Za-z]:[/\\]") ~= nil
+end
+
 --- Whether an entry names a file rather than a plugin: a path is written as one — `./tools/x.lua`,
---- `/opt/x.lua` — and anything else is a name, resolved the way a `require` is.
+--- `/opt/x.lua`, `C:/x.lua` — and anything else is a name, resolved the way a `require` is.
 ---@param entry string
 local function isPath(entry)
-	return entry:sub(1, 1) == "." or entry:sub(1, 1) == "/" or entry:sub(-4) == ".lua"
+	return entry:sub(1, 1) == "." or isAbsolute(entry) or entry:sub(-4) == ".lua"
 end
 
 --- The plugins a workspace asked for, in the order it listed them:
@@ -280,7 +288,7 @@ function plugin.load(entries, root, resolve, report)
 		end
 		if isPath(entry) then
 			local path = entry
-			if path:sub(1, 1) ~= "/" then path = (root or ".") .. "/" .. path:gsub("^%./", "") end
+			if not isAbsolute(path) then path = (root or ".") .. "/" .. path:gsub("^%./", "") end
 			add(entry:match("([^/]+)%.lua$") or path, path)
 			return
 		end

@@ -14,6 +14,11 @@ local context = require("lye-signature.context")
 local selfTypes = require("lye-signature.self_type")
 local resolve = require("lye-resolve")
 local fmt = require("lye-types.format")
+local Uri = require("lye-resolve.uri")
+
+-- `fs` matches a glob against a path spelled with the platform's separator and leaves the
+-- separator in the pattern as written, so `**/*.lua` matches nothing on Windows.
+local LUA_GLOB = "**" .. string.sub(package.config, 1, 1) .. "*.lua"
 local soft = require("lye-signature.soft")
 
 local signatureState = require("lye-signature.state")
@@ -488,7 +493,7 @@ function fields.classSetById(ws, nameId, name)
 		-- module through several `target/` trees collapse to one representative.
 		for pathIndex = 1, #index do
 			local path = index[pathIndex]
-			if path:sub(1, 1) ~= "/" then
+			if not Uri.isAbsolute(path) then
 				path = (ws.config.root == "/" and "/" or ws.config.root .. "/") .. path
 			end
 			path = resolve.canonical(path, ws.config)
@@ -1313,7 +1318,8 @@ end
 local function processDiscoveredFile(ws, state, rawPath)
 	local fs = require("fs")
 	local resolver = require("lye-resolve")
-	local path = resolver.canonical(rawPath, ws.config)
+	-- The walk yields the platform's separator; every path lye keys a file by is written with `/`.
+	local path = resolver.canonical((rawPath:gsub("\\", "/")), ws.config)
 	-- A copy of the workspace's own package is a build artifact of its source. Index the source
 	-- under its own path, so a class set never pulls the stale copy into the workspace.
 	local source = resolver.sourceOfCopy(ws.config, path)
@@ -1426,7 +1432,7 @@ function fields.discoverTypeNames(ws)
 				-- project may still expose its package link table as direct `target/*.lua` files
 				-- (and `target/<package>/*.lua`), so index that declared layer and never descend
 				-- into the generated trees below it.
-				for path in fs.scan(root, "**/*.lua", {
+				for path in fs.scan(root, LUA_GLOB, {
 					absolute = true, followSymlinks = false, ignore = skipDirectory,
 				}) do
 					processDiscoveredFile(ws, state, path)
@@ -1462,13 +1468,13 @@ function fields.discoverTypeNames(ws)
 										-- platform may return the entries from either spellling.
 										local real = require("lye-resolve").canonical(path, ws.config)
 										if real ~= path then
-											for childPath in fs.scan(real, "**/*.lua", {
+											for childPath in fs.scan(real, LUA_GLOB, {
 												absolute = true, followSymlinks = false, ignore = skipDirectory,
 											}) do
 												processDiscoveredFile(ws, state, childPath)
 											end
 										end
-										for childPath in fs.scan(path, "**/*.lua", {
+										for childPath in fs.scan(path, LUA_GLOB, {
 											absolute = true, followSymlinks = false, ignore = skipDirectory,
 										}) do
 											processDiscoveredFile(ws, state, childPath)
@@ -1483,7 +1489,7 @@ function fields.discoverTypeNames(ws)
 										-- generated tree (`target/nested/...`) is not a package.
 										local ownerFile = root .. "/lye.json"
 										if resolver.module(ws.config, name, ownerFile) ~= nil then
-											for childPath in fs.scan(path, "**/*.lua", {
+											for childPath in fs.scan(path, LUA_GLOB, {
 												absolute = true, followSymlinks = false, ignore = skipDirectory,
 											}) do
 												processDiscoveredFile(ws, state, childPath)
@@ -1528,7 +1534,7 @@ function fields.discoverTypeNames(ws)
 				end
 				local source = root .. "/src"
 				if fs.isdir(source) then
-					for path in fs.scan(source, "**/*.lua", {
+					for path in fs.scan(source, LUA_GLOB, {
 						absolute = true, followSymlinks = false, ignore = skipDirectory,
 					}) do
 						processDiscoveredFile(ws, state, path)

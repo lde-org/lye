@@ -5,7 +5,7 @@ local check = require("lye-lsp.check")
 local report = require("lye-lsp.report")
 local env = require("env")
 local fs = require("fs")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local INPUT = SCRATCH .. "/check-input.lua"
@@ -18,11 +18,14 @@ local function writeInput(source)
 	handle:write(source)
 	handle:close()
 end
-pcall(ffi.cdef, "int setenv(const char*, const char*, int); int unsetenv(const char*);")
+pcall(ffi.cdef, "int setenv(const char*, const char*, int); int unsetenv(const char*); int _putenv_s(const char*, const char*);")
+local WINDOWS = ffi.os == "Windows"
 ---@param name string
 ---@param value string?
 local function setEnv(name, value)
-	if value == nil then
+	if WINDOWS then
+		ffi.C._putenv_s(name, value or "")
+	elseif value == nil then
 		ffi.C.unsetenv(name)
 	else
 		ffi.C.setenv(name, value, 1)
@@ -88,10 +91,15 @@ test.it("resolves a module the definitions ship", function()
 end)
 test.it("resolves a feature dependency installed in the target", function()
 	local dir = SCRATCH .. "/feature-dependency"
+	-- The flag guarding the dependency must be one the host does not turn on by itself.
+	local flag = "windows"
+	for _, hostFlag in ipairs(require("lye-lsp.features").platformFlags(jit.os)) do
+		if hostFlag == "windows" then flag = "linux" end
+	end
 	writeTree(dir, {
 		["lde.json"] = table.concat({
 			'{"name":"pkg","features":{',
-			'"windows":["winapi"],',
+			'"' .. flag .. '":["winapi"],',
 			'"unix":["pkg.raw.posix"],',
 			'"windows2":["pkg.raw.windows"]}}\n'
 		}),
@@ -120,9 +128,9 @@ test.it("resolves a feature dependency installed in the target", function()
 		end
 	end
 	test.equal(isDisabled, false, "the disabled feature is reported: " .. table.concat(disabledMessages, "\n"))
-	test.truthy(table.concat(disabledMessages, "\n"):find("requires feature `windows`", 1, true), "the flag that opens the dependency is named: " .. table.concat(disabledMessages, "\n"))
+	test.truthy(table.concat(disabledMessages, "\n"):find("requires feature `" .. flag .. "`", 1, true), "the flag that opens the dependency is named: " .. table.concat(disabledMessages, "\n"))
 	test.equal(moduleCode, "unresolved-module", "the same module code the editor publishes")
-	fs.write(dir .. "/lye.json", '{"features":["windows"]}\n')
+	fs.write(dir .. "/lye.json", '{"features":["' .. flag .. '"]}\n')
 	local isEnabled, enabledMessages = findings(dir .. "/src/use.lua")
 	test.equal(isEnabled, true, enabledMessages)
 end)
@@ -175,7 +183,7 @@ test.it("checks a file of a language a plugin reads, and reports it where it is 
 	for _, path in ipairs(check.discover(workspace)) do discovered[path] = true end
 	test.truthy(discovered[toy], "the walk finds the file its plugin claims: " .. table.concat(check.discover(workspace), " "))
 	local target = workspace .. "/target"
-	os.execute("mkdir -p " .. string.format("%q", target))
+	fs.mkdirAll(target)
 	local faulty = target .. "/faulty.toy"
 	local handle = assert(io.open(faulty, "wb"))
 	handle:write("let holding: number = \"not a number\"\nlet plain: number = 1\n")
@@ -232,6 +240,30 @@ test.it("reads a package's linked class whatever another package declares", func
 	local alone = check.files({ root .. "/user/src/use.lua" })
 	test.equal(alone, true, "the linked class answers when the file is checked alone")
 end)
+test.it("names the classes of a package a project's search paths point into", function()
+	-- A plugin runs inside the program it extends without depending on it: its `lye.json` points
+	-- `requirePaths` into the program's `target/`, and the program's classes are its types too.
+	-- The control's text differs so no answer is shared between the two packages.
+	local root = SCRATCH .. "/pointed"
+	local use = "---@param api HostApi\nlocal function f(api)\n\treturn api.count + %d\nend\n\nreturn f\n"
+	writeTree(root, {
+		["host/lde.json"] = '{ "name": "host", "version": "0.1.0" }\n',
+		["host/target/host/api.lua"] = "---@class HostApi\n---@field count integer\n"
+			.. "---@class Shared\n---@field theirs integer\nreturn {}\n",
+		["plugin/lde.json"] = '{ "name": "plugin", "version": "0.1.0" }\n',
+		["plugin/lye.json"] = '{ "requirePaths": ["../host/target/?.lua"] }\n',
+		["plugin/src/use.lua"] = use:format(1),
+		["plugin/src/own.lua"] = "---@class Shared\n---@field mine boolean\nlocal Shared = {}\n"
+			.. "---@param s Shared\nlocal function g(s) return s.mine end\nreturn g\n",
+		["alone/lde.json"] = '{ "name": "alone", "version": "0.1.0" }\n',
+		["alone/src/use.lua"] = use:format(2),
+	})
+	local output = cli({ "check", root .. "/plugin", root .. "/alone", "--cold", "--no-color" })
+	test.falsy(output:find("plugin/src/use.lua", 1, true), "the host's class is named:\n" .. output)
+	test.falsy(output:find("plugin/src/own.lua", 1, true), "the plugin's own class wins:\n" .. output)
+	test.truthy(output:find("alone/src/use.lua:1:15: error: cannot find type `HostApi`", 1, true),
+		"a package pointing nowhere does not see it:\n" .. output)
+end)
 test.it("reads a project's own lye.json when checked from another directory", function()
 	local root = SCRATCH .. "/policy-foreign"
 	fs.rmdir(root)
@@ -271,9 +303,17 @@ test.it("reports a missing check path as an error and does not count it as check
 	local missing = SCRATCH .. "/cli-missing-file.lua"
 	os.remove(missing)
 	local out = cli({ "check", missing })
-	test.includes(out, "error: cannot read `" .. missing .. "`: no such file", out)
+	local expected = (missing:gsub("^(%a):", function(drive) return drive:lower() .. ":" end))
+	test.includes(out, "error: cannot read `" .. expected .. "`: no such file", out)
 	test.includes(out, "lye: 0 files checked, 1 error", out)
 	test.truthy(not out:find("1 file checked", 1, true), "the unreadable path is not counted: " .. out)
+end)
+test.it("reports a path under a directory that does not exist as missing", function()
+	local missing = SCRATCH .. "/cli-missing-dir/x.lua"
+	local out = cli({ "check", missing })
+	local expected = (missing:gsub("^(%a):", function(drive) return drive:lower() .. ":" end))
+	test.includes(out, "error: cannot read `" .. expected .. "`: no such file", out)
+	test.includes(out, "lye: 0 files checked, 1 error", out)
 end)
 test.it("colours diagnostics, summary, help and unknown commands when colour is forced", function()
 	writeInput("local x = 1\nlocal = 2\n")

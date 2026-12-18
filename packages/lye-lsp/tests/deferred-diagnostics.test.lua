@@ -4,11 +4,12 @@ local fs = require("fs")
 local framework = require("lye-framework")
 local rpc = require("lye-rpc")
 local language = require("lye-lsp.language")
+local Uri = require("lye-resolve.uri")
 local document = require("lye-lsp.language.document")
 local views = require("lye-lsp.language.views")
 local engineSelect = require("lye-engine")
 local cache = require("lye-lsp.cache")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local ROOT = SCRATCH .. "/deferred"
@@ -42,7 +43,9 @@ fs.mkdirAll(ROOT)
 write(ROOT .. "/lye.json", "{}\n")
 cache.setRoot(SCRATCH .. "/deferred-cache")
 cache.setEnabled(false)
-local function session()
+---@param roots string[]? the folders the editor opened, the first being the session's root
+local function session(roots)
+	roots = roots or { ROOT }
 	local connection = rpc.Connection.new()
 	connection.respond = function() end
 	connection.respondError = function() end
@@ -51,7 +54,7 @@ local function session()
 	connection.setIdleHandler = function() end
 	connection.setBeforeHandler = function() end
 	local server = framework.Server.new(connection, { name = "lye", version = "test" })
-	server.rootPath, server.rootPaths, server.encoding = ROOT, { ROOT }, "utf-16"
+	server.rootPath, server.rootPaths, server.encoding = roots[1], roots, "utf-16"
 	server.clientCapabilities = {}
 	server:installDefaults()
 	return language.attachServer(server)
@@ -103,4 +106,34 @@ test.it("a same-tree deferred layout does not keep the previous findings", funct
 	for index = 1, #fresh do direct[index] = fresh[index].message end
 	table.sort(direct)
 	test.equal(after, table.concat(direct, "|"), "the deferred pull equals a non-deferred read")
+end)
+test.it("an open plugin document names the classes of the package its search paths point into", function()
+	-- A plugin runs inside the program it extends without depending on it: its `lye.json` points
+	-- `requirePaths` into the program's `target/`, and the editor reads its file against them.
+	local root = SCRATCH .. "/pointed-session"
+	fs.rmdir(root)
+	local use = "---@param api HostApi\nlocal function f(api)\n\treturn api.count + %d\nend\n\nreturn f\n"
+	local files = {
+		["host/lde.json"] = '{ "name": "host", "version": "0.1.0" }\n',
+		["host/target/host/api.lua"] = "---@class HostApi\n---@field count integer\nreturn {}\n",
+		["plugin/lde.json"] = '{ "name": "plugin", "version": "0.1.0" }\n',
+		["plugin/lye.json"] = '{ "requirePaths": ["../host/target/?.lua"] }\n',
+		["plugin/src/use.lua"] = use:format(1),
+		["alone/lde.json"] = '{ "name": "alone", "version": "0.1.0" }\n',
+		["alone/src/use.lua"] = use:format(2),
+	}
+	for path, text in pairs(files) do
+		---@cast path string
+		fs.mkdirAll(root .. "/" .. assert(path:match("^(.*)/[^/]+$")))
+		write(root .. "/" .. path, text)
+	end
+	local pluginUri, aloneUri = Uri.fromPath(root .. "/plugin/src/use.lua"), Uri.fromPath(root .. "/alone/src/use.lua")
+	local lye = session({ root .. "/plugin", root .. "/alone" })
+	open(lye, pluginUri, use:format(1))
+	open(lye, aloneUri, use:format(2))
+	drain(lye)
+	local plugin = pull(lye, pluginUri)
+	test.falsy(plugin:find("HostApi", 1, true), "the host's class is named: " .. plugin)
+	local alone = pull(lye, aloneUri)
+	test.includes(alone, "cannot find type `HostApi`", "a package pointing nowhere does not see it: " .. alone)
 end)

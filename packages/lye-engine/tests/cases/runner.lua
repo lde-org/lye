@@ -5,7 +5,7 @@ local lyeTypes = require("lye-types")
 local AST_KIND, AST_FLAG = ast.KIND, ast.FLAG
 
 local M = {}
-local RUNNER_DIR = tostring(assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$")))
+local RUNNER_DIR = tostring(assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$")))
 local TESTS_DIR = tostring(assert(RUNNER_DIR:match("^(.*)/cases$")))
 local PACKAGE_DIR = tostring(assert(TESTS_DIR:match("^(.*)/tests$")))
 local CASES_DIR = RUNNER_DIR
@@ -802,6 +802,9 @@ local function workspaceOptions(case, root)
 		prelude = SHARED_PRELUDE,
 		strict = case.options.strict == true,
 		severities = case.options.severities,
+		-- A case reads `jit.os`/`jit.arch` against one platform, not the host's, so its expected
+		-- folds and diagnostics hold wherever the suite runs. Linux/x64 is the checker's default.
+		target = { os = "Linux", arch = "x64" },
 		deferContextClosure = false,
 		deferClosures = false,
 	}

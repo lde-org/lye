@@ -1,7 +1,7 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local engine = require("lye-engine")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("lye-lexer.testing.scratch")(PACKAGE_DIR)
 test.it("serves the editor path through the engine", function()

@@ -28,12 +28,49 @@ local PROT_READ_WRITE = 3
 local PROT_NONE = 0
 local MAP_PRIVATE_ANONYMOUS = 0x22
 
-local ok = pcall(ffi.cdef, [[
+-- Map a read-write region, turn one page of it into a no-access guard, give it back.
+---@type fun(length: integer): ffi.ptr<unknown>
+local mapRegion
+---@type fun(at: ffi.ptr<unknown>): boolean
+local protectNone
+---@type fun(region: ffi.ptr<unknown>, length: integer): nil
+local unmapRegion
+if ffi.os == "Windows" then
+	local declared = pcall(ffi.cdef, [[
+	void *lye_guard_VirtualAlloc(void *addr, size_t size, unsigned long type, unsigned long protect)
+		__asm__("VirtualAlloc");
+	int lye_guard_VirtualProtect(void *addr, size_t size, unsigned long protect, unsigned long *old)
+		__asm__("VirtualProtect");
+	int lye_guard_VirtualFree(void *addr, size_t size, unsigned long type) __asm__("VirtualFree");
+]])
+	assert(declared, "guarded-ffi: VirtualAlloc/VirtualProtect are already declared with another signature")
+	local MEM_COMMIT_RESERVE = 0x3000
+	local MEM_RELEASE = 0x8000
+	local PAGE_READWRITE = 0x04
+	local PAGE_NOACCESS = 0x01
+	local old = ffi.new("unsigned long[1]")
+	mapRegion = function(length)
+		local region = ffi.C.lye_guard_VirtualAlloc(nil, length, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+		if region == nil then error("guarded-ffi: VirtualAlloc failed") end
+		return region
+	end
+	protectNone = function(at) return ffi.C.lye_guard_VirtualProtect(at, PAGE, PAGE_NOACCESS, old) ~= 0 end
+	unmapRegion = function(region) ffi.C.lye_guard_VirtualFree(region, 0, MEM_RELEASE) end
+else
+	local declared = pcall(ffi.cdef, [[
 	void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
 	int mprotect(void *addr, size_t len, int prot);
 	int munmap(void *addr, size_t length);
 ]])
-assert(ok, "guarded-ffi: mmap/mprotect are already declared with another signature")
+	assert(declared, "guarded-ffi: mmap/mprotect are already declared with another signature")
+	mapRegion = function(length)
+		local region = ffi.C.mmap(nil, length, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)
+		if region == ffi.cast("void*", -1) then error("guarded-ffi: mmap failed") end
+		return region
+	end
+	protectNone = function(at) return ffi.C.mprotect(at, PAGE, PROT_NONE) == 0 end
+	unmapRegion = function(region, length) ffi.C.munmap(region, length) end
+end
 
 local original = ffi.new
 local installed = false
@@ -81,11 +118,10 @@ local function guarded(typeName, count)
 	if not sized or elementSize <= 0 then return nil end
 	local bytes = count * elementSize
 	local dataPages = math.ceil((bytes + 64) / PAGE)
-	local region = ffi.C.mmap(nil, (dataPages + 1) * PAGE, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)
-	if region == ffi.cast("void*", -1) then error("guarded-ffi: mmap failed") end
+	local region = mapRegion((dataPages + 1) * PAGE)
 	regions[#regions + 1] = { region = region, length = (dataPages + 1) * PAGE }
 	local guardAt = ffi.cast("uint8_t*", region) + dataPages * PAGE
-	if ffi.C.mprotect(guardAt, PAGE, PROT_NONE) ~= 0 then error("guarded-ffi: mprotect failed") end
+	if not protectNone(guardAt) then error("guarded-ffi: mprotect failed") end
 	local start = ffi.cast("uintptr_t", guardAt) - bytes
 	start = start - (start % 16)
 	-- The alignment gap between the array's end and its guard page is readable; poison it so an
@@ -149,7 +185,7 @@ end
 function guard.release()
 	for index = #regions, 1, -1 do
 		local held = regions[index]
-		ffi.C.munmap(held.region, held.length)
+		unmapRegion(held.region, held.length)
 		regions[index] = nil
 	end
 end

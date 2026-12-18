@@ -2,7 +2,7 @@ require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local fs = require("fs")
 local autosync = require("lye-lsp.autosync")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local SCRATCH = require("tests.scratch")(assert(TESTS_DIR:match("^(.*)/tests$")))
 local ROOT = SCRATCH .. "/autosync-deps"
 ---@param path string
@@ -13,10 +13,23 @@ local function write(path, text)
 	handle:write(text)
 	handle:close()
 end
+-- `fs` has no modification-time setter, so the C runtime's is called: `utime` on POSIX, its
+-- 64-bit-time spelling `_utime64` on Windows, where `touch` does not exist.
+local ffi = require("ffi")
+ffi.cdef([[
+	struct lye_test_utimbuf { int64_t actime; int64_t modtime; };
+	int lye_test_utime(const char *path, const struct lye_test_utimbuf *times) __asm__("utime");
+	int lye_test_utime64(const char *path, const struct lye_test_utimbuf *times) __asm__("_utime64");
+]])
 ---@param path string
----@param stamp string
+---@param stamp string `YYYYMMDDhhmm`, local time, as `touch -t` takes it
 local function touch(path, stamp)
-	os.execute("touch -t " .. stamp .. " " .. string.format("%q", path))
+	local time = os.time({
+		year = stamp:sub(1, 4), month = stamp:sub(5, 6), day = stamp:sub(7, 8), hour = stamp:sub(9, 10), min = stamp:sub(11, 12)
+	})
+	local times = ffi.new("struct lye_test_utimbuf", time, time)
+	local result = jit.os == "Windows" and ffi.C.lye_test_utime64(path, times) or ffi.C.lye_test_utime(path, times)
+	assert(result == 0, "could not set the modification time of " .. path)
 end
 test.afterAll(function() fs.rmdir(ROOT) end)
 test.it("checks declared dependencies against the installed receipt", function()

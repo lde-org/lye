@@ -7,10 +7,11 @@ local language = require("lye-lsp.language")
 local document = require("lye-lsp.language.document")
 local cache = require("lye-lsp.cache")
 local timing = require("lye-lsp.trace")
-local ffi = require("ffi")
+local threading = require("threading")
 local json = require("lye-json")
 local position = require("lye-framework.position")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local Uri = require("lye-resolve.uri")
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local ROOT = SCRATCH .. "/engine-workspace"
@@ -35,7 +36,7 @@ local SOURCE = table.concat({
 	"return Point\n"
 }, "")
 local PATH = ROOT .. "/subject.lua"
-local URI = "file://" .. PATH
+local URI = Uri.fromPath(PATH)
 ---@param path string
 ---@param text string
 local function write(path, text)
@@ -239,7 +240,6 @@ test.it("writes an empty list from the engine as a list", function()
 	engine.notify("textDocument/didSave", { textDocument = { uri = URI } })
 	engine.close()
 end)
-ffi.cdef("int poll(void *fds, unsigned long count, int timeout);")
 test.it("answers workspace diagnostics at once and refreshes when the sweep found more", function()
 	local engine = require("lye-lsp.engine")
 	local main = mainState()
@@ -253,7 +253,7 @@ test.it("answers workspace diagnostics at once and refreshes when the sweep foun
 	end
 	engine.configure(main)
 	local brokenPath = ROOT .. "/broken.lua"
-	local brokenUri = "file://" .. brokenPath
+	local brokenUri = Uri.fromPath(brokenPath)
 	write(brokenPath, "local x = \"s\"\nlocal y = x + 1\nreturn y\n")
 	---@param previous { uri: string, value: string }[]
 	---@return { uri: string, kind: string, resultId: string, items: unknown[]? }?
@@ -267,7 +267,7 @@ test.it("answers workspace diagnostics at once and refreshes when the sweep foun
 	brokenItem({})
 	while refreshes == 0 and engine.stats().running do
 		engine.idle()
-		ffi.C.poll(nil, 0, 20)
+		threading.sleep(20)
 	end
 	test.equal(refreshes, 1, "the client is asked to pull again once the sweep is done")
 	local found = assert(brokenItem({}), "the unopened broken file is in the workspace answer")

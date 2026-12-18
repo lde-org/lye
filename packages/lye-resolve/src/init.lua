@@ -12,6 +12,7 @@ local fs = require("fs")
 local json = require("lye-json")
 local defs = require("lye-defs")
 local ffi = require("ffi")
+local Uri = require("lye-resolve.uri")
 
 local resolver = {}
 
@@ -45,12 +46,58 @@ local resolver = {}
 
 ---@alias lye.resolve.Tier "owned"|"dependency"
 
-ffi.cdef("char *realpath(const char *path, char *resolved_path);")
+ffi.cdef([[
+	char *realpath(const char *path, char *resolved_path);
+	int lye_resolve_MultiByteToWideChar(unsigned int page, unsigned long flags, const char *text, int size,
+		uint16_t *wide, int wideSize) __asm__("MultiByteToWideChar");
+	int lye_resolve_WideCharToMultiByte(unsigned int page, unsigned long flags, const uint16_t *wide, int wideSize,
+		char *text, int size, const char *fallback, int *usedFallback) __asm__("WideCharToMultiByte");
+	void *lye_resolve_CreateFileW(const uint16_t *name, unsigned long access, unsigned long share, void *security,
+		unsigned long disposition, unsigned long flags, void *template) __asm__("CreateFileW");
+	unsigned long lye_resolve_GetFinalPathNameByHandleW(void *handle, uint16_t *path, unsigned long size,
+		unsigned long flags) __asm__("GetFinalPathNameByHandleW");
+	int lye_resolve_CloseHandle(void *handle) __asm__("CloseHandle");
+]])
 
--- Indexing ffi.C for a missing symbol raises; probe it once at load. Windows has no realpath
--- here and its target/ links are junctions, so the pure path is the answer there.
-local hasRealpath = ffi.os ~= "Windows" and pcall(function() return ffi.C.realpath end)
+local isWindows = ffi.os == "Windows"
+-- Indexing ffi.C for a missing symbol raises; probe it once at load. Windows has no `realpath`;
+-- there the file is opened and the system asked for the path it reached, through every symlink
+-- and junction (`target/` links are junctions), which is the same answer.
+local hasRealpath = not isWindows and pcall(function() return ffi.C.realpath end)
 local pathBuffer = ffi.new("char[4096]")
+-- Windows' longest path, in UTF-16 units, plus its terminator.
+local WIDE_SIZE = 32768
+local wideBuffer = isWindows and ffi.new("uint16_t[?]", WIDE_SIZE) or nil
+local finalBuffer = isWindows and ffi.new("char[?]", WIDE_SIZE * 3) or nil
+local CP_UTF8 = 65001
+local SHARE_ALL = 7 -- read, write and delete: asking for a name must not lock anyone out
+local OPEN_EXISTING = 3
+local FILE_FLAG_BACKUP_SEMANTICS = 0x02000000 -- what lets a directory be opened
+
+--- The path Windows reached opening `path`, in its `\\?\` form, or nil when it cannot be opened.
+---@param path string
+---@return string?
+local function finalPathWindows(path)
+	-- A rooted path without a drive is a name lye made up (an editor buffer, a test's `/tmp/x`):
+	-- opening it would read the current drive, and give it an identity it never had.
+	if not path:match("^%a:") then return nil end
+	local wide, final = assert(wideBuffer), assert(finalBuffer)
+	local units = ffi.C.lye_resolve_MultiByteToWideChar(CP_UTF8, 0, path, #path, wide, WIDE_SIZE - 1)
+	if units <= 0 then return nil end
+	wide[units] = 0
+	local handle = ffi.C.lye_resolve_CreateFileW(wide, 0, SHARE_ALL, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nil)
+	if ffi.cast("intptr_t", handle) == -1 then return nil end
+	local length = ffi.C.lye_resolve_GetFinalPathNameByHandleW(handle, wide, WIDE_SIZE, 0)
+	ffi.C.lye_resolve_CloseHandle(handle)
+	if length == 0 or length >= WIDE_SIZE then return nil end
+	local size = ffi.C.lye_resolve_WideCharToMultiByte(CP_UTF8, 0, wide, length, final, WIDE_SIZE * 3, nil, nil)
+	if size <= 0 then return nil end
+	local resolved = ffi.string(final, size)
+	-- `\\?\C:\x` names a drive path, `\\?\UNC\host\share\x` a network one.
+	local unc = resolved:match("^\\\\%?\\UNC\\(.*)$")
+	if unc then return "//" .. unc end
+	return resolved:match("^\\\\%?\\(%a:.*)$")
+end
 
 local normalizeCache = setmetatable({}, { __mode = "k" })
 local realpathCache = {}
@@ -63,6 +110,14 @@ local function normalize(path)
 	local source = path
 	path = path:gsub("\\", "/"):gsub("/+", "/")
 	if #path > 1 then path = path:gsub("/$", "") end
+	-- A Windows drive is the root, not a segment: `c:/x` stays `c:/x`, in the lower-case spelling
+	-- `Uri.toPath` writes, where a leading `/` would name a directory no file system has.
+	local root = "/"
+	local drive = path:match("^([A-Za-z]):")
+	if drive then
+		root = drive:lower() .. ":/"
+		path = path:sub(3)
+	end
 	local parts = {}
 	for segment in path:gmatch("[^/]+") do
 		if segment == ".." then
@@ -71,7 +126,7 @@ local function normalize(path)
 			parts[#parts + 1] = segment
 		end
 	end
-	local result = "/" .. table.concat(parts, "/")
+	local result = root .. table.concat(parts, "/")
 	normalizeCache[source] = result
 	return result
 end
@@ -84,6 +139,9 @@ local function realpath(path)
 	if hasRealpath then
 		local resolved = ffi.C.realpath(path, pathBuffer)
 		if resolved ~= nil then return normalize(ffi.string(pathBuffer)) end
+	elseif isWindows then
+		local resolved = finalPathWindows(path)
+		if resolved then return normalize(resolved) end
 	end
 	return normalize(path)
 end
@@ -175,7 +233,7 @@ local function requirePathsOf(config, dir)
 	if settings and type(settings.requirePaths) == "table" then
 		for _, pattern in ipairs(settings.requirePaths) do
 			if type(pattern) == "string" and pattern ~= "" then
-				patterns[#patterns + 1] = pattern:sub(1, 1) == "/" and normalize(pattern)
+				patterns[#patterns + 1] = Uri.isAbsolute(pattern) and normalize(pattern)
 					or normalize(dir .. "/" .. pattern)
 			end
 		end
@@ -271,11 +329,14 @@ local function installedLdeTest(config)
 	local found, foundTime = nil, -1
 	local git = home .. "/git"
 	if fs.isdir(git) then
-		for path in fs.scan(git, "lde-*/packages/lde-test/src/init.lua", {
+		-- `fs` matches the glob against the platform's separator and leaves the pattern's as written.
+		for path in fs.scan(git, ("lde-*/packages/lde-test/src/init.lua"):gsub("/", string.sub(package.config, 1, 1)), {
 			absolute = true, followSymlinks = true,
 		}) do
 			local stat = fs.stat(path)
 			local time = stat and stat.modifyTime or 0
+			-- The walk yields the platform's separator; the tie-break compares the `/` spelling kept.
+			path = path:gsub("\\", "/")
 			if found == nil or time > foundTime or (time == foundTime and path < found) then
 				found, foundTime = path, time
 			end
@@ -306,11 +367,25 @@ local function loadSettings(config)
 	config.error = errorMessage
 	if not settings then return end
 	config.requirePaths = requirePathsOf(config, config.root)
+	-- A pattern under some package's `target/` (`../host/target/?.lua`) names that package: a
+	-- plugin runs inside the program it extends without depending on it, and the program's
+	-- `target/` already links everything it runs with. Its classes are the plugin's types too, so
+	-- the package is a library root. A class of the same name joins the plugin's own declaration
+	-- the way one its own `target/` links does, so nothing the plugin declares is lost.
+	-- `?.lua` and `?/init.lua` usually both point into one package, which is one root.
+	local hosts = {}
+	for _, pattern in ipairs(config.requirePaths) do
+		local host = pattern:match("^(.-)[/\\]target[/\\]%?")
+		if host and host ~= "" and host ~= config.root and not hosts[host] then
+			hosts[host] = true
+			config.libraryRoots[#config.libraryRoots + 1] = host
+		end
+	end
 	if type(settings.libraryRoots) == "table" then
 		for _, library in ipairs(settings.libraryRoots) do
 			if type(library) == "string" and library ~= "" then
 				config.libraryRoots[#config.libraryRoots + 1] =
-					library:sub(1, 1) == "/" and normalize(library)
+					Uri.isAbsolute(library) and normalize(library)
 					or normalize(config.root .. "/" .. library)
 			end
 		end
@@ -329,7 +404,7 @@ end
 ---@return lye.resolve.Config
 function resolver.config(root)
 	assert(type(root) == "string" and root ~= "", "resolve.config expects a root directory")
-	assert(root:sub(1, 1) == "/", "resolve.config expects an absolute root")
+	assert(Uri.isAbsolute(root), "resolve.config expects an absolute root")
 	root = normalize(root)
 	---@type lye.resolve.Config
 	local config = {
@@ -403,7 +478,7 @@ function resolver.classify(config, path)
 	local held = cache[path]
 	if held ~= nil then return held end
 	local absolute = path
-	if absolute:sub(1, 1) ~= "/" then
+	if not Uri.isAbsolute(absolute) then
 		absolute = (config.root == "/" and "/" or config.root .. "/") .. absolute
 	end
 	absolute = normalize(absolute)
@@ -528,10 +603,10 @@ local function resolveModule(config, name, fromFile, host)
 		assert(type(fromFile) == "string", "resolve.module expects a fromFile string")
 		-- The prelude's pseudo files are declarations without a filesystem identity.
 		if fromFile:match("^lye%-defs:") then return nil end
-		assert(fromFile:sub(1, 1) == "/", "resolve.module expects an absolute fromFile")
+		assert(Uri.isAbsolute(fromFile), "resolve.module expects an absolute fromFile")
 		fromFile = normalize(fromFile)
 	end
-	if name:sub(1, 1) == "." or name:sub(1, 1) == "/" then
+	if name:sub(1, 1) == "." or Uri.isAbsolute(name) then
 		-- v2 has no relative form; the caller reports nothing rather than "module not found".
 		return nil
 	end
@@ -736,7 +811,7 @@ end
 ---@param config lye.resolve.Config?
 ---@return string
 function resolver.canonical(path, config)
-	assert(type(path) == "string" and path:sub(1, 1) == "/", "resolve.canonical expects an absolute path")
+	assert(type(path) == "string" and Uri.isAbsolute(path), "resolve.canonical expects an absolute path")
 	if config then return canonical(config, path) end
 	return realpath(normalize(path))
 end

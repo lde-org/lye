@@ -4,6 +4,7 @@
 	"version": "0.1.0",
 	"description": "Incremental query layer and editor facade for lye",
 	"dependencies": {
+		"env": { "version": "^0.1.0" },
 		"lye-types": { "path": "../lye-types" },
 		"lye-parser": { "path": "../lye-parser" },
 		"lye-lexer": { "path": "../lye-lexer" },

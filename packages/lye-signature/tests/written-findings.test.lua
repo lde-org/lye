@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
 local sigPersist = require("lye-signature.persist")
@@ -38,7 +39,8 @@ local function names(ws, list)
 end
 test.it("reports a class parent's unknown type once, cold and warm", function()
 	local root = util.SCRATCH .. "/written-findings"
-	os.execute("rm -rf " .. root .. " && mkdir -p " .. root .. "/cache")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/cache")
 	local aPath, bPath, cPath = root .. "/Shared.lua", root .. "/B.lua", root .. "/C.lua"
 	util.write(aPath, PARENT)
 	util.write(bPath, READER)

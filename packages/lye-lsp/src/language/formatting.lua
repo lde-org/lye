@@ -5,6 +5,7 @@
 ]]
 
 local json = require("lye-json")
+local Uri = require("lye-resolve.uri")
 local editorconfig = require("lye-lsp.editorconfig")
 local format = require("lye-lsp.format")
 local packages = require("lye-lsp.language.packages")
@@ -72,7 +73,7 @@ end
 ---@param uri string
 ---@return table<string, string>
 function formatting.editorSettings(server, uri)
-	local path = uri:gsub("^file://", "")
+	local path = Uri.toPath(uri)
 	local directory = path:match("^(.*)/[^/]*$") or "."
 	server.settings = server.settings or {}
 	local cached = server.settings[directory]

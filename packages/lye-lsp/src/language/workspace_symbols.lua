@@ -9,6 +9,7 @@ local Parser = require("lye-parser")
 local positions = require("lye-lsp.language.positions")
 local engineSelect = require("lye-engine")
 local fs = require("fs")
+local Uri = require("lye-resolve.uri")
 
 
 local workspace_symbols = {}
@@ -93,7 +94,7 @@ local function skeletonSymbolsOfWorkspace(server, out)
 							if built == nil then
 								built = skeleton.build(source, Parser.new(source):parse())
 							end
-							skeletonSymbols(server, "file://" .. file, source, nameIndex(source),
+							skeletonSymbols(server, Uri.fromPath(file), source, nameIndex(source),
 								built, out)
 						end
 					end

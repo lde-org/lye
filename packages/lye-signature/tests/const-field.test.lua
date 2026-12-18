@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local types = require("lye-types")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
@@ -8,7 +9,8 @@ local sigFields = require("lye-signature.fields")
 local util = require("tests.util")
 test.it("keeps the const marker through the signature cache", function()
 	local root = util.SCRATCH .. "/sig-const-cache"
-	os.execute("rm -rf " .. root .. " && mkdir -p " .. root .. "/cache")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/cache")
 	local source = "---@class Account\n---@field const id number\nlocal Account = {}\n"
 	util.write(root .. "/a.lua", source)
 	local config = require("lye-resolve").config(root)

@@ -20,6 +20,7 @@ local timing = require("lye-lsp.trace")
 local stdio = require("lye-rpc.stdio")
 local cache = require("lye-lsp.cache")
 local json = require("lye-json")
+local Uri = require("lye-resolve.uri")
 
 local engine = {}
 
@@ -114,8 +115,8 @@ end
 
 ---@param uri string
 local function pathOf(uri)
-	if uri:sub(1, 7) ~= "file://" then return nil end
-	return uri:sub(8)
+	if not uri:match("^[Ff][Ii][Ll][Ee]:") then return nil end
+	return Uri.toPath(uri)
 end
 
 ---@return lye.lsp.EngineConfig

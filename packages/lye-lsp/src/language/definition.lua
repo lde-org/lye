@@ -11,6 +11,7 @@ local engineTypes = analyzer
 local TYPE_KIND = types.KIND
 local definitionsIndex = require("lye-lsp.definitions")
 local fs = require("fs")
+local Uri = require("lye-resolve.uri")
 local plugin = require("lye-plugin")
 local syntax = require("lye-lsp.language.semantic_map")
 local packages = require("lye-lsp.language.packages")
@@ -40,14 +41,14 @@ end
 ---@return lye.lsp.Range
 function definition.rangeIn(server, target)
 	---@type lye.framework.Document?
-	local document = server.server.documents:get(target.uri)
+	local document = server.server.documents:get(server.server.documents:uriFor(target.uri))
 	---@type string?
 	local text = document and document.text
 	---@type lye.framework.LineIndex?
 	local lineIndex = document and document.lineIndex
 	if not text then text, lineIndex = definitionsIndex.sourceOf(definition.definitionIndex(server), target.uri) end
 	if not text then
-		text = fs.read(target.uri:gsub("^file://", ""))
+		text = fs.read(Uri.toPath(target.uri))
 		if text then lineIndex = position.buildLineIndex(text) end
 	end
 	if text == nil or lineIndex == nil then
@@ -68,7 +69,7 @@ end
 ---@return lye.DefinitionLocation?
 function definition.usableLocation(location)
 	if location == nil then return nil end
-	local path = location.uri:gsub("^file://", "")
+	local path = Uri.toPath(location.uri)
 	if path:find("/.lye-module/", 1, true) then return nil end
 	return location
 end
@@ -158,7 +159,7 @@ local function crossFileField(server, uri, names, query, modulePath, baseName)
 		if not path then return nil end
 		local canonical = syntax.canonicalPath(path)
 		if not canonical then return nil end
-		local targetUri = "file://" .. canonical
+		local targetUri = Uri.fromPath(canonical)
 		local key = targetUri .. (allowAnyOwner and "\0any" or "")
 		if seen[key] then return nil end
 		seen[key] = true
@@ -238,7 +239,7 @@ function definition.fieldTarget(server, uri, owner, fieldName)
 	for _, file in ipairs(analyzer.typeFiles(uri, owner)) do
 		local canonical = syntax.canonicalPath(file.path)
 		if canonical then
-			found = probe("file://" .. canonical)
+			found = probe(Uri.fromPath(canonical))
 			if found then return found end
 		end
 	end
@@ -342,7 +343,7 @@ local function globalTarget(server, uri, text, names, offset)
 	end
 	local seen = { [uri] = true }
 	for _, file in ipairs(analyzer.workspaceFiles(uri)) do
-		local targetUri = "file://" .. (syntax.canonicalPath(file.path) or file.path)
+		local targetUri = Uri.fromPath(syntax.canonicalPath(file.path) or file.path)
 		if not seen[targetUri] then
 			seen[targetUri] = true
 			local otherText = syntax.textOfUri(server, targetUri)
@@ -383,7 +384,7 @@ function definition.targetAt(server, uri, text, names, offset)
 	-- `require("a.b")` names a file: the string is a path, and the jump goes to the module.
 	local required = syntax.requiredModuleAt(server, uri, text, names, offset)
 	if required then
-		return { uri = "file://" .. required, start = 1, stop = 1 }
+		return { uri = Uri.fromPath(required), start = 1, stop = 1 }
 	end
 
 	-- FFI: a C declaration inside an `ffi.cdef` string, a C type string, `ffi.C.fn`, a library
@@ -529,10 +530,12 @@ function definition.onDefinition(server, params)
 
 	local target = definition.usableLocation(definition.targetAt(server, uri, text, names, offset))
 	if not target then return nil end
-	if target.uri == uri then
+	-- The client opened a document under its own spelling of the URI; a jump into it names that one.
+	local published = server.server.documents:uriFor(target.uri)
+	if published == uri then
 		return { uri = uri, range = positions.toRange(server, text, index, target.start, target.stop) }
 	end
-	return { uri = target.uri, range = definition.rangeIn(server, target) }
+	return { uri = published, range = definition.rangeIn(server, target) }
 end
 
 --- Where the type of the name under the cursor is declared: an annotation's class or alias, or the
@@ -552,10 +555,11 @@ function definition.onTypeDefinition(server, params)
 	-- in the same file with no answer at all.
 	local target = definition.usableLocation(definition.targetAt(server, uri, text, names, offset))
 	if target then
-		if target.uri == uri then
+		local published = server.server.documents:uriFor(target.uri)
+		if published == uri then
 			return { uri = uri, range = positions.toRange(server, text, index, target.start, target.stop) }
 		end
-		return { uri = target.uri, range = definition.rangeIn(server, target) }
+		return { uri = published, range = definition.rangeIn(server, target) }
 	end
 
 	local variable = analyzer.lookupAt(names, syntax.nameAt(result, offset) or "", offset)
@@ -615,7 +619,7 @@ local function targetAtEnv(env, uri, text, names, offset)
 			and offset >= tree:start(argument) and offset <= tree:stop(argument) then
 			local name = tree:value(argument)
 			local path = type(name) == "string" and env.moduleFile and env.moduleFile(name, uri) or nil
-			if path then return { uri = "file://" .. path, start = 1, stop = 1 } end
+			if path then return { uri = Uri.fromPath(path), start = 1, stop = 1 } end
 		end
 	end
 

@@ -3,6 +3,8 @@ target
 # have linked into their target/.
 !packages/lye-lsp/tests/fixtures/*/target/
 !packages/lye-lsp/tests/fixtures/*/target/**
+!packages/lye-resolve/tests/fixtures/**/target/
+!packages/lye-resolve/tests/fixtures/**/target/**
 .lye
 *.exe
 .scratch
@@ -24,3 +26,8 @@ cache-warm
 packages/lye-lsp/tests/fixtures/*/target/.installed
 packages/lye-lsp/tests/fixtures/*/target/.runtime-deps
 packages/lye-lsp/tests/fixtures/*/target/*-fixture
+packages/lye-resolve/tests/fixtures/**/target/.installed
+packages/lye-resolve/tests/fixtures/**/target/.runtime-deps
+# lde links these to absolute paths of whichever checkout ran it
+packages/lye-resolve/tests/fixtures/selfpkg/target/pkg
+packages/lye-resolve/tests/fixtures/selfpkg/target/tests

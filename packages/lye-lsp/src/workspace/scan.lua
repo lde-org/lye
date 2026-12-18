@@ -14,18 +14,6 @@ local KIND = lexer.KIND
 
 local scan = {}
 
----@param uri string
----@return string
-function scan.pathOf(uri)
-	return (uri:gsub("^file://", ""))
-end
-
----@param path string
----@return string
-function scan.uriOf(path)
-	return path:sub(1, 7) == "file://" and path or ("file://" .. path)
-end
-
 ---@param text string
 ---@return string
 function scan.unquote(text)

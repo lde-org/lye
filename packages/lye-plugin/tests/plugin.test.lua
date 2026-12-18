@@ -4,7 +4,7 @@ local fs = require("fs")
 local source = require("lye-plugin.source")
 local plugin = require("lye-plugin")
 local types = { STRING = 1, ownerOf = || -> "string" }
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local WORK = SCRATCH .. "/plugin-fixture"

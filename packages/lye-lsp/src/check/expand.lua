@@ -11,6 +11,10 @@ local json = require("lye-json")
 local shared = require("lye-lsp.check.shared")
 local lyeConfig = require("lye-lsp.config")
 
+-- `fs` matches a glob against a path spelled with the platform's separator and leaves the
+-- separator in the pattern as written, so `**/*.lua` matches nothing on Windows.
+local sep = string.sub(package.config, 1, 1)
+
 local expand = {}
 
 --- Patterns passed by `--exclude`, before the configuration files' own lists.
@@ -38,10 +42,12 @@ local function configDirectories(base)
 	end
 	local ancestor = lyeConfig.directories(base)[1]
 	if ancestor then add(ancestor) end
-	for path in fs.scan(base, "**/lye.json", {
+	-- A path that names nothing has nothing nested below it; the run reports it as missing.
+	if not fs.isdir(base) then return dirs end
+	for path in fs.scan(base, "**" .. sep .. "lye.json", {
 		ignore = shared.ignored, absolute = false, followSymlinks = false,
 	}) do
-		local file = base .. "/" .. path
+		local file = base .. "/" .. path:gsub("\\", "/")
 		add(file:match("^(.*)/[^/]+$") or base)
 	end
 	return dirs
@@ -115,12 +121,13 @@ function expand.discover(root)
 		for path in fs.scan(base, glob, {
 			ignore = shared.ignored, absolute = false, followSymlinks = false,
 		}) do
-			found[#found + 1] = prefix .. path
+			-- The walk yields the platform's separator; a path lye reports is written with `/`.
+			found[#found + 1] = prefix .. path:gsub("\\", "/")
 		end
 	end
-	scan("**/*.lua")
+	scan("**" .. sep .. "*.lua")
 	for _, extension in ipairs(expand.extensions(root)) do
-		scan("**/*." .. extension)
+		scan("**" .. sep .. "*." .. extension)
 	end
 	table.sort(found)
 	---@type string[]

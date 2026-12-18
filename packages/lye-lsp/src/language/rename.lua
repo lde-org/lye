@@ -4,6 +4,7 @@
 
 local position = require("lye-framework.position")
 local json = require("lye-json")
+local Uri = require("lye-resolve.uri")
 local sourcePaths = require("lye-lsp.language.source_paths")
 local symbols = require("lye-lsp.language.symbols")
 local packages = require("lye-lsp.language.packages")
@@ -59,7 +60,7 @@ function rename.onWillRenameFiles(server, params)
 	for _, file in ipairs(files) do
 		local oldUri, newUri = file.oldUri, file.newUri
 		if type(oldUri) == "string" and type(newUri) == "string" then
-			local oldPath, newPath = oldUri:gsub("^file://", ""), newUri:gsub("^file://", "")
+			local oldPath, newPath = Uri.toPath(oldUri), Uri.toPath(newUri)
 			local oldRoot, newRoot = server.server:rootFor(oldUri), server.server:rootFor(newUri)
 			local workspace = server.workspaceIndex
 			if not workspace then return nil end

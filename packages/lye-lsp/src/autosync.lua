@@ -10,6 +10,7 @@
 local fs = require("fs")
 local json = require("lye-json")
 local env = require("env")
+local Uri = require("lye-resolve.uri")
 
 local autosync = {}
 
@@ -35,9 +36,9 @@ local disabled = {}
 ---@param path string
 ---@return string
 local function absolute(path)
-	if path:sub(1, 1) == "/" then return path end
+	if Uri.isAbsolute(path) then return path end
 	local cwd = env.cwd()
-	return (cwd and cwd .. "/" or "") .. path:gsub("^%./", "")
+	return (cwd and Uri.toPath(cwd) .. "/" or "") .. path:gsub("^%./", "")
 end
 
 ---@param path string
@@ -408,7 +409,7 @@ function autosync.changes(root)
 	local changes = {}
 	for _, name in ipairs({ "lde.json", "lde.lock" }) do
 		if fs.exists(root .. "/" .. name) then
-			changes[#changes + 1] = { uri = "file://" .. root .. "/" .. name, type = 2 }
+			changes[#changes + 1] = { uri = Uri.fromPath(root .. "/" .. name), type = 2 }
 		end
 	end
 	local target = root .. "/target"
@@ -416,7 +417,7 @@ function autosync.changes(root)
 	if entries then
 		for entry in entries do
 			if entry.name ~= ".installed" then
-				changes[#changes + 1] = { uri = "file://" .. target .. "/" .. entry.name, type = 2 }
+				changes[#changes + 1] = { uri = Uri.fromPath(target .. "/" .. entry.name), type = 2 }
 			end
 		end
 	end

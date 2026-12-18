@@ -3,9 +3,17 @@ local test = require("lde-test")
 local skeleton = require("lye-skeleton")
 local parser = require("lye-parser")
 local info = assert(debug.getinfo(1, "S"))
-local TESTS_DIR = assert(info.source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((info.source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local corpus = PACKAGE_DIR .. "/corpus/analyzer_m.lua"
+do
+	local probe = io.open(corpus, "rb")
+	if probe then
+		probe:close()
+	else
+		corpus = PACKAGE_DIR .. "/../lye-parser/src/ast.lua"
+	end
+end
 ---@return string
 local function readCorpus()
 	local handle = assert(io.open(corpus, "rb"))

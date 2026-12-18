@@ -1,11 +1,12 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local json = require("lye-json")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local FIXTURE = TESTS_DIR .. "/fixtures/server.lua"
 local INPUT = SCRATCH .. "/framework-test-input.bin"
+local runProcess = require("lye-lexer.testing.process")
 local INITIALIZE = { jsonrpc = "2.0", id = 1, method = "initialize", params = { processId = nil, capabilities = {} } }
 ---@class lye.TestMessage
 ---@field [string] lye.TestMessage|string|number|boolean|lye.json.null|nil
@@ -44,11 +45,7 @@ local function run(messages, isRaw)
 		handle:write(frame(message))
 	end
 	handle:close()
-	local pipe = assert(io.popen(string.format("cat %q | lde run %q 2>/dev/null; echo \"EXIT:$?\"", INPUT, FIXTURE)))
-	local output = pipe:read("*a")
-	pipe:close()
-	local code = tonumber(output:match("EXIT:(%d+)%s*$")) or 0
-	output = output:gsub("EXIT:%d+%s*$", "")
+	local output, code = runProcess({ script = FIXTURE, input = INPUT })
 	---@type lye.TestMessage[]
 	local responses = {}
 	local i = 1

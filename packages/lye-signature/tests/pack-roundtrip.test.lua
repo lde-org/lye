@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local types = require("lye-types")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
@@ -16,7 +17,8 @@ test.it("loads a pack from a shared block without copying it", function()
 	local ffi = require("ffi")
 	local persist = require("lye-signature.persist")
 	local root = util.SCRATCH .. "/pack-shared"
-	os.execute("rm -rf " .. root .. " && mkdir -p " .. root .. "/cache")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/cache")
 	---@param path string
 	---@param source string
 	---@return nil
@@ -49,7 +51,8 @@ test.it("loads a pack from a shared block without copying it", function()
 end)
 test.it("round-trips an alias body through a packed cache", function()
 	local root = util.SCRATCH .. "/pack-alias-body"
-	os.execute("rm -rf " .. root .. " && mkdir -p " .. root .. "/cache")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/cache")
 	write(root .. "/main.lua", "---@alias Id integer\nlocal M = {}\nreturn M\n")
 	local config = require("lye-resolve").config(root)
 	local cacheDir = root .. "/cache"

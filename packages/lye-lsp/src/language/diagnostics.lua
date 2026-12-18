@@ -4,6 +4,7 @@
 
 local framework = require("lye-framework")
 local json = require("lye-json")
+local Uri = require("lye-resolve.uri")
 local directives = require("lye-doc.directives")
 local config = require("lye-lsp.config")
 local views = require("lye-lsp.language.views")
@@ -146,7 +147,7 @@ function diagnostics.workspaceFoldersChanged(server, params)
 	local removedFolders = event.removed or {}
 	for _, folder in ipairs(removedFolders) do
 		local uri = folder.uri
-		if type(uri) == "string" then removed[uri:gsub("^file://", ""):gsub("[/\\]+$", "")] = true end
+		if type(uri) == "string" then removed[Uri.rootPath(uri)] = true end
 	end
 	local roots = {}
 	for _, root in ipairs(server.server.rootPaths or {}) do
@@ -157,7 +158,7 @@ function diagnostics.workspaceFoldersChanged(server, params)
 	for _, folder in ipairs(addedFolders) do
 		local uri = folder.uri
 		if type(uri) == "string" then
-			local path = uri:gsub("^file://", ""):gsub("[/\\]+$", "")
+			local path = Uri.rootPath(uri)
 			if path ~= "" then roots[#roots + 1] = path end
 		end
 	end

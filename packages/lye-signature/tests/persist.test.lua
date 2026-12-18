@@ -1,5 +1,6 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local types = require("lye-types")
 local sig = require("lye-signature")
 local sigWorkspace = require("lye-signature.workspace")
@@ -9,7 +10,8 @@ local hash = require("lye-skeleton.hash")
 local util = require("tests.util")
 test.it("does not persist a capped result", function()
 	local root = util.SCRATCH .. "/persist-cap"
-	os.execute("rm -rf " .. root .. " && mkdir -p " .. root .. "/cache")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/cache")
 	local parts = { "local function f()\n" }
 	for _ = 1, 300 do parts[#parts + 1] = "return 1\n" end
 	parts[#parts + 1] = "end\nreturn f\n"
@@ -31,7 +33,8 @@ end)
 ---@param source string
 ---@return lye.sig.Workspace, lye.sig.File, integer
 local function definitionWorkspace(root, source)
-	os.execute("rm -rf " .. root .. " && mkdir -p " .. root .. "/defs")
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/defs")
 	util.write(root .. "/defs/io.lua", source)
 	local config = require("lye-resolve").config(root)
 	local prelude = require("lye-signature.prelude")

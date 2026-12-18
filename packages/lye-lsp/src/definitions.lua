@@ -8,6 +8,7 @@
 local fs = require("fs")
 local rapidhash = require("rapidhash")
 local cache = require("lye-lsp.cache")
+local Uri = require("lye-resolve.uri")
 
 local definitions = {}
 
@@ -70,10 +71,10 @@ function definitions.ensure(sources)
 	-- One bundle, one directory: a file that is not part of this digest is the previous release's.
 	local known = {}
 	for name in pairs(sources) do known[name] = true end
-	for path in fs.scan(dir, "**/*.lua", {
+	for path in fs.scan(dir, "**" .. string.sub(package.config, 1, 1) .. "*.lua", {
 		absolute = true, followSymlinks = false, ignore = function() return false end,
 	}) do
-		local name = path:match("([^/]+)%.lua$")
+		local name = path:match("([^/\\]+)%.lua$")
 		if name == nil or not known[name] then os.remove(path) end
 	end
 
@@ -111,7 +112,7 @@ function definitions.prepare(sources)
 		-- Beside the entries and written the same way: a session that already has this text writes
 		-- nothing, and one that has to write cannot be read half way through.
 		cache.writeWhole(path, text)
-		local uri = "file://" .. path
+		local uri = Uri.fromPath(path)
 		index.text[uri] = text
 
 		-- A class, an alias and the fields of each, in the order they are written.

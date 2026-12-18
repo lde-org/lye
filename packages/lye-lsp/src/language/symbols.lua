@@ -254,7 +254,7 @@ function symbols.onReferences(server, params)
 	local out = json.array()
 	for _, reference in ipairs(symbols.referencesTo(server, target, include)) do
 		if definition.usableLocation({ uri = reference.uri, start = 0, stop = 0 }) then
-			out[#out + 1] = { uri = reference.uri, range = reference.range }
+			out[#out + 1] = { uri = server.server.documents:uriFor(reference.uri), range = reference.range }
 		end
 	end
 	return out

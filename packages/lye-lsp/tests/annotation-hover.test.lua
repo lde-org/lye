@@ -1,11 +1,12 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
+local fs = require("fs")
 local harness = require("tests.harness")
 local document = require("lye-lsp.language.document")
 local expressions = require("lye-lsp.language.semantic_map")
 local engine = require("lye-engine")
 local cache = require("lye-lsp.cache")
-local TESTS_DIR = assert(debug.getinfo(1, "S").source:sub(2):match("^(.*)/[^/]+$"))
+local TESTS_DIR = assert((debug.getinfo(1, "S").source:sub(2):gsub("\\", "/")):match("^(.*)/[^/]+$"))
 local SCRATCH = require("tests.scratch")(assert(TESTS_DIR:match("^(.*)/tests$")))
 cache.setEnabled(false)
 local SOURCE = table.concat({
@@ -143,7 +144,8 @@ test.it("gives the same hover after an annotation is deleted as a cold open", fu
 end)
 test.it("does not narrow a union by a `type` field the table never wrote", function()
 	local root = SCRATCH .. "/hover-union"
-	os.execute("rm -rf " .. string.format("%q", root) .. " && mkdir -p " .. string.format("%q", root))
+	fs.rmdir(root)
+	fs.mkdirAll(root)
 	local path = root .. "/a.lua"
 	local source = table.concat({
 		"---@param event ({ name: string } | { other: number })\n",

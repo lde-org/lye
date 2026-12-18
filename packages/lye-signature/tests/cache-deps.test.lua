@@ -8,7 +8,7 @@ local fs = require("fs")
 local util = require("tests.util")
 test.it("validates entries whose definition dependency has no entry", function()
 	local root = util.SCRATCH .. "/cache-deps"
-	os.execute("rm -rf " .. root)
+	fs.rmdir(root)
 	fs.mkdirAll(root .. "/cache/signatures")
 	fs.mkdirAll(root .. "/cache/defs")
 	util.write(root .. "/cache/defs/ffi.lua", table.concat({
