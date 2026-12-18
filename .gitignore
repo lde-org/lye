@@ -16,3 +16,11 @@ Cargo.lock
 *.wasm
 editors/zed/grammars/*/
 lde.lock
+corpus
+cache-warm
+*.out
+*.log
+# lde link artifacts inside the re-included fixture target/ dirs
+packages/lye-lsp/tests/fixtures/*/target/.installed
+packages/lye-lsp/tests/fixtures/*/target/.runtime-deps
+packages/lye-lsp/tests/fixtures/*/target/*-fixture

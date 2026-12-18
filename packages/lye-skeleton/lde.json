@@ -1,0 +1,16 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-skeleton",
+	"version": "0.1.0",
+	"description": "Parser-only item tree and content hashes for LuaJIT",
+	"dependencies": {
+		"lye-parser": { "path": "../lye-parser" },
+		"lye-lexer": { "path": "../lye-lexer" },
+		"lye-doc": { "path": "../lye-doc" },
+		"lye-types": { "path": "../lye-types" },
+		"rapidhash": { "git": "https://github.com/lde-org/rapidhash.git" }
+	},
+	"devDependencies": {
+		"lde-test": { "path": "../../../lde/packages/lde-test" }
+	}
+}

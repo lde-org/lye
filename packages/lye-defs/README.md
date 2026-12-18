@@ -61,7 +61,7 @@ each file returns, and `os`, `io`, `string`, `table`, `math`, `debug`, `coroutin
 | Entry | Difference | Why |
 |---|---|---|
 | `setmetatable` | `---@generic T: table` with `---@return T` | the result is the metatable's class, which is what makes `setmetatable({}, Point)` a `Point` |
-| `assert` | `---@return v is -nil` | a predicate: the call proves its argument is not nil |
+| `assert` | `---@overload fun(v: false|nil, ...): never` | the call returns only when the argument is truthy |
 | `error` | `---@return never` | the call does not come back, so what follows it is dead code |
 | `unpack` (two entries) | `---@generic T...` | ten parameters and ten indexed fields imitating a tuple, where a variadic generic says the same |
 

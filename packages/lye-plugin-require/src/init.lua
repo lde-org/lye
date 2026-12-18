@@ -80,8 +80,7 @@ local function scan(root, mode, detail, out, seen)
 				keep = relative:sub(-4) == ".lua"
 				name = keep and moduleName(relative) or nil
 			end
-			if keep and name then
-				---@cast name string
+			if name then
 				add(out, seen, name, path, detail)
 			end
 		end
@@ -149,6 +148,7 @@ local function byName(left, right)
 end
 
 ---@param context lye.plugin.CompletionContext
+---@return lye.plugin.Completion[]
 function requirePlugin.complete(context)
 	local out, seen = {}, {}
 	local prefix = context.prefix or ""

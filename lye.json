@@ -3,10 +3,24 @@
   "requirePaths": [
     "packages/lye-lsp/target/?.lua",
     "packages/lye-lsp/target/?/init.lua",
-    "packages/lye-analyzer/target/?.lua",
-    "packages/lye-analyzer/target/?/init.lua",
     "editors/neovim/lua/?.lua",
-    "editors/neovim/lua/?/init.lua"
+    "editors/neovim/lua/?/init.lua",
+    "corpus/third-party/?.lua",
+    "corpus/third-party/?/init.lua"
   ],
-  "strict": true
+  "strict": true,
+  "exclude": [
+    "corpus/**",
+    "spec/fixtures/**",
+	"packages/*/corpus/**",
+	"packages/*/tests/fixtures/**",
+	"packages/*/tests/cases/**",
+	"packages/*/tests/editor/**",
+	"packages/*/tests/sessions/**",
+	"packages/*/tests/migrated/**",
+	"**/tests/cases/**",
+	"**/tests/editor/**",
+	"**/tests/sessions/**",
+	"**/tests/migrated/**"
+  ]
 }

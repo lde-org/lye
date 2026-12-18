@@ -1,0 +1,37 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-signature",
+	"version": "0.1.1",
+	"description": "Signature queries, soft return inference and persisted signatures for lye",
+	"dependencies": {
+		"lye-types": {
+			"path": "../lye-types"
+		},
+		"lye-skeleton": {
+			"path": "../lye-skeleton"
+		},
+		"lye-resolve": {
+			"path": "../lye-resolve"
+		},
+		"lye-doc": {
+			"path": "../lye-doc"
+		},
+		"lye-parser": {
+			"path": "../lye-parser"
+		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
+		"rapidhash": {
+			"git": "https://github.com/lde-org/rapidhash.git"
+		},
+		"lye-cdef": {
+			"path": "../lye-cdef"
+		}
+	},
+	"devDependencies": {
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
+	}
+}

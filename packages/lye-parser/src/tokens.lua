@@ -24,39 +24,38 @@ end
 
 --- The byte the last token of a construct stops at. A comment is not part of the construct:
 --- stepping over one leaves `index` past it, and a span that reached it would swallow the
---- comment written before the next statement.
+--- comment written before the next statement. The previous content token is one lookup into the
+--- marks `Parser.new` built, so a construct whose text ends in a comment costs the same as any
+--- other and no loop is entered from a traced caller.
 ---@param self lye.parser.Parser
 ---@return integer
 function tokens.lastStop(self)
 	local index = self.index - 1
-	local kinds, stops = self.kinds, self.stops
-	while index > 0 and kinds[index] == T.comment do index -= 1 end
 	if index <= 0 then return 0 end
-	return stops[index]
+	local at = self.marks[self.tokenCount + 1 + index]
+	if at <= 0 then return 0 end
+	return self.stops[at]
 end
 
 --- A token's text lives beside the arena, keyed by the token's own index, so a reader holding
 --- a token needs nothing else.
 ---@param token integer
 ---@param self lye.parser.Parser
+---@return string?
 function tokens.text(self, token)
 	return self.texts[token]
 end
 
 ---@param token integer
 ---@param self lye.parser.Parser
+---@return string
 function tokens.variant(self, token)
 	return lexer.variantOf(self.tokens.arena[token])
 end
 
----@param token integer?
----@param self lye.parser.Parser
-function tokens.isEof(self, token)
-	return not token or self.kinds[token] == T.eof
-end
-
 ---@param ahead integer
 ---@param self lye.parser.Parser
+---@return integer
 function tokens.peekAt(self, ahead)
 	local at = self.index + ahead - 1
 	if at > self.tokenCount then at = self.tokenCount end
@@ -87,11 +86,12 @@ function tokens.check(self, text)
 	-- The common answer is the token right here. A comment's text always starts with `--` and
 	-- the eof token's is empty, so only a text match can mean the token itself.
 	if texts[index] == text then return true end
-	local kinds = self.kinds
-	if kinds[index] ~= T.comment then return false end
-	repeat index += 1 until kinds[index] ~= T.comment
-	self.index = index
-	return kinds[index] ~= T.eof and texts[index] == text
+	-- The token this one steps over to is itself when no comment is in between, which is the
+	-- answer that leaves the cursor alone.
+	local at = self.marks[index] --[[@as integer ]]
+	if at == index then return false end
+	self.index = at
+	return self.kinds[at] ~= T.eof and texts[at] == text
 end
 
 ---@return boolean
@@ -107,29 +107,14 @@ function tokens.accept(self, text)
 		self.index = index + 1
 		return true
 	end
-	local kinds = self.kinds
-	while kinds[index] == T.comment do index += 1 end
-	if kinds[index] ~= T.eof and texts[index] == text then
-		self.index = index + 1
-		return true
-	end
-	-- The comments stepped over are kept stepped over, as `skipComments` leaves them.
-	self.index = index
-	return false
-end
-
----@param candidates string[]
----@return boolean
----@param self lye.parser.Parser
-function tokens.checkAny(self, candidates)
-	local kinds, texts = self.kinds, self.texts
-	local index = self.index
-	while kinds[index] == T.comment do index += 1 end
-	self.index = index
-	if kinds[index] == T.eof then return false end
-	local text = texts[index]
-	for at = 1, #candidates do
-		if text == candidates[at] then return true end
+	local at = self.marks[index] --[[@as integer ]]
+	if at ~= index then
+		-- Comments stepped over are kept stepped over, as `skipComments` leaves them.
+		self.index = at
+		if texts[at] == text then
+			self.index = at + 1
+			return true
+		end
 	end
 	return false
 end
@@ -137,6 +122,7 @@ end
 ---@param self lye.parser.Parser
 ---@param token integer
 ---@param message string
+---@return nil
 function tokens.report(self, token, message)
 	if #self.diagnostics >= MAX_DIAGNOSTICS then return end
 	-- Which statement reported it, so a resume can tell a problem of the kept text from one the
@@ -149,7 +135,18 @@ end
 
 ---@return boolean
 ---@param text string
+--- The token the parser found where it wanted another: its spelling, or the end of the file.
 ---@param self lye.parser.Parser
+---@param index integer
+---@return string
+local function found(self, index)
+	if self.kinds[index] == T.eof then return "end of file" end
+	return "`" .. (self.texts[index] or "?") .. "`"
+end
+
+---@param self lye.parser.Parser
+---@param text string
+---@return boolean
 function tokens.expect(self, text)
 	local index = self.index
 	-- The expected token is usually the one here; the fast path skips the call that would ask
@@ -159,7 +156,8 @@ function tokens.expect(self, text)
 		return true
 	end
 	if tokens.accept(self, text) then return true end
-	tokens.report(self, self.index, string.format("expected '%s'", text))
+	tokens.report(self, self.index, string.format("expected `%s`, found %s", text,
+		found(self, self.index)))
 	return false
 end
 
@@ -167,11 +165,9 @@ end
 --- definitions write `---@type Proto[]` between two fields. Expressions and fields step over one;
 --- annotations are read from their own offsets, so nothing depends on the parser stopping at them.
 ---@param self lye.parser.Parser
+---@return nil
 function tokens.skipComments(self)
-	local kinds = self.kinds
-	local index = self.index
-	while kinds[index] == T.comment do index += 1 end
-	self.index = index
+	self.index = self.marks[self.index]
 end
 
 --- Whether a token is a name a reader may write. `const` and `continue` are words this parser
@@ -183,6 +179,7 @@ end
 --- name follows, so anywhere a name is expected it is a name.
 ---@param token integer
 ---@param self lye.parser.Parser
+---@return boolean
 function tokens.isName(self, token)
 	local kind = self.kinds[token]
 	if kind == T.name then return true end
@@ -209,7 +206,7 @@ function tokens.parseName(self)
 			return text, token
 		end
 	end
-	tokens.report(self, token, "expected a name")
+	tokens.report(self, token, "expected identifier, found " .. found(self, token))
 	return nil, token
 end
 

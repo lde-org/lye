@@ -1,0 +1,22 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-prelude",
+	"version": "0.1.0",
+	"description": "The generated lye-defs prelude snapshot",
+	"dependencies": {
+		"lye-defs": {
+			"path": "../lye-defs"
+		},
+		"lye-signature": {
+			"path": "../lye-signature"
+		}
+	},
+	"devDependencies": {
+		"lde-build": {
+			"git": "https://github.com/lde-org/lde"
+		},
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
+	}
+}

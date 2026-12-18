@@ -1,0 +1,19 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-types",
+	"version": "0.1.0",
+	"description": "Hash-consed integer type kernel for lye",
+	"dependencies": {
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
+		"rapidhash": {
+			"git": "https://github.com/lde-org/rapidhash.git"
+		}
+	},
+	"devDependencies": {
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
+	}
+}

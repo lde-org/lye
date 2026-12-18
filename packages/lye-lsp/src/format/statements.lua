@@ -59,6 +59,38 @@ function Printer:writeBlock(owner, list, clause, count, bodyStart, bodyStop, ind
 	local comments = self.lines.commentCount > 0
 		and self.lines:hasCommentIn(bodyStart or 1, bodyStop or #self.text)
 
+	-- A blank line above the first function or comment is a line the writer put there, and a
+	-- block whose first item it is has no previous item to remember it. Start the block with one
+	-- blank line when the source has one there, so a single line survives and a run becomes one.
+	if comments or count > 0 then
+		local firstLine, firstIsFunction
+		if count > 0 then
+			local first = self:listItemAt(owner, list, clause, 1)
+			firstLine = self.lines:lineOf(tree:start(first))
+			firstIsFunction = tree:kind(first) == KIND["function"]
+		end
+		local firstIsComment = false
+		if comments then
+			local index = self.lines:firstCommentAtOrAfter(cursor)
+			if index <= self.lines.commentCount then
+				local start_ = self.lines.commentStarts[index]
+				local firstStart = count > 0
+						and tree:start(self:listItemAt(owner, list, clause, 1))
+					or (limit + 1)
+				if start_ < firstStart then
+					local line = self.lines:lineOf(start_)
+					if not firstLine or line < firstLine then
+						firstLine, firstIsFunction, firstIsComment = line, false, true
+					end
+				end
+			end
+		end
+		if firstLine and (firstIsFunction or firstIsComment)
+			and firstLine > 1 and self.lines:isBlankLine(firstLine - 1) then
+			lastLine = firstLine - 2
+		end
+	end
+
 	for position = 1, count do
 		local id = self:listItemAt(owner, list, clause, position)
 		local start, stop = tree:start(id), tree:stop(id)
@@ -107,6 +139,7 @@ end
 ---@param self lye.Printer
 ---@param id integer
 ---@param indent integer
+---@return nil
 function Printer:writeStatement(id, indent)
 	local tree = self.tree
 	local kind = tree:kind(id)

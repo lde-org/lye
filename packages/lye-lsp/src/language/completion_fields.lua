@@ -3,44 +3,48 @@
 	prefix a receiver was written with.
 ]]
 
-local types = require("lye-doc.type")
+local types = require("lye-types")
 local TYPE_KIND = types.KIND
 local ast = require("lye-parser.ast")
 local AST_KIND, AST_FLAG = ast.KIND, ast.FLAG
-local analyzer = require("lye-analyzer")
+local analyzer = require("lye-engine")
 local tokensLegend = require("lye-lsp.language.tokens_legend")
-local syntax = require("lye-lsp.language.names")
+local syntax = require("lye-lsp.language.semantic_map")
 
 --- Collect everything a value carries into one table: its own fields, its parents', and both
 --- sides of a union. A field the class keeps to itself is left out, since reading one is reported.
----@param held lye.Type
----@param out table<string, lye.Type>
----@param result lye.analyzer.Result?
+---@param held integer
+---@param out table<string, integer>
+---@param result lye.engine.Result?
 ---@param offset integer?
 local function collectFields(held, out, result, offset)
-	if held:is(TYPE_KIND.class) or held:is(TYPE_KIND.object) then
-		-- A class carries who may read each field; a shape has no visibility and reads as public.
-		local visibility = types.stringMapOf(held:visibility())
-		for index = 1, held:fieldCount() do
-			local name, field = held:fieldAt(index)
-			if not out[name] and (visibility == nil or visibility[name] ~= "private") then out[name] = field end
+	if analyzer.isKind(held, TYPE_KIND.class) or analyzer.isKind(held, TYPE_KIND.object) then
+		for index = 1, analyzer.fieldCount(held) do
+			local name, field = analyzer.fieldAt(held, index)
+			if analyzer.fieldVisibility(held, name) ~= "private" then
+				local heldField = out[name]
+				if heldField == nil then
+					out[name] = field
+				elseif heldField ~= field then
+					-- Union members and parents may declare the same name. The member the walk
+					-- visits first must not decide the type: the field is their union, which is
+					-- canonical.
+					out[name] = analyzer.union({ heldField, field }, 2)
+				end
+			end
 		end
-		for index = 1, held:parentCount() do collectFields(held:parentAt(index), out, result, offset) end
-	elseif held:is(TYPE_KIND.union) then
-		for index = 1, held:memberCount() do collectFields(held:memberAt(index), out, result, offset) end
+		for index = 1, analyzer.parentCount(held) do
+			collectFields(analyzer.parentAt(held, index), out, result, offset)
+		end
+	elseif analyzer.isKind(held, TYPE_KIND.union) then
+		for index = 1, analyzer.memberCount(held) do
+			collectFields(analyzer.memberAt(held, index), out, result, offset)
+		end
 	elseif result and offset then
-		-- A value of a base type reads the library of the same name: `s:lower()` is `string.lower`.
-		-- That library is a global the definitions declare, so it is read the way any other name is
-		-- — the class the prelude holds is the annotations as written, not a type with fields.
-		-- Without this a method on a string, the commonest receiver there is, completed to nothing
-		-- while `math.floor` resolved, because `math` is a class of its own.
-		-- A string value is a string: `local s = "Hello"` reads `string`'s fields the way a name
-		-- declared `string` does, and its variant is `extern` rather than `string`.
-		local libraryName = types.stringValueOf(held) and "string" or tokensLegend.KIND_NAME[held:kind()]
-		---@type lye.analyzer.Variable?
+		local libraryName = analyzer.stringValueOf(held) and "string" or analyzer.kindName(held)
 		local variable = analyzer.lookupAt(result, libraryName, offset)
-		---@type lye.Type?
 		local library = variable and analyzer.typeAt(result, variable, offset)
+			or (analyzer.globalType and analyzer.globalType(result, libraryName))
 		if library and library ~= held then collectFields(library, out, result, offset) end
 	end
 end
@@ -48,9 +52,10 @@ end
 local completionFields = {}
 
 --- Everything a value carries, by name.
----@param type lye.Type
----@param result lye.analyzer.Result
+---@param type integer
+---@param result lye.engine.Result
 ---@param offset integer
+---@return table<string, integer>
 function completionFields.fieldsOf(type, result, offset)
 	local out = {}
 	collectFields(type, out, result, offset)
@@ -60,11 +65,11 @@ end
 --- The value a `.` or `:` was written after, and the name typed after it so far. The arena
 --- already knows: `math.` is an index whose field failed to parse, and `table.inse` one whose
 --- field is half written, so nothing is recovered by looking at the text.
----@param result lye.analyzer.Result
----@param source string
----@param offset integer where the cursor is
 --- No access at the offset means no values at all: every result is present only where one was
 --- found, and the caller tests the target before reading any of them.
+---@param result lye.engine.Result
+---@param source string
+---@param offset integer where the cursor is
 ---@return integer? target arena index of the value
 ---@return string? prefix what has been typed of the field name
 ---@return boolean? isMethod

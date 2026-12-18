@@ -99,7 +99,7 @@ if client.root_dir ~= dir then fail(("root_dir is %s, expected %s"):format(tostr
 
 waitFor(function()
 	for _, diagnostic in ipairs(vim.diagnostic.get(0)) do
-		if diagnostic.message:find("`nope` is not a field of Vec", 1, true) then return true end
+		if diagnostic.message:find("no field `nope` on `Vec`", 1, true) then return true end
 	end
 	return false
 end, "the ffi diagnostic")

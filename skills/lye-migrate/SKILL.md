@@ -89,7 +89,7 @@ No `lye.json` is needed for a normal lde package. Add one for:
   ```json
   {
     "diagnostics": {
-      "severity": { "redundant-return": "off", "undefined-global": "warning" },
+      "severity": { "unused-local": "off", "undefined-global": "warning" },
       "disable": ["visibility"]
     }
   }

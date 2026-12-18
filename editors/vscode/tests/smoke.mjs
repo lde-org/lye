@@ -178,8 +178,8 @@ assert.match(
 	/s: string/,
 	"hover lands on the argument, which is what UTF-16 counting finds there",
 );
-assert.equal(astral.result.range.start.line, 0, "the declaration is on the same line");
-assert.equal(astral.result.range.start.character, 6, "and after `local `, counted in UTF-16");
+assert.equal(astral.result.range.start.line, 0, "the hovered token is on the same line");
+assert.equal(astral.result.range.start.character, 22, "and starts on the argument, counted in UTF-16");
 
 send({
 	jsonrpc: "2.0",
@@ -205,7 +205,7 @@ const [diagnostic] = broken.params.diagnostics;
 assert.equal(diagnostic.range.start.line, 2, "the error is on the declaration line");
 assert.equal(diagnostic.range.start.character, 6, "and starts at the name");
 assert.equal(diagnostic.severity, 1, "it is an error, not a warning");
-assert.match(diagnostic.message, /number/, diagnostic.message);
+assert.match(diagnostic.message, /expected `string\?`, found `1`/, diagnostic.message);
 
 send({ jsonrpc: "2.0", id: 3, method: "shutdown" });
 const shutdown = await frames.wait((m) => m.id === 3, "shutdown");

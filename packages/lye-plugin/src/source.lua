@@ -48,7 +48,7 @@ local function editAt(self, offset)
 	local found
 	while low <= high do
 		local mid = math.floor((low + high) / 2)
-		if edits[mid].from <= offset then
+		if assert(edits[mid]).from <= offset then
 			found = mid
 			low = mid + 1
 		else
@@ -77,10 +77,10 @@ local function editCovering(self, offset)
 		end
 	end
 	if not found then return nil end
-	local edit = edits[found]
+	local edit = assert(edits[found])
 	local length = #edit.text
 	-- A replacement that inserts nothing covers nothing.
-	if length > 0 and offset < starts[found] + length then return found end
+	if length > 0 and offset < assert(starts[found]) + length then return found end
 	return nil
 end
 
@@ -94,7 +94,7 @@ local function editBefore(self, offset)
 	local found
 	while low <= high do
 		local mid = math.floor((low + high) / 2)
-		if starts[mid] + #edits[mid].text <= offset then
+		if assert(starts[mid]) + #assert(edits[mid]).text <= offset then
 			found = mid
 			low = mid + 1
 		else
@@ -113,13 +113,14 @@ end
 function Map:toLowered(offset)
 	local index = editAt(self, offset)
 	if not index then return offset end
-	local edit = self.edits[index]
+	local edit = assert(self.edits[index])
+	local start = assert(self.starts[index])
 	if offset >= edit.to then
 		-- Past the replacement: moved by everything that edit added or removed.
-		return offset + (self.starts[index] + #edit.text - edit.to)
+		return offset + (start + #edit.text - edit.to)
 	end
-	if edit.same then return self.starts[index] + (offset - edit.from) end
-	return self.starts[index]
+	if edit.same then return start + (offset - edit.from) end
+	return start
 end
 
 --- The span of the original an offset of the lowered text was written at. An offset inside text
@@ -132,9 +133,9 @@ end
 function Map:toOriginal(offset)
 	local index = editCovering(self, offset)
 	if index then
-		local edit = self.edits[index]
+		local edit = assert(self.edits[index])
 		if edit.same then
-			local at = edit.from + (offset - self.starts[index])
+			local at = edit.from + (offset - assert(self.starts[index]))
 			return at, at
 		end
 		-- The span the edit replaced, as an inclusive one: the caller's own ranges are written with
@@ -144,8 +145,8 @@ function Map:toOriginal(offset)
 	-- Material no replacement covers: moved back by what the edits before it changed.
 	local previous = editBefore(self, offset)
 	if not previous then return offset, offset end
-	local edit = self.edits[previous]
-	local shifted = self.starts[previous] + #edit.text - edit.to
+	local edit = assert(self.edits[previous])
+	local shifted = assert(self.starts[previous]) + #edit.text - edit.to
 	return offset - shifted, offset - shifted
 end
 
@@ -215,7 +216,7 @@ local function ordered(text, edits)
 		return left.to < right.to
 	end)
 	for index = 2, #sorted do
-		if sorted[index].from < sorted[index - 1].to then
+		if assert(sorted[index]).from < assert(sorted[index - 1]).to then
 			error(string.format("edits %d and %d overlap", index - 1, index), 0)
 		end
 	end
@@ -283,14 +284,14 @@ end
 ---@param self lye.plugin.Chain
 ---@param offset integer
 function Chain:isWritten(offset)
-	return self.maps[#self.maps]:isWritten(offset)
+	return assert(self.maps[#self.maps]):isWritten(offset)
 end
 
 ---@param self lye.plugin.Chain
 ---@param from integer
 ---@param to integer
 function Chain:rangeIsWritten(from, to)
-	return self.maps[#self.maps]:rangeIsWritten(from, to)
+	return assert(self.maps[#self.maps]):rangeIsWritten(from, to)
 end
 
 ---@param self lye.plugin.Chain
@@ -305,8 +306,8 @@ end
 ---@param maps lye.plugin.Map[]
 ---@return lye.plugin.Map
 function source.chain(maps)
-	if #maps == 1 then return maps[1] end
-	return setmetatable({ maps = maps, text = maps[#maps].text, edits = {}, starts = {} }, Chain)
+	if #maps == 1 then return assert(maps[1]) end
+	return setmetatable({ maps = maps, text = assert(maps[#maps]).text, edits = {}, starts = {} }, Chain)
 end
 
 return source

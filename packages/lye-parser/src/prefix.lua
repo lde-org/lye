@@ -13,10 +13,12 @@ local build = require("lye-parser.build")
 local ast = require("lye-parser.ast")
 local lexer = require("lye-lexer")
 local textOf = require("lye-parser.text")
+local bit = require("bit")
 
 local T = lexer.KIND
 local AST = ast.KIND
 local FLAG = ast.FLAG
+local STRIDE, COLUMN = ast.STRIDE, ast.COLUMN
 
 --- Add or overwrite a named entry in a table literal's map. A literal may write the same name
 --- twice, and the later field is the one a reader sees, so an existing entry is rewritten in
@@ -31,7 +33,7 @@ local FLAG = ast.FLAG
 local function addMap(tree, mapIds, mapIndex, name, kind, valueIdx, anchor)
 	local at = mapIndex[name]
 	if at then
-		tree:setMapEntry(mapIds[at], kind, valueIdx, anchor)
+		tree:setMapEntry(mapIds[at] --[[@as integer ]], kind, valueIdx, anchor)
 	else
 		local record = tree:addMapEntry(name, kind, valueIdx, anchor)
 		mapIds[#mapIds + 1] = record
@@ -51,6 +53,7 @@ local function new(parseExpression)
 	local skipComments, expect, lastStop = tokens.skipComments, tokens.expect, tokens.lastStop
 	local isName, parseName, report = tokens.isName, tokens.parseName, tokens.report
 	local adopt = build.adopt
+	local setArgumentsAndChildren = build.setArgumentsAndChildren
 
 	--- The prefix and its suffixes, and the two list forms they carry.
 	---@type fun(self: lye.parser.Parser, allowTernaryColon?: boolean): integer
@@ -76,9 +79,13 @@ local function new(parseExpression)
 				local texts = self.texts
 				repeat
 					local from = self.index
-					parseExpression(self)
-					local last = tree:nodeCount()
-					if last > 0 and tree:start(last) >= start then args[#args + 1] = last end
+					-- The argument is the expression the reader returns, not the last node emitted:
+					-- a grouped argument emits a wrapper for its parentheses after the expression,
+					-- and that wrapper is not the value.
+					local valueIdx = parseExpression(self)
+					if valueIdx > 0 and tree:start(valueIdx) >= start then
+						args[#args + 1] = valueIdx
+					end
 					if self.index == from then advance(self) end
 					-- A comma is the usual next token; asking its text skips a helper call, and only
 					-- a comment before the comma needs the helper's walk.
@@ -106,7 +113,7 @@ local function new(parseExpression)
 		local start = self.starts[token]
 		self.index += 1
 		local index = emit(self, AST.string, start, self.stops[token])
-		tree:setStringValue(index, textOf(texts[token]))
+		tree:setStringValue(index, textOf(texts[token] --[[@as string ]]))
 		return start, { index }, false
 	end
 
@@ -159,7 +166,7 @@ local function new(parseExpression)
 				fieldKind = ast.FIELD_KIND.name
 				mapIds = mapIds or {}
 				mapIndex = mapIndex or {}
-				addMap(tree, mapIds, mapIndex, fieldName, self.lastKind or "unknown", valueIdx, anchorIdx)
+				addMap(tree, mapIds, mapIndex, fieldName --[[@as string ]], self.lastKind or "unknown", valueIdx, anchorIdx)
 			else
 				-- A positional element. Its node is kept, so the literal's element type comes from
 				-- what the elements actually are rather than from a kind name.
@@ -181,8 +188,8 @@ local function new(parseExpression)
 		local stop = lastStop(self)
 		local index = emit(self, AST.table, start, stop)
 		tree:setFields(index, fieldIds)
-		-- An all-element literal has no name map and no element map entry of its own; a map that is
-		-- absent is not the same as an empty one, and the old tables kept that difference.
+		-- An all-element literal has no name map and no element map entry of its own; absent is
+		-- not the same as an empty map.
 		if mapIds and #mapIds > 0 then tree:setFieldMap(index, mapIds) end
 		if elementIds and #elementIds > 0 then tree:setElements(index, elementIds) end
 		-- The members belong to the literal, the way an operator's operands belong to it: without this
@@ -199,13 +206,18 @@ local function new(parseExpression)
 		if keyIds then
 			for at = 1, #keyIds do members[#members + 1] = keyIds[at] end
 		end
-		if #members > 0 then adopt(self, index, members) end
+		if #members > 0 then adopt(self, index, members ) end
 		self.lastKind = "table"
 		return index
 	end
 
 	--- Prefix expressions, with the suffix chain attached: calls, indexing, fields, method
 	--- calls and safe navigation all belong to one loop, which is how the engine parses them.
+	---
+	--- This is the function every name, call and field read in a file passes through, so its
+	--- writes are made to the columns directly: a method call per slot and a `setFlag` per flag
+	--- were most of what a suffix cost. The flags of a fresh row start at zero, so they are
+	--- gathered in a local and stored once.
 	---@param self lye.parser.Parser
 	---@param allowTernaryColon boolean?
 	---@return integer
@@ -213,6 +225,7 @@ local function new(parseExpression)
 		local tree = self.tree
 		local token = self.index
 		local starts, stops, kinds, texts = self.starts, self.stops, self.kinds, self.texts
+		local stringIds = tree.stringIds
 		local startOffset = starts[token]
 
 		-- The prefix spans the token it is written with. It was one byte before, so a diagnostic on a
@@ -230,7 +243,9 @@ local function new(parseExpression)
 			expect(self, ")")
 		else
 			-- Still a node, so every caller sees a valid index and there is a span to report on.
-			report(self, token, "expected an expression")
+			report(self, token, "expected expression, found "
+				.. (self.kinds[token] == T.eof and "end of file"
+					or ("`" .. (self.texts[token] or "?") .. "`")))
 			advance(self)
 			return emit(self, AST.prefix, startOffset, stops[token])
 		end
@@ -238,16 +253,31 @@ local function new(parseExpression)
 		-- The prefix is the expression's identity until a suffix wraps it. Nothing is auto-parented:
 		-- the child lists are explicit, so there is one mechanism, not two.
 		local expressionIdx = emit(self, AST.prefix, startOffset, prefixStop)
-		if callee then tree:setCallee(expressionIdx, callee) end
-		if groupIdx then tree:setGroup(expressionIdx, groupIdx) end
+		local columns = tree.columns
+		if callee then
+			-- The text is interned once and the row and the binding are written directly: a name is
+			-- the commonest node there is, and the binding is a lookup on the same id the callee
+			-- column stores.
+			local nameId = stringIds[callee] or tree:intern(callee)
+			columns[expressionIdx * STRIDE + COLUMN.a] = nameId
+			tree.binding[expressionIdx] = self.names[nameId] or 0
+		end
+		if groupIdx then columns[expressionIdx * STRIDE + COLUMN.b] = groupIdx end
 		-- The wrapper is the expression's identity while a suffix has something to wrap. A group that
 		-- nothing wrapped is the expression it holds: Lua's parentheses cut a call down to one value,
 		-- and one value is what a call gives here anyway, so `(part:gsub(...))` is the call itself.
 		local wrapper = expressionIdx
 
-		while true do
-			if kinds[self.index] == T.comment then skipComments(self) end
-			local nextToken = self.index
+		local marks = self.marks
+		local nextToken = marks[self.index] --[[@as integer ]]
+		if nextToken ~= self.index then self.index = nextToken end
+		local nextText = texts[nextToken]
+		local nextKind = kinds[nextToken]
+		if nextText == "?." or nextText == "." or nextText == "[" or nextText == "(" or nextText == "{"
+			or nextKind == T.string or (nextText == ":" and allowTernaryColon) then
+			while true do
+				local nextToken = marks[self.index] --[[@as integer ]]
+			if nextToken ~= self.index then self.index = nextToken end
 			local text = texts[nextToken]
 
 			-- `?.` guards whatever suffix is written after it: `a?.b`, `a?.[k]`, `a?.:m()`, `a?.(x)`.
@@ -302,46 +332,66 @@ local function new(parseExpression)
 			end
 
 			if not linkKind then break end
-			local index = emit(self, linkKind, startOffset, lastStop(self), expressionIdx)
-			if isSafe then tree:setFlag(index, FLAG.SAFE) end
-			tree:setTarget(index, expressionIdx)
+			-- The suffix's last token, with a trailing comment stepped over: `lastStop`, inlined
+			-- because this loop asks it once per suffix.
+			local stopToken = self.index - 1
+			while kinds[stopToken] == T.comment do
+				stopToken -= 1
+			end
+			local index = emit(self, linkKind, startOffset,
+				stopToken > 0 and stops[stopToken] or 0, expressionIdx)
+			-- `emit` may have grown the arena, which replaces the columns.
+			columns = tree.columns
+			stringIds = tree.stringIds
+			local base = index * STRIDE
+			columns[base + COLUMN.a] = expressionIdx
+			local flags = isSafe and FLAG.SAFE or 0
 			if linkKind == AST.index then
 				if fieldLink then
-					tree:setFlag(index, FLAG.FIELD)
-					if fieldName then tree:setField(index, fieldName) end
+					flags = bit.bor(flags, FLAG.FIELD)
+					if fieldName then
+						columns[base + COLUMN.b] = stringIds[fieldName] or tree:intern(fieldName)
+					end
 				end
 				if keyIdx then
-					tree:setKey(index, keyIdx)
-					tree:setFlag(index, FLAG.DYNAMIC)
+					columns[base + COLUMN.c] = keyIdx
+					flags = bit.bor(flags, FLAG.DYNAMIC)
 				end
 			else
-				tree:setFlag(index, FLAG.CALL)
+				flags = bit.bor(flags, FLAG.CALL)
 				if methodName then
-					tree:setCallField(index, methodName)
-					tree:setFlag(index, FLAG.METHOD)
+					columns[base + COLUMN.c] = stringIds[methodName] or tree:intern(methodName)
+					flags = bit.bor(flags, FLAG.METHOD)
 				else
 					-- The old node carried `hasParens` as a boolean for a call written with an
 					-- argument suffix, and had no such field for a method call. The flag says the
 					-- field was written; the second says what it was.
-					tree:setFlag(index, FLAG.PARENS_KNOWN)
+					flags = bit.bor(flags, FLAG.PARENS_KNOWN)
 				end
-				if callCallee then tree:setCallCallee(index, callCallee) end
-				if hasParens then tree:setFlag(index, FLAG.HAS_PARENS) end
+				if callCallee then columns[base + COLUMN.b] = stringIds[callCallee] end
+				if hasParens then flags = bit.bor(flags, FLAG.HAS_PARENS) end
 			end
-			-- Arguments are a list of any length, so they are adopted by loop rather than passed.
+			if flags ~= 0 then columns[base + COLUMN.flags] = flags end
+			-- Arguments are a list of any length, so they are adopted by loop rather than passed,
+			-- and they are the call's children: one slice and one parent walk serve both.
 			if args then
-				tree:setArguments(index, args)
-				adopt(self, index, args)
+				setArgumentsAndChildren(self, index, args)
 			end
-			expressionIdx = index
-			self.lastKind = linkKind == AST.call and "call" or "index"
+				expressionIdx = index
+				self.lastKind = linkKind == AST.call and "call" or "index"
+			end
 		end
 
-		if expressionIdx == wrapper and groupIdx then
+			if expressionIdx == wrapper and groupIdx then
 			-- The parentheses are gone from the tree, but not from the program: `local a, b = (f())`
 			-- gives `a` one value, while `local a, b = f()` gives it all of them. The marker is what
-			-- lets a formatter put the pair back.
-			tree:setFlag(groupIdx, FLAG.GROUPED)
+			-- lets a formatter put the pair back. The wrapper that read the pair is not part of the
+			-- statement it was written in, so it is flagged as discarded for a walker to skip.
+			columns = tree.columns
+			local wrapperFlags = wrapper * STRIDE + COLUMN.flags
+			columns[wrapperFlags] = bit.bor(columns[wrapperFlags], FLAG.DISCARDED)
+			local groupFlags = groupIdx * STRIDE + COLUMN.flags
+			columns[groupFlags] = bit.bor(columns[groupFlags], FLAG.GROUPED)
 			return groupIdx
 		end
 		return expressionIdx

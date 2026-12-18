@@ -52,52 +52,13 @@ local SHIPPED_ORDER = { "patterns", "formats", "ffi" }
 ---@field text string the text lye reads — the lowered text, once a plugin has lowered it
 ---@field root string? the directory `lye.json` was read from, for a plugin with files of its own
 
---- What a plugin is handed when the analyzer is about to infer types: the parse tree, the
---- annotations the document wrote, and a way to name a call the way the analyzer does. It is the
---- same context for every plugin, in the order the workspace listed them. `parsed` is a
---- `lye.Tree`: nodes are integer ids, and `parsed:node(id)` makes a `lye.Node` handle.
----@class lye.plugin.TypeContext
----@field uri string? the document, when the caller knows one
----@field source string the document as the editor holds it
----@field text string the text lye reads
----@field root string? the directory a package's `lye.json` was read from
----@field parsed lye.Tree
----@field tokens lye.lexer.Tokens? the tokens the caller already scanned, when it has them: a hook that only has to rule a construct out can read them instead of the tree
----@field annotations lye.doc.File
----@field callName fun(node: lye.Node): string? the dotted name a call is written with
----@field moduleOf fun(name: string, at: integer?): lye.Type? the type a `require` of that name gives, when the caller can resolve modules
-
---- A plugin's answer to the type side of a document: the classes and aliases it declares, the
---- problems it found, and the hooks that resolve what the rest of the analysis cannot. A hook
---- table is built by `attach`, once the document's own namespace exists, so a contributed type
---- and a class the writer declared resolve against each other.
----@class lye.plugin.Types
----@field annotations lye.doc.File[]? extra annotations, one file per declaration block
----@field diagnostics { message: string, start: integer, stop: integer, severity: integer? }[]?
----@field attach fun(resolve: fun(name: string): lye.Type?): lye.plugin.TypeProviders?
-
---- The analyzer result the server hands a plugin. A plugin does not read its internals: the
---- answers it needs are the hooks on the context (`typeOf`, `ownerOf`, `callName`).
----@class lye.plugin.Analysis
-
---- What a plugin can answer about a document after the namespace is complete. Each hook is
---- optional; the first answer in plugin order wins. A `lye.Type` here is an arena handle, not
---- a table: `kind`, `is`, `field`, `display` and the rest of the methods are how it is read, and a
---- provider answers with a handle built by `lye-doc.type` (or one the analyzer handed it).
----@class lye.plugin.TypeProviders
----@field call fun(node: lye.Node): lye.Type? what a call to a construct this plugin knows gives, as a `lye.Type`
----@field field fun(base: lye.Type, baseName: string?, field: string, offset: integer): lye.Type? what a field read gives
----@field parameter fun(declaration: lye.Declaration): lye.Type? what a declaration's annotation does not say
----@field callbackReturns table<integer, lye.Type>? what a function literal given to C returns, by node id
----@field publishModule fun(moduleType: lye.Type)? what a dependent file needs carried by this module's interface, called once the interface is final
-
 --- Extra tokens, over the text lye reads.
 ---@class lye.plugin.TokenContext : lye.plugin.Context
 ---@field parsed lye.Tree
 ---@field analysis unknown
 ---@field map lye.plugin.Map the map from the text lye reads back to the document
----@field typeOf fun(nodeIdx: integer): lye.Type? what the analyzer worked out for a node
----@field ownerOf fun(held: lye.Type?): string? the table a value's fields come from, as its name
+---@field typeOf fun(nodeIdx: integer): integer? what the analyzer worked out for a node
+---@field ownerOf fun(held: integer?): string? the table a value's fields come from, as its name
 ---@field callName fun(node: lye.Node): string? the dotted name a call is written with
 
 --- One token a plugin wants an editor to colour, in the offsets of `context.source` — the document
@@ -164,15 +125,14 @@ local SHIPPED_ORDER = { "patterns", "formats", "ffi" }
 ---@class lye.plugin.Hooks
 ---@field extensions string[]? the file extensions its language is written in, without the dot:
 --- `{ "moon" }` says a `.moon` file is one lye should read through this plugin
----@field lower fun(context: lye.plugin.Context): lye.plugin.Edit[]?
----@field tokens fun(context: lye.plugin.TokenContext): lye.plugin.Span[]?
----@field types fun(context: lye.plugin.TypeContext): lye.plugin.Types?
----@field declarations fun(context: lye.plugin.TypeContext): lye.doc.File[]? the classes and aliases the document declares for the whole workspace, when that is cheaper to answer than `types`; without it the workspace reads `types(context).annotations`
----@field complete fun(context: lye.plugin.CompletionContext): lye.plugin.Completion[]?
----@field hover fun(context: lye.plugin.NavigationContext): string|lye.plugin.NavigationAnswer?
----@field definition fun(context: lye.plugin.NavigationContext): lye.plugin.NavigationAnswer?
----@field references fun(context: lye.plugin.NavigationContext): lye.plugin.NavigationAnswer[]?
----@field codeAction fun(context: lye.plugin.NavigationContext): lye.plugin.CodeAction[]?
+---@field lower (fun(context: lye.plugin.Context): lye.plugin.Edit[]?)?
+---@field tokens (fun(context: lye.plugin.TokenContext): lye.plugin.Span[]?)?
+---@field complete (fun(context: lye.plugin.CompletionContext): lye.plugin.Completion[]?)?
+---@field hover (fun(context: lye.plugin.NavigationContext): string|lye.plugin.NavigationAnswer?)?
+---@field definition (fun(context: lye.plugin.NavigationContext): lye.plugin.NavigationAnswer?)?
+---@field references (fun(context: lye.plugin.NavigationContext): lye.plugin.NavigationAnswer[]?)?
+---@field codeAction (fun(context: lye.plugin.NavigationContext): lye.plugin.CodeAction[]?)?
+---@field [string] unknown the hooks a version or extension of this module may add
 
 --- A loaded plugin: the hooks it answered with, and what a fault in one costs.
 ---@class lye.plugin.Spec: lye.plugin.Hooks
@@ -180,10 +140,9 @@ local SHIPPED_ORDER = { "patterns", "formats", "ffi" }
 ---@field path string? the file it came from, for a plugin of the workspace's own
 ---@field extensions string[]? the file extensions its language is written in, without the dot:
 --- `{ "moon" }` says a `.moon` file is one lye should read through this plugin
----@field lower fun(context: lye.plugin.Context): lye.plugin.Edit[]?
----@field tokens fun(context: lye.plugin.TokenContext): lye.plugin.Span[]?
----@field types fun(context: lye.plugin.TypeContext): lye.plugin.Types?
----@field complete fun(context: lye.plugin.CompletionContext): lye.plugin.Completion[]?
+---@field lower (fun(context: lye.plugin.Context): lye.plugin.Edit[]?)?
+---@field tokens (fun(context: lye.plugin.TokenContext): lye.plugin.Span[]?)?
+---@field complete (fun(context: lye.plugin.CompletionContext): lye.plugin.Completion[]?)?
 
 --- A file of the workspace's own, loaded the way a plugin file is: a Lua chunk that returns the
 --- hooks. `require` is reachable from it under the name the server's runtime gives it, which is
@@ -231,7 +190,7 @@ local function protect(hooks, name, path, report)
 		end
 		if #list > 0 then spec.extensions = list end
 	end
-	for _, hook in ipairs({ "lower", "tokens", "types", "declarations", "complete",
+	for _, hook in ipairs({ "lower", "tokens", "complete",
 		"hover", "definition", "references", "codeAction" }) do
 		local asked = hooks[hook]
 		if type(asked) == "function" then
@@ -256,6 +215,7 @@ end
 ---@param hooks lye.plugin.Hooks
 ---@param name string
 ---@param report fun(message: string)
+---@return lye.plugin.Spec
 function plugin.spec(hooks, name, report)
 	return protect(hooks, name, nil, report)
 end
@@ -488,65 +448,6 @@ function plugin.codeActions(specs, context)
 	return actions
 end
 
---- What each plugin contributes to the type side of a document, in the order it was asked. The
---- analyzer merges the annotations and diagnostics before it builds the namespace; `attach` is
---- called after, with the resolver, so a contributed class and a class the document declares mean
---- the same thing to one another. A fault in one hook is reported and that plugin answers nothing,
---- the same rule `lower` and `tokens` follow.
----@param specs lye.plugin.Spec[]
----@param context lye.plugin.TypeContext
----@param report fun(message: string)
----@return { name: string, types: lye.plugin.Types }[]
-function plugin.types(specs, context, report)
-	local out = {}
-	for _, spec in ipairs(specs) do
-		if spec.types then
-			local asked = spec.types(context)
-			if type(asked) == "table" then
-				local attach = asked.attach
-				if type(attach) == "function" then
-					local broken = false
-					---@param resolve fun(text: string): lye.Type?
-					function asked.attach(resolve)
-						if broken then return nil end
-						local ok, providers = pcall(attach, resolve)
-						if ok then return providers end
-						broken = true
-						report(string.format("plugin `%s`: types.attach is broken: %s", spec.name, providers))
-						return nil
-					end
-				end
-				out[#out + 1] = { name = spec.name, types = asked }
-			end
-		end
-	end
-	return out
-end
-
---- The classes and aliases a set of plugins declares for a document, without the providers used
---- while its body is typed. The workspace index reads these with the source's own annotations:
---- a type a plugin declares is a type of the workspace, exactly like a `---@class` the file wrote.
----@param specs lye.plugin.Spec[]
----@param context lye.plugin.TypeContext
----@param report fun(message: string)
----@return lye.doc.File[]
-function plugin.declarations(specs, context, report)
-	local files = {}
-	for _, spec in ipairs(specs) do
-		-- A plugin that can say what a file declares without typing it answers that: the workspace
-		-- reads every file, and the full `types` answer is the providers a body is typed with.
-		local declared
-		if spec.declarations then
-			declared = spec.declarations(context)
-		elseif spec.types then
-			local asked = spec.types(context)
-			declared = type(asked) == "table" and asked.annotations or nil
-		end
-		for _, file in ipairs(declared or {}) do files[#files + 1] = file end
-	end
-	return files
-end
-
 --- A key for what a set of plugins can say. The analyzer's answers are kept between runs, and a
 --- workspace that turned the ffi plugin off must not read what it said when it was on; the file a
 --- plugin of the workspace's own is read from is part of the key for the same reason. The answer is
@@ -555,6 +456,7 @@ end
 ---@type table<lye.plugin.Spec[], string>
 local digests = setmetatable({}, { __mode = "k" })
 ---@param specs lye.plugin.Spec[]?
+---@return string
 function plugin.digest(specs)
 	local held = specs and digests[specs]
 	if held then return held end

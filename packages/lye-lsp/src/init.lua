@@ -6,6 +6,10 @@
 	arguments, and returns the check and the report a caller drives itself.
 ]]
 
+-- Rule 11: a caller that requires this package gets the trace limits, the same ones the
+-- executable sets. The require is cached, so a process that loaded either gets one call.
+require("lye-lexer.jit")
+
 local check = require("lye-lsp.check")
 local report = require("lye-lsp.report")
 

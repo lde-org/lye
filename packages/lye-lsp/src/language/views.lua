@@ -2,184 +2,44 @@
 	Cached analysis views and the declarations each root contributes.
 ]]
 
-local timing = require("lye-lsp.timing")
-local classes = require("lye-doc.class")
+local timing = require("lye-lsp.trace")
 local framework = require("lye-framework")
-local Parser = require("lye-parser")
 local ast = require("lye-parser.ast")
 local AST_KIND, AST_STR = ast.KIND, ast.STR
-local analyzer = require("lye-analyzer")
-local platform = require("lye-analyzer.platform")
+local analyzer = require("lye-engine")
+local platform = require("lye-doc.platform")
+local guards = require("lye-lsp.check.guard")
 local requiresModule = require("lye-lsp.requires")
-local typeArena = require("lye-doc.arena")
-local types = require("lye-doc.type")
-local TYPE_KIND, TYPE_FLAG = types.KIND, types.FLAG
-local preludeModule = require("lye-lsp.language.prelude")
-local PRELUDE = preludeModule.PRELUDE
-local annotationEdits = require("lye-lsp.language.annotations")
 local packages = require("lye-lsp.language.packages")
+local config = require("lye-lsp.config")
+local cache = require("lye-lsp.cache")
+local fs = require("fs")
 
 
 local views = {}
 
-local function declarationsOf(file)
-	return classes.declare({ file }, PRELUDE)
-end
+---@class lye.ExtractEnv
+---@field names lye.engine.Result?
+---@field text string?
+---@field uri string?
+---@field index lye.framework.LineIndex?
+---@field encoding string?
+---@field definitionIndex lye.Definitions?
+---@field toRange (fun(start: integer, stop: integer): lye.lsp.Range)?
+---@field toPosition (fun(offset: integer): integer, integer)?
+---@field moduleFile (fun(name: string, from: string): string?)?
+---@field typeTarget (fun(name: string, uri: string): lye.DefinitionLocation?)?
+---@field pluginHover (fun(offset: integer): string|{ contents: string? }|nil)?
 
---- The classes and aliases every file in the workspace declares, each resolved to the type it
---- stands for.
----@param server lye.Server
----@return table<string, boolean|lye.Type>
-function views.workspaceDeclarations(server)
-	packages.useWorkspaceCache(server)
-	return server.declarations:workspace()
-end
-
---- The classes and aliases the modules linked into a package's `target/` declare, resolved.
----@param server lye.Server
----@param root string the package root
----@return table<string, boolean|lye.Type>
-function views.packageDeclarations(server, root)
-	return server.declarations:package(root)
-end
-
---- What a document is analysed against: the workspace, its package, and what each open document
---- declared.
----@param server lye.Server
----@param uri string? the document the names are for, which decides which package's modules count
----@return table<string, boolean|lye.Type>
-function views.declaredTypes(server, uri)
-	return server.declarations:view(uri)
-end
-
---- The declarations a document is read against, with the methods other files declare added to
---- their classes. The view is layered and shared, so the classes that gain a method are copied
---- rather than written into: one document's analysis must not change what the next one sees.
+--- The combined findings of one analysis: the parser's own problems, the analyzer's findings
+--- and the modules a require names but nothing provides. The list lives beside the parse tree
+--- because the tree resumes into the next parse and must not carry appended findings.
 ---@param server lye.Server
 ---@param uri string
----@return table<string, boolean|lye.Type> declared
----@return table<string, table<string, lye.Type>>? methods
-function views.declaredWithMethods(server, uri)
-	local declared = views.declaredTypes(server, uri)
-	local methods = server.workspaceIndex:methods()
-	if not next(methods) then return declared, methods end
-	local copies = {}
-	return setmetatable({}, {
-		__index = function(_, name)
-			local held = declared[name]
-			local known = types.asType(held)
-			if not known then return held end
-			if not known:is(TYPE_KIND.class) then return held end
-			local className = known:name() or name
-			local fields = methods[className]
-			if not fields then
-				local last = className:match("([^%.]+)$")
-				fields = last and methods[last] or nil
-			end
-			if not fields then return held end
-			local copy = copies[name]
-			if not copy then
-				copy = types.copy(known)
-				if not copy then return held end
-				for method, fn in pairs(fields) do
-					if copy:field(method) == nil then copy:setField(method, fn) end
-				end
-				copy:setFlag(TYPE_FLAG.WS_METHODS, true)
-				copies[name] = copy
-			end
-			return copy
-		end,
-	}), methods
-end
-
---- How many analyses are held. One is about eight megabytes for two thousand lines, and what an
---- editor has open is unbounded, so the least recently used is dropped and analysed again on the
---- next request for it — which costs one analysis, not correctness. Measured with four such
---- documents open: two held is 43 MiB where four is 61. The count is the cache's for now; the byte
---- budget is what replaces it.
----@param uri string
----@param from integer? the byte the change starts at, in the text the held parse was for
----@param server lye.Server
----@return lye.Tree?
-function views.analyze(server, uri, from)
-	---@type lye.framework.Document?
-	local document = server.server.documents:get(uri)
-	if not document then return nil end
-	local view = packages.view(server, uri)
-	if not view then return nil end
-	-- The first analysis of a cold session needs the whole require closure worked out, and the
-	-- resolution it does on demand is one module at a time. Do the closure in the thread pool
-	-- first; a warm session, a small closure or one with no pool to run it leaves this as it was.
-	require("lye-lsp.modules.prewarm").first(server, uri, view.text)
-	local started = timing.now()
-	local incremental = os.getenv("LYE_INCREMENTAL") ~= "0"
-	---@type integer?
-	local fromOffset = incremental and from or nil
-
-	-- Resume from the tree the held parse left. A lowered document is analysed as it stands:
-	-- resuming at an offset of the text the editor holds would be resuming from a text this
-	-- analysis never read.
-	local resume
-	if incremental and fromOffset and view.map:isEmpty() then
-		local held = server.cache.parsed[uri]
-		if held then resume = Parser.resumeAt(held.parsed, fromOffset) end
-	end
-
-	local declaredStarted = timing.now()
-	local declared, methods = views.declaredWithMethods(server, uri)
-	timing.detail("declared-types", declaredStarted)
-
-	-- The counters are the analyzer's plain table: it measures its phases with `os.clock`, and
-	-- nothing here is asked for unless a timing run wants to read it.
-	local counters = timing.detailed() and {} or nil
-	local options
-	if incremental then
-		options = {
-			uri = uri, previous = server.cache.previous[uri], from = fromOffset,
-			incremental = true, reuse = true, rebase = true, counters = counters,
-			declarationsVersion = server.declarations.generation,
-			modulesVersion = server.modules.version,
-			methods = methods,
-			target = packages.target(server, uri),
-		}
-	else
-		-- The cold path: the previous result and the offset are not offered at all.
-		options = {
-			uri = uri, incremental = false, counters = counters,
-			declarationsVersion = server.declarations.generation,
-			modulesVersion = server.modules.version,
-			methods = methods,
-			target = packages.target(server, uri),
-		}
-	end
-
-	---@param name string
-	local function moduleAt(name) return packages.moduleType(server, name, uri) end
-	---@param message string
-	local function reportPlugin(message) server.server:log(message, framework.LOG.warning) end
-	local analysisStarted = timing.now()
-	-- What the analysis costs the session is its rows, not its source: a 53 KB document of a real
-	-- project holds half a million. The cache's budget is charged by that, so a session with a
-	-- large document open keeps fewer analyses instead of holding the arena at its peak.
-	local arenaBefore = typeArena.global():stats().live
-	local names = analyzer.analyze(view.text, PRELUDE, declared, moduleAt,
-	resume, server.cache:annotationsFor(uri, view.text), nil, packages.isDefinition(server, uri),
-	view.specs, reportPlugin, options)
-	names.arenaRows = math.max(0, typeArena.global():stats().live - arenaBefore)
-	timing.detail("analyzer-call", analysisStarted, "bytes=%d rows=%d", #view.text, names.arenaRows)
-	if counters then
-		timing.detail("analyzer-phases", analysisStarted,
-		"parse=%.1f checks=%.1f checkCalls=%.1f typing=%.1f typing2=%.1f inferParams=%.1f contextual=%.1f scopes=%.1f setup=%.1f reuse=%.1f finalize=%.1f",
-		(counters.parse or 0) * 1000, (counters.checkReport or 0) * 1000,
-		(counters.checkCalls or 0) * 1000, (counters.typing or 0) * 1000,
-		(counters.typing2 or 0) * 1000, (counters.inferParams or 0) * 1000,
-		(counters.contextual or 0) * 1000, (counters.scopes or 0) * 1000,
-		(counters.itemsBuild or 0) * 1000 + (counters.itemIndexes or 0) * 1000
-		+(counters.declare or 0) * 1000 + (counters.methods or 0) * 1000,
-		(counters.reuseTime or 0) * 1000, (counters.finalize or 0) * 1000)
-	end
-	local parsed = names.parser
-
+---@param parsed lye.Tree
+---@param names lye.engine.Result
+---@return lye.parser.Problem[]
+local function combineDiagnostics(server, uri, parsed, names)
 	-- Type errors from annotations belong in the same list as syntax errors, but the parse tree is
 	-- the parser's own: it is what the next text resumes from, and a diagnostic the analyzer
 	-- appended here would be carried into that parse and appended again. So the combined list
@@ -188,50 +48,196 @@ function views.analyze(server, uri, from)
 	local diagnostics = {}
 	for index = 1, #parsed.diagnostics do diagnostics[index] = parsed.diagnostics[index] end
 	for _, entry in ipairs(names.diagnostics) do
-		diagnostics[#diagnostics + 1] = entry --[[@as lye.parser.Problem]]
+		diagnostics[#diagnostics + 1] = entry
 	end
 	-- A `require` naming a module neither the workspace, its packages, nor the definitions
 	-- provide is not typed; the reader is told rather than every use becoming unknown.
+	local inactive = platform.inactiveForTree(parsed, packages.target(server, uri))
+	local file = names.file
+	local resolveGuard = file ~= nil and file.ws ~= nil and file.sigFile ~= nil
+		and guards.resolver(file.ws.sig, file.sigFile, file.skeleton) or nil
 	for at = 1, parsed:kindCount(AST_KIND.call) do
 		local node = parsed:kindAt(AST_KIND.call, at)
 		if parsed:calleeId(node) == AST_STR.require and parsed:argCount(node) >= 1 then
 			local argument = parsed:argAt(node, 1)
 			local name = parsed:value(argument)
+			local atOffset = parsed:start(node)
+			-- A platform guard that names a feature's own platform counts it for this require:
+			-- the arm runs on that platform even when the configured target is another one.
+			local guard = platform.guardAt(parsed, atOffset, resolveGuard)
 			if parsed:kind(argument) == AST_KIND.string and type(name) == "string"
-			and not packages.moduleFile(server, name, uri)
+			and not packages.moduleFile(server, name, uri, guard)
 			-- A failure `pcall` catches is not a fault, and a branch this target cannot run is
 			-- not part of the program: neither is told the module is missing.
 			and not requiresModule.isGuarded(parsed, node)
-			and not platform.covers(names.inactive or {}, parsed:start(node)) then
+			and not platform.covers(inactive, atOffset) then
 				-- A module a feature flag gated is not missing by accident: say which flag opens it.
-				local message = packages.unavailableMessage(server, name, uri)
-					or string.format("module `%s` is not found", name)
-				diagnostics[#diagnostics + 1] = {
+				local message = packages.unavailableMessage(server, name, uri, guard)
+					or string.format("cannot find module `%s`", name)
+				---@type lye.parser.Problem
+				local problem = {
 					message = message,
-					severity = 1, code = "missing-module",
-					start = parsed:start(argument), stop = parsed:stop(argument),
-				} --[[@as lye.parser.Problem]]
+					severity = 1, code = "unresolved-module",
+					start = atOffset, stop = atOffset,
+				}
+				diagnostics[#diagnostics + 1] = problem
 			end
 		end
 	end
 	-- An inactive module of the package is not part of the program for this target: its code is
 	-- not shipped, so nothing about it is reported. The parse still happened, for the views.
 	if packages.isInactiveFile(server, uri) then diagnostics = {} end
-	server.analysisDiagnostics[parsed] = diagnostics
-	if names.doc then
-		server.declaredBy[uri] = declarationsOf(names.doc)
-		-- The declarations of the new text are the open-document layer every view reads.
-		server.declarations:declared(uri, server.declaredBy[uri])
-	end
-	server.cache:store(uri, names, view, server.epoch, names.arenaRows)
-	-- What this text declares, kept for the next edit: an edit that does not touch an annotation
-	-- leaves it standing, and recomputing it over the whole document is a cost a keystroke should
-	-- not carry. The first analysis of a document pays it once.
-	if view.map:isEmpty() then
-		server.annotationFingerprints = server.annotationFingerprints or {}
-		if server.annotationFingerprints[uri] == nil then
-			server.annotationFingerprints[uri] = annotationEdits.annotationFingerprint(view.text)
+	return diagnostics
+end
+
+--- The combined findings of one analysis, computed on first ask. A deferred open leaves this
+--- for the pass that publishes it.
+---@param server lye.Server
+---@param uri string
+---@param parsed lye.Tree
+---@param names lye.engine.Result
+---@return lye.parser.Problem[]
+function views.combinedDiagnostics(server, uri, parsed, names)
+	local held = server.analysisDiagnostics[parsed]
+	if held ~= nil then return held end
+	held = combineDiagnostics(server, uri, parsed, names)
+	server.analysisDiagnostics[parsed] = held
+	return held
+end
+
+--- Rebuild a document's diagnostics from the engine result without extracting declarations.
+--- Background progress publishes from here: declaration extraction is a full doc parse and must
+--- stay off the path a request waits behind.
+---@param server lye.Server
+---@param uri string
+---@return lye.Tree?
+function views.refreshDiagnostics(server, uri)
+	local names = server.names and server.names[uri]
+	local parsed = names and names.parser
+	if names == nil or parsed == nil then return nil end
+	server.analysisDiagnostics[parsed] = combineDiagnostics(server, uri, parsed, names)
+	return parsed
+end
+
+--- How many analyses are held. One is about eight megabytes for two thousand lines, and what an
+--- editor has open is unbounded, so the least recently used is dropped and analysed again on the
+--- next request for it — which costs one analysis, not correctness. Measured with four such
+--- documents open: two held is 43 MiB where four is 61. The count is the cache's for now; the byte
+--- budget is what replaces it.
+---@param server lye.Server
+---@param uri string
+---@param from integer? the byte the change starts at, in the text the held parse was for
+---@param deferChecks boolean? leave bodies for the step cursor
+---@param light boolean? a request that reads one body only
+---@return lye.Tree?
+function views.analyze(server, uri, from, deferChecks, light)
+	---@type lye.framework.Document?
+	local document = server.server.documents:get(uri)
+	if not document then return nil end
+	local view = packages.view(server, uri)
+	if not view then return nil end
+	-- The first analysis of a cold session needs the whole require closure worked out, and the
+	-- resolution it does on demand is one module at a time. Do the closure in the thread pool
+	-- first; a warm session, a small closure or one with no pool to run it leaves this as it was.
+	local started = timing.now()
+	local incremental = os.getenv("LYE_INCREMENTAL") ~= "0"
+	---@type integer?
+	local fromOffset = incremental and from or nil
+
+	-- Resume from the tree the held parse left. A lowered document is analysed as it stands:
+	-- resuming at an offset of the text the editor holds would be resuming from a text this
+	-- analysis never read.
+	local engineEdit
+	if incremental and view.map:isEmpty() then
+		local span = server.cache.spans[uri]
+		local held = server.cache.parsed[uri]
+		if span ~= nil and held ~= nil then
+			local stop = #view.text - span.suffix
+			local removed = #held.source - span.prefix - span.suffix
+			if stop >= span.from - 1 and removed >= 0 then
+				engineEdit = {
+					start = span.from, delete = removed,
+					text = view.text:sub(span.from, stop),
+				}
+			end
 		end
+	end
+
+	-- The counters are the analyzer's plain table: it measures its phases with `os.clock`, and
+	-- nothing here is asked for unless a timing run wants to read it.
+	local counters = timing.detailed() and {} or nil
+	local options
+	if incremental then
+		options = {
+			uri = uri, previous = server.cache.previous[uri], from = fromOffset,
+			engineEdit = engineEdit, deferChecks = deferChecks == true,
+			incremental = true, reuse = true, rebase = true, counters = counters,
+			root = server.server:rootFor(uri) or server.server.rootPath,
+			target = packages.target(server, uri),
+		}
+	else
+		-- The cold path: the previous result and the offset are not offered at all.
+		options = {
+			uri = uri, incremental = false, counters = counters, deferChecks = deferChecks == true,
+			root = server.server:rootFor(uri) or server.server.rootPath,
+			target = packages.target(server, uri),
+		}
+	end
+
+	-- The signature cache lives under the session's cache directory. Only dependencies are
+	-- written to it (the idle pass does that); an opened document is always read from its text.
+	if cache.enabled() then
+		options.cacheDir = cache.root() .. "/signatures"
+	end
+
+	local settings = config.forPath(packages.packageRoot(server, uri), server.server:rootFor(uri))
+	local policy = config.policy(settings)
+	if policy ~= nil then
+		options.strict = policy.strict == true
+		local severities = {}
+		for code, severity in pairs(policy.severity or {}) do
+			if severity ~= nil then severities[code] = severity end
+		end
+		for code in pairs(policy.disable or {}) do severities[code] = 0 end
+		options.severities = severities
+	end
+
+	-- The plugin toggle for the FFI dialect; module resolution belongs to the engine resolver.
+	local ffiOn = true
+	for _, entry in ipairs(packages.pluginConfig(server, uri)) do
+		if entry == "!ffi" then ffiOn = false end
+	end
+	options.engineFFI = ffiOn
+
+	local analysisStarted = timing.now()
+	-- What the analysis costs the session is its rows, not its source: a 53 KB document of a real
+	-- project holds half a million. The cache's budget is charged by that, so a session with a
+	-- large document open keeps fewer analyses instead of holding the arena at its peak.
+	options.isDefinition = packages.isDefinition(server, uri)
+	local names = analyzer.analyzeDocument(view.text, options)
+	local parsed = names.parser
+
+	-- A deferred layout owes no diagnostics yet: the idle pass that completes its checks is the
+	-- first reader, and resolving every `require` here would make the first answer pay a module
+	-- scan nothing has asked to see.
+	local diagnostics
+	if deferChecks ~= true then
+		diagnostics = combineDiagnostics(server, uri, parsed, names)
+		server.analysisDiagnostics[parsed] = diagnostics
+	else
+		-- The same tree is handed back when the text did not change (a dependency changed, a
+		-- same-text reopen), so a list keyed by it may describe an older answer. Clear it here;
+		-- the pass that publishes this layout computes the current one.
+		server.analysisDiagnostics[parsed] = nil
+	end
+	server.cache:store(uri, names, view, server.epoch)
+	-- The engine's check set may still be pending: the next idle tick completes it and
+	-- publishes, and the deferred pass itself must not publish stale findings.
+	server.deferredChecks = server.deferredChecks or {}
+	server.deferredChecks[uri] = names.file ~= nil and names.file.checkPending == true
+	if deferChecks then
+		server.deferredEpoch = server.deferredEpoch or {}
+		server.deferredEpoch[uri] = server.epoch
 	end
 	if server.fastTokens_ then server.fastTokens_[uri] = nil end
 	server.dirty[uri] = nil
@@ -239,19 +245,45 @@ function views.analyze(server, uri, from)
 	local items, reused = 0, 0
 	if counters then items, reused = counters.items or 0, counters.reused or 0 end
 	timing.detail("analyze", started, "bytes=%d resumed=%s items=%s reused=%s",
-	#view.text, resume and "1" or "0", tostring(items), tostring(reused))
+	#view.text, engineEdit ~= nil and "1" or "0", tostring(items),
+	tostring(reused))
 	return parsed
 end
 
+--- Analyse a document for a request that reads one body: the text is laid out, and the body's
+--- own query checks it, so the request never waits for the rest of the file or workspace.
+---@param server lye.Server
+---@param uri string
+---@return lye.Tree?
+function views.ensureForFeature(server, uri)
+	return views.analyze(server, uri, nil, true)
+end
+
 --- Enforce the analysis budget after an answer has been published, and say what it holds when
---- `LYE_TIMING=1` asks. It is never called between an analysis and its diagnostics: an evicted
+--- `LYE_TRACE=timing` asks. It is never called between an analysis and its diagnostics: an evicted
 --- document is a full-parse miss on the next request, not a missing answer on this one.
 ---@param server lye.Server
+---@return nil
 function views.evictCache(server)
 	local started = timing.now()
 	local stats = server.cache:evict()
 	timing.detail("cache", started, "entries=%d bytes=%d analyses=%d analysisBytes=%d parsedBytes=%d",
 	stats.entries, stats.bytes, stats.analyses, stats.analysisBytes, stats.parsedBytes)
+end
+
+--- The live analysis for a feature request, creating it on demand. `analysed` also requires
+--- the checked-variables answer, which a just-parsed document does not have yet.
+---@param server lye.Server
+---@param uri string
+---@param analysed boolean?
+---@return lye.engine.Result?
+function views.featureNames(server, uri, analysed)
+	local held = server.names
+	local names = held and held[uri]
+	if names ~= nil and (not analysed or names.variables) then return names end
+	views.ensureForFeature(server, uri)
+	held = server.names
+	return held and held[uri]
 end
 
 ---@param server lye.Server

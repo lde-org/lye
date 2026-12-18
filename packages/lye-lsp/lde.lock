@@ -26,17 +26,20 @@
 		"lde-test": {
 			"path": "../../../lde/packages/lde-test"
 		},
-		"lye-analyzer": {
-			"path": "../lye-analyzer"
-		},
 		"lye-cdef": {
 			"path": "../lye-cdef"
+		},
+		"lye-check": {
+			"path": "../lye-check"
 		},
 		"lye-defs": {
 			"path": "../lye-defs"
 		},
 		"lye-doc": {
 			"path": "../lye-doc"
+		},
+		"lye-engine": {
+			"path": "../lye-engine"
 		},
 		"lye-framework": {
 			"path": "../lye-framework"
@@ -47,6 +50,9 @@
 		"lye-lexer": {
 			"path": "../lye-lexer"
 		},
+		"lye-lower": {
+			"path": "../lye-lower"
+		},
 		"lye-parser": {
 			"path": "../lye-parser"
 		},
@@ -56,8 +62,23 @@
 		"lye-plugin-require": {
 			"path": "../lye-plugin-require"
 		},
+		"lye-prelude": {
+			"path": "../lye-prelude"
+		},
+		"lye-resolve": {
+			"path": "../lye-resolve"
+		},
 		"lye-rpc": {
 			"path": "../lye-rpc"
+		},
+		"lye-signature": {
+			"path": "../lye-signature"
+		},
+		"lye-skeleton": {
+			"path": "../lye-skeleton"
+		},
+		"lye-types": {
+			"path": "../lye-types"
 		},
 		"path": {
 			"branch": "master",
@@ -87,6 +108,6 @@
 			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "daed8ecdd51de4be",
+	"manifestHash": "1f436f1928f0dede",
 	"version": "1"
 }

@@ -39,7 +39,7 @@ stdio.EOF = -1
 local BUFFER_SIZE = 65536
 
 ---@class lye.rpc.Chunk
----@field buf ffi.cdata*
+---@field buf ffi.array<ffi.char>
 ---@field n integer how many bytes are held
 ---@field capacity integer how many bytes fit before the buffer has to grow
 local Chunk = {}
@@ -61,7 +61,6 @@ stdio.Chunk = Chunk
 local function grow(chunk)
 	local capacity = chunk.capacity * 2
 	local buf = ffi.new("char[?]", capacity)
-	---@cast buf ffi.cdata*
 	ffi.copy(buf, chunk.buf, chunk.n)
 	chunk.buf, chunk.capacity = buf, capacity
 end
@@ -69,6 +68,7 @@ end
 --- Only a read that returns nothing at all is the end of the stream, so a short read is
 --- handled where it happens rather than being mistaken for one.
 ---@param chunk lye.rpc.Chunk
+---@return integer
 function stdio.read(chunk)
 	if chunk.n == chunk.capacity then grow(chunk) end
 	local got = tonumber(C.read(0, chunk.buf + chunk.n, chunk.capacity - chunk.n)) or 0
@@ -87,6 +87,7 @@ end
 
 ---@param chunk lye.rpc.Chunk
 ---@param n integer
+---@return nil
 function stdio.consume(chunk, n)
 	if n <= 0 then return end
 	if n >= chunk.n then
@@ -98,6 +99,7 @@ function stdio.consume(chunk, n)
 end
 
 ---@param s string
+---@return nil
 function stdio.write(s)
 	local len, sent = #s, 0
 	while sent < len do
@@ -108,6 +110,7 @@ function stdio.write(s)
 end
 
 ---@param code integer
+---@return nil
 function stdio.exit(code)
 	C.exit(code)
 end

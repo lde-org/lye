@@ -5,10 +5,13 @@
 arg = {}
 
 ---Raises an error if the value of its argument v is false (i.e., `nil` or `false`); otherwise, returns all its arguments. In case of error, `message` is the error object; when absent, it defaults to `"assertion failed!"`
+---@overload fun(v: false|nil, message?: any, ...: any): never
+---@generic T
+---@param v T
+---@param message? any
 ---@return T
 ---@return any ...
----@return v is -false|nil
-function assert<T>(v?: T, message?: any, ...: any) end
+function assert(v, message, ...) end
 
 ---This function is a generic interface to the garbage collector. It performs different functions according to its first argument, opt:
 ---
@@ -20,14 +23,15 @@ function assert<T>(v?: T, message?: any, ...: any) end
 ---* `"setpause"`: sets arg as the new value for the pause of the collector (see §2.10). Returns the previous value for pause.
 ---* `"setstepmul"`: sets arg as the new value for the step multiplier of the collector (see §2.10). Returns the previous value for step.
 ---
----@overload fun(opt?: "collect")
----@overload fun(opt: "stop")
----@overload fun(opt: "restart")
+---@overload fun(opt?: "collect"|"stop"|"restart"): integer
 ---@overload fun(opt: "count"): number
----@overload fun(opt: "step", arg: integer): true
----@overload fun(opt: "setpause", arg: integer): integer
----@overload fun(opt: "setstepmul", arg: integer): integer
-function collectgarbage(...) end
+---@overload fun(opt: "step", arg?: integer): boolean
+---@overload fun(opt: "isrunning"): boolean
+---@overload fun(opt: "setpause"|"setstepmul", arg?: integer): integer
+---@param opt? "collect"|"stop"|"restart"|"count"|"step"|"isrunning"|"setpause"|"setstepmul"
+---@param arg? integer
+---@return number|boolean
+function collectgarbage(opt, arg) end
 
 ---How much memory the collector has taken, in kilobytes. Lua 5.1 and LuaJIT only, and the same
 ---number `collectgarbage("count")` gives.
@@ -49,6 +53,7 @@ function error(message: any, level?: integer): never end
 
 ---A global variable (not a function) that holds the global environment (see §2.2). Lua itself does not use this variable; changing its value does not affect any environment, nor vice versa.
 ---@class _G
+---@type _G
 _G = {}
 
 ---Returns the current environment in use by the function. `f` can be a Lua function or a number that specifies the function at that stack level.
@@ -56,8 +61,11 @@ _G = {}
 function getfenv(f?: integer|function): table<string, any> end
 
 ---If object does not have a metatable, returns nil. Otherwise, if the object's metatable has a __metatable field, returns the associated value. Otherwise, returns the metatable of the given object.
+---@generic T
+---@param object T
+---@return T["__metatable"]?
 ---@nodiscard
-function getmetatable(object: any): lye.Metatable<any>? end
+function getmetatable(object) end
 
 ---Returns three values (an iterator function, the table `t`, and `0`) so that the construction
 ---```lua
@@ -129,12 +137,13 @@ function pairs<T: table, K, V>(t: T) end
 
 ---Calls the function `f` with the given arguments in *protected mode*. This means that any error inside `f` is not propagated; instead, `pcall` catches the error and returns a status code. Its first result is the status code (a boolean), which is true if the call succeeds without errors. In such case, `pcall` also returns all results from the call, after this first result. In case of any error, `pcall` returns `false` plus the error object.
 ---
----@overload fun<T>(f: fun(...): T): boolean, T
----@overload fun(f: function, ...: any): boolean, any
+---@overload fun<T>(noescape f: fun(...): T, ...: any): boolean, T
 ---@return boolean success
----@return any result
+---@return T result
 ---@return any ...
-function pcall(f: function, arg1?: any, ...: any) end
+---@param noescape f fun(...): any
+---@forward f ...
+function pcall<T>(f, arg1?: any, ...: any) end
 
 ---Receives any number of arguments and prints their values to `stdout`, converting each argument to a string following the same rules of `tostring.`
 ---The function print is not intended for formatted output, but only as a quick way to show a value, for instance for debugging. For complete control over the output, use `string.format` and `io.write.`
@@ -216,12 +225,15 @@ _VERSION = "Lua 5.1"
 
 
 ---Calls function `f` with the given arguments in protected mode with a new message handler.
----@overload fun<T>(f: fun(...): T, msgh: fun(message: any): any, ...: any): boolean, T
----@overload fun(f: function, msgh: fun(message: any): any, ...: any): boolean, any
+---@overload fun<T>(noescape f: fun(...): T, noescape msgh: fun(message: any): any, ...: any): boolean, T
+---@overload fun(noescape f: fun(...): any, noescape msgh: fun(message: any): any, ...: any): boolean, any
 ---@return boolean success
 ---@return any result
 ---@return any ...
-function xpcall(f: function, msgh: fun(message: any): any, arg1?: any, ...: any) end
+---@param noescape f fun(...): any
+---@param noescape msgh fun(message: any): any
+---@forward f msgh ...
+function xpcall(f, msgh, arg1?: any, ...: any) end
 
 ---Returns the elements from the given `list`. This function is equivalent to
 ---```lua
@@ -237,6 +249,7 @@ function unpack(list: { [integer]: T }, i?: integer, j?: integer) end
 ---@return T...
 ---@nodiscard
 function unpack(list: { [integer]: T }) end
+
 ---@class lye.Metatable<T: table> the fields Lua consults for the operations a value does not
 ---@field __index? table|fun(self: T, key: any): any read a field the value does not have
 ---@field __newindex? table|fun(self: T, key: any, value: any) write a field the value does not have

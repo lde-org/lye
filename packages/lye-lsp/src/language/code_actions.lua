@@ -5,10 +5,10 @@
 local json = require("lye-json")
 local doc = require("lye-doc")
 local position = require("lye-framework.position")
-local analyzer = require("lye-analyzer")
+local analyzer = require("lye-engine")
 local plugin = require("lye-plugin")
-local TYPE_KIND = require("lye-doc.type").KIND
-local syntax = require("lye-lsp.language.names")
+local TYPE_KIND = require("lye-types").KIND
+local syntax = require("lye-lsp.language.semantic_map")
 local packages = require("lye-lsp.language.packages")
 local positions = require("lye-lsp.language.positions")
 
@@ -17,22 +17,22 @@ local code_actions = {}
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.Location[]
 function code_actions.onImplementation(server, params)
 	local uri, text, index, names, offset = positions.resolvePosition(server, params)
 	if not uri or not text or not index or not names or not offset then return json.array() end
 
 	local variable = analyzer.lookupAt(names, syntax.nameAt(names.parser, offset) or "", offset)
 	local held = variable and analyzer.typeAt(names, variable, offset)
-	if not held or not held:is(TYPE_KIND.class) then return json.array() end
-	local heldName = held:name()
+	if not held or not analyzer.isKind(held, TYPE_KIND.class) then return json.array() end
+	local heldName = analyzer.display(held):match("^([^<]+)") or analyzer.display(held)
 
-	local out = json.array() --[[@as lye.lsp.Location[] ]]
+	local out = json.array()
+	if names.doc == nil then return out end
 	local namespace = doc.classes.read(names.doc)
 	local node = syntax.nodeAt(names, offset)
 	local field = node and names.parser:field(node) or nil
 	for className, class in pairs(namespace.classes) do
-		---@cast className string
-		---@cast class lye.doc.Class
 		local parent = class.parent and class.parent:match("^([%w_%.]+)") or nil
 		-- A child class implements its parent, and a child's method implements the one it overrides.
 		local matches = parent == heldName
@@ -71,7 +71,11 @@ function code_actions.onCodeAction(server, params)
 	local uri = params.textDocument?.uri
 	local actions = json.array()
 	for _, diagnostic in ipairs(params.context?.diagnostics or {}) do
-		local name = (diagnostic.message or ""):match("^unused local `([%w_]+)`$")
+		-- The published diagnostic carries the local's name as structured data, which the client
+		-- returns with the code-action request; the message wording is not a contract.
+		local data = diagnostic.data
+		local name = diagnostic.code == "unused-local" and type(data) == "table"
+			and type(data.name) == "string" and data.name ~= "" and data.name or nil
 		if name then
 			actions[#actions + 1] = {
 				title = string.format("Mark `%s` as deliberately unused", name),

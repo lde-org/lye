@@ -70,16 +70,10 @@ end
 
 position.lineAt = lineAt
 
----@param index lye.framework.LineIndex
----@param line integer
----@return integer?
-function position.lineStart(index, line)
-	return index.starts[line + 1]
-end
-
 ---@param text string
 ---@param index lye.framework.LineIndex
 ---@param line integer
+---@return string
 function position.lineText(text, index, line)
 	local start = index.starts[line + 1]
 	if not start then return "" end
@@ -142,6 +136,7 @@ end
 ---@param line integer
 ---@param character integer
 ---@param encoding string
+---@return integer
 function position.toOffset(text, index, line, character, encoding)
 	local start = index.starts[line + 1]
 	if not start then return index.length + 1 end

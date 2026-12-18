@@ -16,12 +16,15 @@ local lexer = require("lye-lexer")
 
 local T = lexer.KIND
 local AST = ast.KIND
+local FLAG = ast.FLAG
+local STRIDE, COLUMN = ast.STRIDE, ast.COLUMN
 
 local COMPOUND = Parser.COMPOUND
 
 local emit, check, accept = build.emit, tokens.check, tokens.accept
 local skipComments, expect, lastStop = tokens.skipComments, tokens.expect, tokens.lastStop
 local parseName, declare = tokens.parseName, build.declare
+local activateDeclaration = build.activateDeclaration
 local adopt, setInitializer = build.adopt, build.setInitializer
 local isBlockEnd = build.isBlockEnd
 local parseExpression, parsePrefix = expressions.parseExpression, expressions.parsePrefix
@@ -47,16 +50,36 @@ local function fillRemainingValues(self, first, count, valueIdxs)
 	end
 end
 
+--- Emit the base name of a dotted function statement as a name node, with its binding. The
+--- lowering needs to know whether the receiver is a local, an upvalue or a global, and this is
+--- the one place that can answer it while the scope is known. The rest of the path stays a field.
+---@param self lye.parser.Parser
+---@param name string
+---@param token integer
+---@return integer
+local function emitBase(self, name, token)
+	local tree = self.tree
+	local nameId = tree:intern(name)
+	local index = emit(self, AST.prefix, self.starts[token], self.stops[token])
+	tree.columns[index * STRIDE + COLUMN.a] = nameId
+	tree.binding[index] = self.names[nameId] or 0
+	return index
+end
+
 ---@return string? name
 ---@return integer? token index
 ---@return boolean isMethod
+---@return integer? baseIdx the name node of a dotted name's base, nil for a plain name
 ---@param self lye.parser.Parser
 function declarations.parseFunctionName(self)
 	local name, token = parseName(self)
-	if not name then return nil, token, false end
+	if not name then return nil, token, false, nil end
 
+	local baseName, baseToken = name, token
 	local full = name
+	local isDotted = false
 	while accept(self, ".") do
+		isDotted = true
 		local field, fieldToken = parseName(self)
 		if not field then break end
 		full = full .. "." .. field
@@ -65,6 +88,7 @@ function declarations.parseFunctionName(self)
 
 	local isMethod = false
 	if accept(self, ":") then
+		isDotted = true
 		local method, methodToken = parseName(self)
 		if method then
 			full = full .. ":" .. method
@@ -72,7 +96,11 @@ function declarations.parseFunctionName(self)
 		end
 		isMethod = true
 	end
-	return full, token, isMethod
+	local baseIdx
+	if isDotted then
+		baseIdx = emitBase(self, baseName, baseToken --[[@as integer ]])
+	end
+	return full, token, isMethod, baseIdx
 end
 
 ---@param self lye.parser.Parser
@@ -82,9 +110,14 @@ function declarations.parseFunctionStatement(self)
 	local start, startIdx = self.starts[self.index], self.index
 	expect(self, "function")
 
-	local name, token, isMethod = declarations.parseFunctionName(self)
+	local name, token, isMethod, baseIdx = declarations.parseFunctionName(self)
 	if name and token then
-		declare(self, name, name:find("[%.:]") and "field" or "global", token, true)
+		-- A global function declaration names one variable for the whole workspace, so it is not
+		-- made visible here: every reference to a name without a local declaration binds 0 and is
+		-- resolved by name in the global index. Activating it would make a reference depend on
+		-- whether it sits after the declaration in the same scope.
+		local qualifier = name:find("[%.:]") and "field" or "global"
+		declare(self, name, qualifier, token, true)
 	end
 	local declarationIdx = self.lastDeclaration
 	if declarationIdx then tree:setDeclarationAnchor(declarationIdx, startIdx) end
@@ -92,6 +125,10 @@ function declarations.parseFunctionStatement(self)
 	local generics = self.definition and skipGenerics(self) or nil
 	local bodyIdx = parseFunctionBody(self, start, isMethod, name, false, generics, true)
 	if declarationIdx then setInitializer(self, declarationIdx, "function", bodyIdx) end
+	if baseIdx then
+		tree:setFunctionBase(bodyIdx, baseIdx)
+		tree:setParent(baseIdx, bodyIdx)
+	end
 	return bodyIdx
 end
 
@@ -105,7 +142,8 @@ function declarations.parseLocal(self, start)
 	if accept(self, "function") then
 		local name, token = parseName(self)
 		if name and token then
-			declare(self, name, "local", token, true)
+			local declaration = declare(self, name, "local", token, true)
+			activateDeclaration(self, declaration)
 		end
 		local declarationIdx = self.lastDeclaration
 		if declarationIdx then tree:setDeclarationAnchor(declarationIdx, startIdx) end
@@ -119,8 +157,8 @@ function declarations.parseLocal(self, start)
 
 	local first, count = nil, 0
 	local declared = {}
-	repeat
-		local name, token = parseName(self)
+	local name, token = parseName(self)
+	while true do
 		if name and token then
 			local declaration = declare(self, name, "local", token, nil, count + 1)
 			declared[#declared + 1] = declaration
@@ -148,7 +186,9 @@ function declarations.parseLocal(self, start)
 		else
 			more = accept(self, ",")
 		end
-	until not more
+		if not more then break end
+		name, token = parseName(self)
+	end
 
 	-- The initializer expressions become this statement's children, listed explicitly.
 	local valueIdxs = {}
@@ -171,11 +211,21 @@ function declarations.parseLocal(self, start)
 	-- The names the explicit list does not reach take the last expression's values.
 	fillRemainingValues(self, first, count, valueIdxs)
 
+	-- The names become visible only now: `local x = x` reads the outer `x` in its initializer,
+	-- which is what Lua does, so the declaration cannot shadow it before the values are read.
+	for index = 1, #declared do
+		activateDeclaration(self, declared[index])
+	end
+
 	-- The statement's first token is the anchor: an annotation describes a declaration when it
 	-- is the comment right before it, which is a question about tokens, not offsets.
 	if first then
-		for index = first, first + count - 1 do
-			tree:setDeclarationAnchor(index, startIdx)
+		if count == 1 then
+			tree:setDeclarationAnchor(first, startIdx)
+		else
+			for index = first, first + count - 1 do
+				tree:setDeclarationAnchor(index, startIdx)
+			end
 		end
 	end
 	local localIdx = emit(self, AST.localName, start, lastStop(self))
@@ -237,6 +287,10 @@ function declarations.parseConst(self, start)
 	-- The names the explicit list does not reach take the last expression's values, exactly as
 	-- `local` records them.
 	fillRemainingValues(self, first, count, valueIdxs)
+	-- A constant is readable from the statement after it, not from its own initializer.
+	for index = 1, #declared do
+		activateDeclaration(self, declared[index])
+	end
 	local constIdx = emit(self, AST.const, start, lastStop(self))
 	tree:setDeclarations(constIdx, declared)
 	adopt(self, constIdx, valueIdxs)
@@ -312,7 +366,7 @@ function declarations.parseExpressionStatement(self)
 		tree:setTarget(index, lastTarget)
 		tree:setTargets(index, allTargets)
 		tree:setAssignedValues(index, allValues)
-		tree:setTargetValues(index, values)
+		tree:setTargetValues(index, values --[[@as integer[] ]])
 		tree:setTargetPositions(index, positions)
 		tree:setValueIndex(index, lastValue)
 		tree:setAnchor(index, anchorIdx)
@@ -323,11 +377,15 @@ function declarations.parseExpressionStatement(self)
 		self.index += 1
 		local valueIdx = parseExpression(self)
 		local index = emit(self, AST.assignment, start, lastStop(self), target, valueIdx)
-		tree:setAssignmentOp(index, text)
+		tree:setAssignmentOp(index, text --[[@as string ]])
 		tree:setTarget(index, target)
 		tree:setValueIndex(index, valueIdx)
 		tree:setAnchor(index, anchorIdx)
 		return index
+	end
+	if not tree:is(target, FLAG.CALL) then
+		local textAt = self.texts[anchorIdx] or ""
+		tokens.report(self, anchorIdx, "unexpected `" .. (textAt ~= "" and textAt or "?") .. "`")
 	end
 	return target
 end

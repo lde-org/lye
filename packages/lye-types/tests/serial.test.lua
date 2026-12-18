@@ -1,0 +1,143 @@
+require("lye-lexer.testing.setup")
+local test = require("lde-test")
+local types = require("lye-types")
+local buffer = require("string.buffer")
+local ffi = require("ffi")
+---@param text string
+---@param resolve (fun(text: string, argTypes: integer[]?): integer?)?
+local function parse(text, resolve)
+	return assert(types.global:parse(text, resolve))
+end
+---@param id integer
+---@return integer
+local function roundTrip(id)
+	local bytes = types.global:encode(id)
+	return types.global:decode(bytes)
+end
+---@param id integer
+---@return lye.types.Store, integer
+local function decodeInNewStore(id)
+	local target = types.newStore()
+	return target, target:decode(types.global:encode(id))
+end
+test.it("gives back the same id for a structural type", function()
+	local held = parse("{ a: number, b: string[], c?: table<string, number> }")
+	test.equal(roundTrip(held), held)
+end)
+test.it("round trips a total index signature's flag", function()
+	local map = types.global:object({}, { key = "integer", type = types.STRING, total = true })
+	local written = roundTrip(map)
+	test.equal(written, map)
+	local index = assert(types.global:indexOf(written))
+	test.truthy(index.total)
+	test.equal(types.global:display(written), "{ [integer]!: string }")
+end)
+test.it("keeps a total index signature on a round-tripped class binding", function()
+	local Map = types.global:classType("SerialTotalClass", {})
+	types.global:defineClass(Map, {}, {}, { key = "integer", type = types.STRING, total = true })
+	local target, decoded = decodeInNewStore(Map)
+	test.truthy(assert(target:indexOf(decoded)).total)
+	target:drop()
+end)
+test.it("keeps const field metadata on a round-tripped class", function()
+	local Box = types.global:classType("SerialConstBox", {})
+	types.global:defineClass(Box, { id = types.NUMBER }, {}, nil, nil, { id = { const = true } })
+	local target, written = decodeInNewStore(Box)
+	local meta = target:fieldMetaOf(written, "id")
+	test.truthy(meta and meta.const, "the const marker survives the structural encoding")
+	target:drop()
+end)
+test.it("keeps an alias that holds itself", function()
+	local Tree = types.global:alias("Tree")
+	types.global:defineAlias(Tree, types.global:union({
+		types.NIL,
+		types.global:object({ left = Tree, right = Tree, value = types.STRING })
+	}))
+	local written = roundTrip(Tree)
+	test.equal(written, Tree)
+	test.equal(types.global:display(assert(types.global:fieldOf(written, "value"))), "string")
+end)
+test.it("keeps a builtin as the very singleton the kernel uses", function()
+	test.equal(roundTrip(types.VOID), types.VOID)
+	test.equal(roundTrip(types.NEVER), types.NEVER)
+	test.equal(roundTrip(types.UNKNOWN), types.UNKNOWN)
+	test.equal(roundTrip(types.ANY), types.ANY)
+end)
+test.it("keeps a number that is not a whole one, and one below zero", function()
+	local held = types.global:object({
+		small = types.global:numberLiteral(0.1),
+		large = types.global:numberLiteral(2 ^ 60),
+		negative = types.global:numberLiteral(-7)
+	})
+	local written = roundTrip(held)
+	test.equal(types.global:valueOf(assert(types.global:fieldOf(written, "small"))), 0.1)
+	test.equal(types.global:valueOf(assert(types.global:fieldOf(written, "large"))), 2 ^ 60)
+	test.equal(types.global:valueOf(assert(types.global:fieldOf(written, "negative"))), -7)
+end)
+test.it("keeps a function's parameters, values, generics and overloads", function()
+	local signature = parse("fn<T: number>(a: T, b: string) -> boolean, T")
+	local written = roundTrip(signature)
+	test.equal(written, signature)
+	test.equal(types.global:display(types.global:returnsOf(written)), "boolean")
+	test.equal(types.global:valueCount(written), 2)
+	test.truthy(assert(types.global:genericsOf(written)).T)
+end)
+test.it("round trips class and alias roots with bindings in one roots section", function()
+	local Box = types.global:classType("Box", {}, nil, nil, "serial-roots.lua")
+	types.global:defineClass(Box, { value = types.STRING }, {}, nil, { "T" })
+	local Tree = types.global:alias("Tree", "serial-roots.lua")
+	types.global:defineAlias(Tree, types.global:object({ kids = types.global:array(Tree) }))
+	local buf = buffer.new()
+	types.global:encodeRoots(buf, { Box, Tree }, 2)
+	local bytes = buf:tostring()
+	local ids, count = types.global:decodeRoots(ffi.cast("const uint8_t*", bytes), #bytes)
+	test.equal(count, 2)
+	test.equal(types.global:display(assert(ids[1])), "Box")
+	test.equal(types.global:display(assert(types.global:fieldOf(assert(ids[1]), "value"))), "string")
+	test.equal(types.global:display(assert(ids[2])), "Tree")
+	test.truthy(types.global:aliasBody(assert(ids[2])) ~= nil)
+end)
+test.it("keeps the outer walk when an alias body read encodes another section", function()
+	local store = require("lye-types.store")
+	local alias = types.global:alias("NestedAlias", "NestedNamespace")
+	local body = types.global:union({ types.STRING, types.NUMBER })
+	types.global:defineAlias(alias, body)
+	local other = types.global:object({ key = types.global:stringLiteral("nested") })
+	local isRunning = false
+	store.setDeclResolver({
+		aliasBody = function(st, decl)
+			if decl ~= types.global:declOf(alias) or isRunning then return nil end
+			isRunning = true
+			local nested = types.global:encode(other)
+			assert(types.global:decode(nested) == other, "the nested section round trips")
+			isRunning = false
+			return body
+		end,
+		classDef = function() end,
+		owned = |st, decl| -> decl == types.global:declOf(alias)
+	})
+	local root = types.global:object({ members = alias, text = types.global:stringLiteral("outer"), count = types.NUMBER })
+	local ok, written = pcall(types.global.encode, types.global, root)
+	store.setDeclResolver(nil)
+	if not ok then error(written, 0) end
+	local decoded = types.global:decode(written)
+	test.equal(decoded, root)
+	test.equal(types.global:fieldOf(decoded, "members"), alias)
+end)
+test.it("writes a decoded owned class binding", function()
+	local store = require("lye-types.store")
+	local owned = types.global:classType("OwnedDecode", {}, nil, nil, "OwnedNamespace")
+	types.global:defineClass(owned, { x = types.NUMBER })
+	local decl = types.global:declOf(owned)
+	local bytes = types.global:encode(owned)
+	store.releaseDecl(types.global, decl)
+	store.setDeclResolver({
+		aliasBody = || -> nil,
+		classDef = function() end,
+		owned = |st, candidate| -> candidate == decl
+	})
+	local decoded = types.global:decode(bytes)
+	store.setDeclResolver(nil)
+	test.equal(types.global:kindOf(decoded), types.KIND.class)
+	test.truthy(store.declDefOf(types.global, decl), "the decoded definition is installed; the workspace query is not needed to read its fields")
+end)

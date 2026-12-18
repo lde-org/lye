@@ -22,11 +22,7 @@ local tokensPacked = {}
 
 --- One span in the walk: where it starts and stops in the editor's text, the legend's number for
 --- its kind, and its modifier bits.
----@class lye.lsp.ffi.span
----@field from integer
----@field to integer
----@field kind integer
----@field modifiers integer
+---@alias lye.lsp.ffi.span lye_token_span
 
 --- One span is four words, which is the stride the shifts and the packer index by.
 tokensPacked.SPAN_BYTES = ffi.sizeof("lye_token_span")

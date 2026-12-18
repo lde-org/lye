@@ -134,11 +134,17 @@
 ---@field inlay_hint table
 
 ---@class VimOptValue
----@field append fun(value: string)
----@field prepend fun(value: string)
+---@field get fun(self: VimOptValue): any
+---@field append fun(self: VimOptValue, value: string)
+---@field prepend fun(self: VimOptValue, value: string)
+---@field remove fun(self: VimOptValue, value: string)
 
 ---@class VimOpt
 ---@field runtimepath VimOptValue
+
+---@class VimApi
+---@field nvim_create_user_command fun(name: string, command: fun(): nil, opts?: table)
+---@field nvim_exec_autocmds fun(event: string, opts?: table)
 
 ---@class Vim
 ---@field health VimHealth
@@ -146,7 +152,7 @@
 ---@field lsp VimLsp
 ---@field filetype VimFiletype
 ---@field system fun(command: (string|number)[], opts?: table): VimSystem
----@field api table<string, fun(...: any): any>
+---@field api VimApi
 ---@field opt VimOpt
 ---@field bo table<string, string>
 ---@field v table<string, integer>

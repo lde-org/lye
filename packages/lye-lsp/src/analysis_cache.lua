@@ -37,6 +37,9 @@
 -- than the byte budget is still kept while it is current: an answer is worth more than the number.
 local MAX_BYTES = 64 * 1024 * 1024
 local MAX_ANALYSES = 2
+-- Four recent hot tabs may stay beyond the base LRU count, but never more than four analyses
+-- including the current document.
+local MAX_PROTECTED_ANALYSES = 4
 
 -- A block of source compared with `==` rather than a byte at a time. LuaJIT compares a string
 -- slice in C, so four kilobytes at a time turns a whole-file comparison into a few hundred calls
@@ -53,7 +56,6 @@ local BLOCK = 1 << 12
 -- held analysis where the analyzer reports it, and the source estimate is the floor for a result
 -- that did not come through the analyzer this session.
 local ANALYSIS_BYTES_PER_BYTE = 96
-local ARENA_ROW_BYTES = 256
 local PARSE_NODE_BYTES = 96
 local PARSE_TOKEN_BYTES = 24
 local PARSE_SOURCE_BYTES_PER_BYTE = 16
@@ -75,11 +77,10 @@ local ANNOTATION_BYTES_PER_BYTE = 64
 
 ---@class lye.AnalysisCache
 ---@field analysis table<string, lye.Tree> what each held document's analysis reads
----@field names table<string, lye.analyzer.Result> the names that analysis came to
+---@field names table<string, lye.engine.Result> the names that analysis came to
 ---@field parsed table<string, { source: string, parsed: lye.Tree }> the parse each text left, independent of its analysis
----@field previous table<string, lye.analyzer.Result> the last analysis of each document, for the next one
+---@field previous table<string, lye.engine.Result> the last analysis of each document, for the next one
 ---@field annotations table<string, { text: string, doc: lye.doc.File }> the annotations already parsed for a text
----@field costs table<string, integer> the arena rows each held analysis was measured at
 ---@field order string[] the documents whose analyses are held, least recently used first
 ---@field spans table<string, { from: integer, prefix: integer, suffix: integer }> where the current text first differs from the parsed one
 ---@field epochs table<string, integer> the change count each held analysis was made under
@@ -97,10 +98,10 @@ AnalysisCache.__index = AnalysisCache
 ---@return lye.AnalysisCache
 function AnalysisCache.new(lye)
 	local cache = setmetatable({
-		analysis = {}, names = {}, parsed = {}, previous = {}, annotations = {}, costs = {},
+		analysis = {}, names = {}, parsed = {}, previous = {}, annotations = {},
 		order = {}, spans = {}, epochs = {}, current = nil, traceGarbage = false,
 		maxBytes = MAX_BYTES, maxEntries = MAX_ANALYSES,
-	}, AnalysisCache)
+	}, AnalysisCache) --[[@as lye.AnalysisCache]]
 	lye.analysis = cache.analysis
 	lye.names = cache.names
 	lye.order = cache.order
@@ -144,6 +145,7 @@ end
 ---@param text string the text the next analysis will read
 ---@param lowered boolean the view is a plugin's lowering of the document
 ---@param self lye.AnalysisCache
+---@return { from: integer, prefix: integer, suffix: integer }?
 function AnalysisCache:span(uri, text, lowered)
 	if lowered then
 		self.parsed[uri] = nil
@@ -160,20 +162,10 @@ function AnalysisCache:span(uri, text, lowered)
 	return { from = prefix + 1, prefix = prefix, suffix = suffix }
 end
 
---- The annotations already parsed for exactly this text, or nil when the text has moved on.
----@param uri string
----@param text string
----@param self lye.AnalysisCache
-function AnalysisCache:annotationsFor(uri, text)
-	local held = self.annotations[uri]
-	if held and held.text == text then return held.doc end
-	if held then self.annotations[uri] = nil end
-	return nil
-end
-
 --- Drop everything the text meant. The parse stays: the next text is read against it.
 ---@param uri string
 ---@param self lye.AnalysisCache
+---@return nil
 function AnalysisCache:forget(uri)
 	self.analysis[uri] = nil
 	self.names[uri] = nil
@@ -187,6 +179,7 @@ end
 --- only time that is right: the document is not coming back to this session.
 ---@param uri string
 ---@param self lye.AnalysisCache
+---@return nil
 function AnalysisCache:close(uri)
 	self:forget(uri)
 	self:drop(uri)
@@ -197,6 +190,7 @@ end
 --- Drop everything held for one document, wherever it is held.
 ---@param uri string
 ---@param self lye.AnalysisCache
+---@return nil
 function AnalysisCache:drop(uri)
 	if self.analysis[uri] or self.names[uri] or self.parsed[uri] or self.previous[uri] then
 		-- JIT-compiled traces keep the tables they were built from alive until the traces are
@@ -211,13 +205,13 @@ function AnalysisCache:drop(uri)
 	self.annotations[uri] = nil
 	self.spans[uri] = nil
 	self.epochs[uri] = nil
-	self.costs[uri] = nil
 end
 
 --- Record that `uri` is the most recently used entry. The budget is enforced by `evict` once an
 --- idle pass has finished publishing, not here.
 ---@param uri string
 ---@param self lye.AnalysisCache
+---@return nil
 function AnalysisCache:keep(uri)
 	local order = self.order
 	for index = #order, 1, -1 do
@@ -227,12 +221,12 @@ function AnalysisCache:keep(uri)
 end
 
 ---@param uri string
----@param names lye.analyzer.Result
+---@param names lye.engine.Result
 ---@param view lye.View
 ---@param epoch integer
----@param arenaRows integer? what the analysis measured in arena rows
 ---@param self lye.AnalysisCache
-function AnalysisCache:store(uri, names, view, epoch, arenaRows)
+---@return nil
+function AnalysisCache:store(uri, names, view, epoch)
 	local result = names.parser
 	-- The predecessor this replaces is how the next analysis reuses items; once replaced, a trace
 	-- that read it can be the only thing still holding it.
@@ -241,7 +235,6 @@ function AnalysisCache:store(uri, names, view, epoch, arenaRows)
 	self.names[uri] = names
 	self.previous[uri] = names
 	self.epochs[uri] = epoch
-	self.costs[uri] = arenaRows or 0
 	self.current = uri
 	if view.map:isEmpty() then
 		self.parsed[uri] = { source = view.text, parsed = result }
@@ -263,18 +256,14 @@ function AnalysisCache:stats()
 	for uri, result in pairs(self.analysis) do
 		analyses = analyses + 1
 		held[result] = true
-		local rows = self.costs[uri] or 0
-		local bySource = #(result.source or "") * ANALYSIS_BYTES_PER_BYTE
-		analysisBytes = analysisBytes + math.max(bySource, rows * ARENA_ROW_BYTES)
+		analysisBytes = analysisBytes + #(result.source or "") * ANALYSIS_BYTES_PER_BYTE
 	end
 	local previous, previousBytes = 0, 0
 	for uri, names in pairs(self.previous) do
 		local tree = names.parser
 		if not (tree and held[tree]) then
 			previous = previous + 1
-			local rows = self.costs[uri] or 0
-			local bySource = #((tree and tree.source) or "") * ANALYSIS_BYTES_PER_BYTE
-			previousBytes = previousBytes + math.max(bySource, rows * ARENA_ROW_BYTES)
+			previousBytes = previousBytes + #((tree and tree.source) or "") * ANALYSIS_BYTES_PER_BYTE
 		end
 	end
 	local parsed, parsedBytes = 0, 0
@@ -312,18 +301,20 @@ end
 --- Drop the least recently used held analysis that is not the current document.
 ---@return boolean didDrop
 ---@param self lye.AnalysisCache
-function AnalysisCache:_evictAnalysis()
+---@param ignoreHot boolean? drop a protected hot tab when the count budget is exceeded
+function AnalysisCache:_evictAnalysis(ignoreHot)
 	local order = self.order
 	for index = 1, #order do
 		local uri = order[index]
-		if uri ~= self.current and self.analysis[uri] then
+		if uri ~= self.current and self.analysis[uri]
+		and (ignoreHot or not (self.hot and self.hot[uri])) then
 			table.remove(order, index)
 			self:drop(uri)
 			return true
 		end
 	end
 	for uri in pairs(self.analysis) do
-		if uri ~= self.current then
+		if uri ~= self.current and (ignoreHot or not (self.hot and self.hot[uri])) then
 			for index = #order, 1, -1 do
 				if order[index] == uri then table.remove(order, index) end
 			end
@@ -339,16 +330,18 @@ end
 ---@param field "previous"|"annotations"|"parsed"
 ---@return boolean didDrop
 ---@param self lye.AnalysisCache
+---@param field string
 function AnalysisCache:_evictUnheld(field)
+	local values = self[field] --[[@as table<string, unknown>]]
 	local chosen, chosenAt
-	for uri in pairs(self[field]) do
+	for uri in pairs(values) do
 		if uri ~= self.current and not self.analysis[uri] then
 			local at = self.epochs[uri] or 0
 			if not chosen or (chosenAt ~= nil and at < chosenAt) then chosen, chosenAt = uri, at end
 		end
 	end
 	if not chosen then return false end
-	self[field][chosen] = nil
+	values[chosen] = nil
 	if field == "parsed" then self.spans[chosen] = nil end
 	self.traceGarbage = true
 	return true
@@ -361,7 +354,13 @@ end
 function AnalysisCache:evict()
 	local measured = self:stats()
 	while measured.analyses > self.maxEntries do
-		if not self:_evictAnalysis() then break end
+		if not self:_evictAnalysis() then
+			-- The hot-tab set protects recent tabs from ordinary LRU eviction, but it is not
+			-- a way to exceed the hard cap when the current document is outside that set:
+			-- drop the least recently used protected analysis instead.
+			if measured.analyses <= MAX_PROTECTED_ANALYSES
+				or not self:_evictAnalysis(true) then break end
+		end
 		measured = self:stats()
 	end
 	while measured.bytes > self.maxBytes do

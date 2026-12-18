@@ -9,6 +9,7 @@ local editorconfig = {}
 
 --- The `.editorconfig` in a directory, or nil.
 ---@param directory string
+---@return string?
 local function read(directory)
 	local handle = io.open(directory .. "/.editorconfig", "rb")
 	if not handle then return nil end
@@ -31,7 +32,9 @@ end
 
 ---@param directory string
 ---@param path string
+---@return table<string, string>
 function editorconfig.forFile(directory, path)
+	---@type table<string, string>
 	local properties = {}
 	-- The name a pattern is matched against grows as the search goes up: the file's own name in
 	-- its own directory, and the path leading to it in the ones above.

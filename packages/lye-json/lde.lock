@@ -2,8 +2,11 @@
 	"dependencies": {
 		"lde-test": {
 			"path": "../../../lde/packages/lde-test"
+		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
 		}
 	},
-	"manifestHash": "a4329a55c4629b96",
+	"manifestHash": "2bbea5303bdb151d",
 	"version": "1"
 }

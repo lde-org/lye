@@ -17,6 +17,7 @@ local PRIMARY_LEVEL = 14
 ---@param list integer
 ---@param count integer
 ---@param indent integer
+---@return nil
 function Printer:writeExpressionList(owner, list, count, indent)
 	for index = 1, count do
 		if index > 1 then self:emit(", ") end
@@ -26,6 +27,7 @@ end
 
 ---@param self lye.Printer
 ---@param id integer
+---@return nil
 function Printer:writeCallPrefix(id)
 	local tree = self.tree
 	if tree:is(id, FLAG.METHOD) then
@@ -71,6 +73,7 @@ end
 ---@param self lye.Printer
 ---@param id integer
 ---@param indent integer
+---@return nil
 function Printer:writeSuffixInline(id, indent)
 	local tree = self.tree
 	if tree:kind(id) == KIND.index then
@@ -117,6 +120,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeSuffixBroken(id, indent)
 	local tree = self.tree
 	self:writeCallPrefix(id)
@@ -137,6 +141,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeSuffix(id, indent)
 	local tree = self.tree
 	if tree:kind(id) == KIND.index then return self:writeSuffixInline(id, indent) end
@@ -159,11 +164,11 @@ function Printer:writeSuffix(id, indent)
 	end
 end
 
+---@param self lye.Printer
 ---@param id integer
----@return ffi.cdata*
+---@return ffi.array<ffi.int32_t>
 ---@return integer baseIndex
 ---@return integer count
----@param self lye.Printer
 function Printer:collectChain(id)
 	local tree = self.tree
 	local depth = self.chainDepth + 1
@@ -202,11 +207,12 @@ function Printer:collectChain(id)
 	return slots, tree:target(id) or id, 0
 end
 
----@param slots ffi.cdata*
+---@param self lye.Printer
+---@param slots ffi.array<ffi.int32_t>
 ---@param count integer
 ---@param base integer
 ---@param indent integer
----@param self lye.Printer
+---@return nil
 function Printer:writeChainInline(slots, count, base, indent)
 	self:writeExpression(base, indent)
 	for index = 1, count do
@@ -214,14 +220,12 @@ function Printer:writeChainInline(slots, count, base, indent)
 	end
 end
 
+---@param self lye.Printer
 ---@param id integer
 ---@param indent integer
----@param self lye.Printer
+---@return nil
 function Printer:writeChain(id, indent)
 	local slots, base, count = self:collectChain(id)
-	---@cast slots ffi.cdata*
-	---@cast base integer
-	---@cast count integer
 	if count < 2 then
 		self.chainDepth -= 1
 		self:writeOperand(self.tree:target(id), indent, PRIMARY_LEVEL, false, "suffix")

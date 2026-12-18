@@ -11,11 +11,12 @@ set -eu
 
 usage() {
 	cat <<'EOF'
-usage: tools/compile.sh [--target <target>] [--outfile <path>] [--ensure-mingw]
+usage: tools/compile.sh [--target <target>] [--outfile <path>] [--ensure-mingw] [--allow-no-threading]
 
   --target <target>   cross-compile for an lde release target
   --outfile <path>    where to write the binary (default: packages/lye-lsp/lye-lsp)
   --ensure-mingw      ask lde to install its Windows toolchain too
+  --allow-no-threading  build even when the lde cannot export lde_preload
 
 Run from anywhere in the repository. Local edits are compiled, but ignored files
 such as target/ and .lye/ are not.
@@ -25,6 +26,7 @@ EOF
 target=""
 outfile=""
 ensure_mingw=0
+allow_no_threading=${LYE_ALLOW_NO_THREADING:-0}
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -40,6 +42,10 @@ while [ $# -gt 0 ]; do
 			;;
 		--ensure-mingw)
 			ensure_mingw=1
+			shift
+			;;
+		--allow-no-threading)
+			allow_no_threading=1
 			shift
 			;;
 		-h|--help)
@@ -78,7 +84,10 @@ else
 fi
 mkdir -p "$(dirname "$outfile")"
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/lye-compile.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/lye-compile.XXXXXX") || {
+	echo "compile.sh: cannot create a temporary copy" >&2
+	exit 1
+}
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -99,6 +108,13 @@ fi
 	echo "compile.sh: could not snapshot the working tree" >&2
 	exit 1
 }
+
+# The copy is in TMPDIR, so relative path dependencies are rewritten against their original
+# directories before lde reads them.
+(
+	cd "$root/packages/lye-lsp"
+	lde run ../../tools/rewrite-paths.lua "$tmp" "$root"
+)
 
 # `--ensure-mingw` is a command of its own: lde installs the toolchain and
 # returns, ignoring the rest of the line, so it cannot prefix `compile`.
@@ -125,9 +141,13 @@ check_preload() {
 		return 1
 	fi
 	if ! nm -D "$1" 2>/dev/null | grep -q ' lde_preload$'; then
+		if [ "$allow_no_threading" = 1 ]; then
+			echo "compile.sh: warning: the binary does not export lde_preload; threading is off." >&2
+			return 0
+		fi
 		echo "compile.sh: the built binary does not export lde_preload, so it has no threading" >&2
-		echo "compile.sh: runtime. The lde at $(command -v lde) must include the sea export fix;" >&2
-		echo "compile.sh: install that build of lde and compile again." >&2
+		echo "compile.sh: runtime. Install an lde with the sea export fix, or pass" >&2
+		echo "compile.sh: --allow-no-threading to build without it." >&2
 		return 1
 	fi
 }

@@ -13,6 +13,28 @@
 
 	Columns are immutable once `parse()` returns. The setters below exist for the parser while it
 	builds the tree; a consumer that attaches data keeps it in a side table keyed by node id.
+
+	Name binding is a second, parallel column: `tree.binding[nodeId]` is the declaration id a name
+	node resolves to, or 0 when the name is global. The parser writes it for every `prefix` node
+	that names a variable, so a consumer never resolves a name again. The column is one `int32_t`
+	per node and grows with the arena; hot code reads `tree.binding[id]` directly, and
+	`tree:bindingOf(id)` is the checked handle-level accessor. The value is an index into
+	`tree.declarations`, the same id a `lye.Declaration` handle carries.
+
+	A dotted function statement's base name (`t` in `function t:m()`) is a `prefix` node of its
+	own, because consumers need to know whether the receiver is a local, an upvalue or a global.
+	The function node holds its id in `C_I`, read with `tree:functionBase(id)`; the rest of the
+	dotted path stays a field name.
+
+	A bare arrow's written parameter is a declaration, not a reference. Its `prefix` node stays
+	so hover and navigation keep working, and the binding column points at the parameter
+	declaration; the node carries `FLAG.DECLARATION` so a reference count skips it.
+
+	A node the parser emits and then discards carries `FLAG.DISCARDED`. A grouped expression
+	`(expr)` leaves its wrapper prefix node behind, and a bare arrow leaves the prefix node its
+	written parameter was read as. Neither appears in any parent's child list, though its handle
+	stays valid: no tree walk reaches it. Every walker (the lowering pre-pass, the skeleton scan)
+	must skip a discarded node with one flag read.
 ]]
 
 local ffi = require("ffi")
@@ -78,6 +100,7 @@ ffi.cdef[[
 		uint32_t inlineType;
 		int32_t inlineTypeStart;
 		int32_t inlineTypeStop;
+		int32_t functionNode;
 	};
 	struct lye_ast_scope {
 		int32_t start;
@@ -104,19 +127,19 @@ ffi.cdef[[
 
 -- The record arrays. The language server cannot see `ffi.cdef`, so each row is a class whose
 -- fields are the ones the C declaration has.
----@class lye.ast.ffi.inline: ffi.cdata*
+---@class lye.ast.ffi.inline
 ---@field text integer
 ---@field start integer
 ---@field stop integer
 
----@class lye.ast.ffi.elseIf: ffi.cdata*
+---@class lye.ast.ffi.elseIf
 ---@field condition integer
 ---@field body integer
 ---@field bodyStart integer
 ---@field bodyStop integer
 ---@field start integer
 
----@class lye.ast.ffi.field: ffi.cdata*
+---@class lye.ast.ffi.field
 ---@field kind integer
 ---@field name integer
 ---@field nameStart integer
@@ -125,17 +148,17 @@ ffi.cdef[[
 ---@field value integer
 ---@field separator integer
 
----@class lye.ast.ffi.mapEntry: ffi.cdata*
+---@class lye.ast.ffi.mapEntry
 ---@field name integer
 ---@field kind integer
 ---@field value integer
 ---@field anchor integer
 
----@class lye.ast.ffi.span: ffi.cdata*
+---@class lye.ast.ffi.span
 ---@field start integer
 ---@field stop integer
 
----@class lye.ast.ffi.decl: ffi.cdata*
+---@class lye.ast.ffi.decl
 ---@field name integer
 ---@field qualifier integer
 ---@field start integer
@@ -150,8 +173,9 @@ ffi.cdef[[
 ---@field inlineType integer
 ---@field inlineTypeStart integer
 ---@field inlineTypeStop integer
+---@field functionNode integer the function node that owns this declaration, 0 for the chunk
 
----@class lye.ast.ffi.scope: ffi.cdata*
+---@class lye.ast.ffi.scope
 ---@field start integer
 ---@field stop integer
 ---@field depth integer
@@ -159,7 +183,7 @@ ffi.cdef[[
 ---@field condition integer
 ---@field flags integer
 
----@class lye.ast.ffi.poolMark: ffi.cdata*
+---@class lye.ast.ffi.poolMark
 ---@field start integer
 ---@field slices integer
 ---@field ids integer
@@ -174,9 +198,10 @@ ffi.cdef[[
 
 --- A cached constructor for each row array, keyed by the struct name. `ffi.new` parses its type
 --- string on every call, so growing one of these arrays would read the same declaration again;
---- the constructor reads it once. `ffi.typeof("struct T[?]")` is the variable-length array the
---- struct name alone could not spell.
----@type table<string, ffi.ctype*>
+--- the constructor reads it once. The allocation passes it to `ffi.new` rather than calling it:
+--- the guarded test allocator replaces `ffi.new` and recognises a cached ctype, so a growth is
+--- still covered and an out-of-bounds write faults instead of corrupting the heap.
+---@type table<string, ffi.ctype<ffi.dynamic*>>
 local ROW_ARRAYS = {
 	["struct lye_ast_inline"] = ffi.typeof("struct lye_ast_inline[?]"),
 	["struct lye_ast_else_if"] = ffi.typeof("struct lye_ast_else_if[?]"),
@@ -188,6 +213,13 @@ local ROW_ARRAYS = {
 	["struct lye_ast_pool_mark"] = ffi.typeof("struct lye_ast_pool_mark[?]"),
 }
 
+--- The record rows again, as word counts. Every field of every record struct is a 32-bit
+--- integer, so a row is a run of words with no padding between them, and the builder writes a
+--- row through an `int32_t*` over the array the way the lexer writes its token arena. A cdata
+--- field store names the field at run time; a parse makes tens of thousands of them.
+local DECL_WORDS, SCOPE_WORDS, FIELD_WORDS, MAP_WORDS = 15, 6, 7, 4
+local SPAN_WORDS, ELSE_IF_WORDS, INLINE_WORDS, MARK_WORDS = 2, 5, 3, 11
+
 --- Node kinds. They are integers so a dispatch is a number compare; `KIND_NAMES` maps one to
 --- the word the old tree used, for diagnostics and display.
 local KIND = {
@@ -197,6 +229,7 @@ local KIND = {
 	assignment = 21, breakStmt = 22, gotoStmt = 23, label = 24,
 }
 
+---@type table<integer, string>
 local KIND_NAMES = {
 	[KIND.chunk] = "chunk",
 	[KIND.prefix] = "prefix",
@@ -225,6 +258,20 @@ local KIND_NAMES = {
 }
 local KIND_COUNT = 24
 
+--- Whether tree indexes are validated. Off by default; `lye-lexer.testing.setup` turns it on for
+--- tests, and a production trace never sees the branch because the option is a module constant.
+---@type { checkTrees?: boolean, checkIds?: boolean }?
+local TEST_SETUP = package.loaded["lye-lexer.testing.setup"] --[[@as { checkTrees?: boolean, checkIds?: boolean }? ]]
+local CHECK_TREES = TEST_SETUP ~= nil and TEST_SETUP.checkTrees == true
+--- Ids are checked separately from row bounds: `columns` grows ahead of `count`, so an offset
+--- passed where a node id belongs reads a live-looking but wrong row unless this fails loudly.
+local CHECK_IDS = TEST_SETUP ~= nil and TEST_SETUP.checkIds == true
+
+---@param enabled boolean
+local function setTreeChecking(enabled)
+	CHECK_TREES = enabled == true
+end
+
 --- One bit per boolean a node can carry. A flag test is a `band`, and a node's flags are
 --- written in one store.
 local FLAG = {
@@ -246,6 +293,8 @@ local FLAG = {
 	FIELD = 65536,
 	PARENS_KNOWN = 131072,
 	FUNCTION_STATEMENT = 262144,
+	DECLARATION = 524288,
+	DISCARDED = 1048576,
 }
 
 --- Declaration qualifiers. The words are what a reader displays; the enum is what a test reads.
@@ -297,10 +346,12 @@ for id = 1, #HOT do STR[HOT[id]] = id end
 --- read is one multiply. `values` is separate because it is the only `double`.
 local C_KIND, C_FLAGS, C_START, C_STOP, C_DEPTH, C_PARENT = 1, 2, 3, 4, 5, 6
 local C_A, C_B, C_C, C_D, C_E, C_F, C_G, C_H = 7, 8, 9, 10, 11, 12, 13, 14
+--- The function a dotted statement's name is read from: `t` in `function t:m()`.
+local C_I = 15
 --- Every node may adopt children, so they get a column of their own: a statement that also
 --- owns declarations or a target does not have to share one.
-local C_CHILD = 15
-local STRIDE = 15
+local C_CHILD = 16
+local STRIDE = 16
 
 --- The column numbers, for a builder that writes a row directly instead of calling the setters.
 --- `lye-parser.ast` hands these to the grammar: a method call per slot is most of what emitting
@@ -308,17 +359,20 @@ local STRIDE = 15
 local COLUMN = {
 	kind = C_KIND, flags = C_FLAGS, start = C_START, stop = C_STOP, depth = C_DEPTH,
 	parent = C_PARENT, a = C_A, b = C_B, c = C_C, d = C_D, e = C_E, f = C_F, g = C_G,
-	h = C_H, child = C_CHILD,
+	h = C_H, i = C_I, child = C_CHILD,
 }
+
+---@opaque lye.NodeId integer
+---@opaque lye.DeclarationId integer
 
 --- The metatype classes. Their methods are the API; there is no field-name access.
 ---@class lye.Node
----@field id integer the arena row
+---@field id lye.NodeId the arena row
 ---@field tree integer the tree's registry index
 local Node = {}
 
 ---@class lye.Declaration
----@field id integer the arena row
+---@field id lye.DeclarationId the arena row
 ---@field tree integer the tree's registry index
 local Declaration = {}
 
@@ -340,27 +394,28 @@ local Scope = {}
 ---@field count integer nodes in use, 0 unused
 ---@field capacity integer node rows allocated
 ---@field columns ffi.array<ffi.int32_t> node columns, `id * STRIDE + column`
+---@field binding ffi.array<ffi.int32_t> the declaration id each name node resolves to, 0 for a global; one entry per node
 ---@field values ffi.array<ffi.double> numeric literal values per node
 ---@field ids ffi.array<ffi.uint32_t> every list element, in the order a list was built
 ---@field idCount integer
 ---@field sliceHeads ffi.array<ffi.uint32_t>
 ---@field sliceLengths ffi.array<ffi.uint32_t>
 ---@field sliceCount integer
----@field spans ffi.cdata* the `struct lye_ast_span[]` column
+---@field spans ffi.array<lye_ast_span> the `struct lye_ast_span[]` column
 ---@field spanCount integer
----@field inlines ffi.cdata* the `struct lye_ast_inline[]` column
+---@field inlines ffi.array<lye_ast_inline> the `struct lye_ast_inline[]` column
 ---@field inlineCount integer
----@field elseIfs ffi.cdata* the `struct lye_ast_else_if[]` column
+---@field elseIfs ffi.array<lye_ast_else_if> the `struct lye_ast_else_if[]` column
 ---@field elseIfTotal integer
----@field fields ffi.cdata* the `struct lye_ast_field[]` column
+---@field fields ffi.array<lye_ast_field> the `struct lye_ast_field[]` column
 ---@field fieldTotal integer
----@field mapEntries ffi.cdata* the `struct lye_ast_map_entry[]` column
+---@field mapEntries ffi.array<lye_ast_map_entry> the `struct lye_ast_map_entry[]` column
 ---@field mapTotal integer
----@field declarations ffi.cdata* the `struct lye_ast_decl[]` column
+---@field declarations ffi.array<lye_ast_decl> the `struct lye_ast_decl[]` column
 ---@field declTotal integer
----@field scopes ffi.cdata* the `struct lye_ast_scope[]` column
+---@field scopes ffi.array<lye_ast_scope> the `struct lye_ast_scope[]` column
 ---@field scopeTotal integer
----@field poolMarks ffi.cdata* the `struct lye_ast_pool_mark[]` column, one per top-level statement
+---@field poolMarks ffi.array<lye_ast_pool_mark> the `struct lye_ast_pool_mark[]` column, one per top-level statement
 ---@field markCount integer
 ---@field markCapacity integer
 ---@field strings string[] interned strings, 0 unused
@@ -371,17 +426,48 @@ local Scope = {}
 ---@field kindNodes ffi.array<ffi.uint32_t> every node id, grouped by kind in emission order
 ---@field statements ffi.array<ffi.uint32_t> statement node ids in source order
 ---@field statementTotal integer
----@field rootId integer
+---@field rootId lye.NodeId
 ---@field source string
 ---@field tokens lye.lexer.Tokens
 ---@field diagnostics lye.parser.Problem[]
+---@field syntaxRecovered boolean? the parse recovered from a syntax problem
+---@field definition boolean? the source describes a library definition
+---@field binderFrom lye.Tree? the retained tree a resumed parse kept its binder prefix from
+---@field binderDeclPrefix integer? declarations the binder reused
+---@field binderTokenIndex integer? token index the reused binder stopped at
 ---@field resumeStats lye.parser.ResumeStats
+---@field idCapacity integer
+---@field sliceCapacity integer
+---@field spanCapacity integer
+---@field inlineCapacity integer
+---@field elseIfCapacity integer
+---@field fieldCapacity integer
+---@field mapCapacity integer
+---@field declarationCapacity integer
+---@field scopeCapacity integer
+---@field markCapacity integer
+---@field kindNodeCapacity integer
+---@field statementCapacity integer
+---@field spanWords ffi.ptr<ffi.int32_t>
+---@field inlineWords ffi.ptr<ffi.int32_t>
+---@field elseIfWords ffi.ptr<ffi.int32_t>
+---@field fieldWords ffi.ptr<ffi.int32_t>
+---@field mapWords ffi.ptr<ffi.int32_t>
+---@field declWords ffi.ptr<ffi.int32_t>
+---@field scopeWords ffi.ptr<ffi.int32_t>
+---@field markWords ffi.ptr<ffi.int32_t>
+---@field finished boolean?
 local Tree = {}
 Tree.__index = Tree
 
 --- The trees handles may point at. Weak values, so a parse result nothing holds is collected
 --- and its handle answers nothing rather than pinning a whole arena; the row index stays.
+---@type table<integer, lye.Tree>
 local registry = setmetatable({}, { __mode = "v" })
+-- Monotonic: a collected tree's registry slot must never be handed to a new tree. A handle
+-- carries only its registry index, so a reused index would quietly bind an old node id to the new
+-- tree's columns — a read at a foreign row, not a wrong answer.
+local registryCount = 0
 
 --- The columns of the tree the last handle method dereferenced. A handle carries only a row id
 --- and a registry index, so without this every method would do a hash lookup and a field read
@@ -397,11 +483,21 @@ local cachedTree
 ---@param index integer
 local function selectTree(index)
 	local tree = registry[index]
+	assert(tree ~= nil, "a node handle outlived its tree")
 	cachedIndex = index
 	cachedTree = tree
 	cachedColumns, cachedValues = tree.columns, tree.values
 	return tree
 end
+
+--- The word view each record array carries, so a growth can re-point it: the view aliases the
+--- memory, and an array the collector frees would leave it writing somewhere else.
+---@type table<string, string>
+local VIEW_FIELDS = {
+	spans = "spanWords", inlines = "inlineWords", elseIfs = "elseIfWords",
+	fields = "fieldWords", mapEntries = "mapWords", declarations = "declWords",
+	scopes = "scopeWords", poolMarks = "markWords",
+}
 
 --- Every struct array grows by doubling and copies its rows, like the lexer's token arena.
 ---@param self lye.Tree
@@ -410,16 +506,20 @@ end
 ---@param capacityField string
 ---@param countField string
 ---@param wanted integer
----@return ffi.cdata* array
+---@return ffi.dynamic* array
 local function growStruct(self, name, elementType, capacityField, countField, wanted)
-	local capacity = self[capacityField]
-	if wanted <= capacity then return self[name] end
+	local fields = self --[[@as table<string, unknown>]]
+	local capacity = fields[capacityField] --[[@as integer]]
+	if wanted <= capacity then return fields[name] --[[@as ffi.dynamic* ]] end
 	while capacity < wanted do capacity = capacity * 2 end
-	local array = ROW_ARRAYS[elementType](capacity + 1)
-	local old = self[name]
-	ffi.copy(array, old, (self[countField] + 1) * ffi.sizeof(elementType))
-	self[name] = array
-	self[capacityField] = capacity
+	local constructor = assert(ROW_ARRAYS[elementType])
+	local array = ffi.new(constructor, capacity + 1)
+	local old = fields[name] --[[@as ffi.dynamic* ]]
+	local count = fields[countField] --[[@as integer]]
+	ffi.copy(array, old, (count + 1) * ffi.sizeof(elementType))
+	fields[name] = array
+	fields[capacityField] = capacity
+	fields[assert(VIEW_FIELDS[name])] = ffi.cast("int32_t*", array)
 	return array
 end
 
@@ -435,7 +535,10 @@ local function ensureNodes(self, wanted)
 	local values = ffi.new("double[?]", capacity + 1)
 	local oldValues = self.values
 	ffi.copy(values, oldValues, (self.count + 1) * 8)
-	self.columns, self.values, self.capacity = columns, values, capacity
+	local binding = ffi.new("int32_t[?]", capacity + 1)
+	local oldBinding = self.binding
+	ffi.copy(binding, oldBinding, (self.count + 1) * 4)
+	self.columns, self.values, self.binding, self.capacity = columns, values, binding, capacity
 	if cachedIndex == self.index then
 		cachedColumns, cachedValues = columns, values
 	end
@@ -489,14 +592,19 @@ end
 
 --- A fresh tree for one parse. `source`, `tokens` and `diagnostics` are the caller's; the
 --- columns start near the size a source usually needs, as the parser's node estimate did.
+--- A resumed parse knows its kept node count, so it passes that as `capacityHint`: the kept rows
+--- are copied over the fresh arena and the re-read text adds to them.
 ---@param source string
 ---@param tokens lye.lexer.Tokens
 ---@param diagnostics lye.parser.Problem[]
-local function newTree(source, tokens, diagnostics)
-	-- Node density is about one row per thirteen bytes on ordinary code and one per seven on
-	-- dense code, so the estimate sits between them: most files never grow, and a dense one
-	-- pays a single double.
-	local capacity = math.max(16, math.floor(#source / 10) + 16)
+---@param capacityHint integer? node rows to make room for
+---@return lye.Tree
+local function newTree(source, tokens, diagnostics, capacityHint)
+	-- Node density is about one row per sixteen bytes over the corpus and one per nine on the
+	-- densest files (a quarter are denser than one per twelve). The estimate sits at one per
+	-- eleven: most files never grow, and this arena is what a reader keeps alive, so the reserve
+	-- for the densest file is not worth a quarter of a line-per-node's columns on ordinary code.
+	local capacity = math.max(16, capacityHint or (math.floor(#source / 11) + 16))
 	-- The list pool, slices and statement index are each smaller than the node arena on purpose.
 	-- Sizing them from the node estimate reserved most of a megabyte for tables most files do
 	-- not fill: a list element is 1.1 per node, a slice 0.6 and a statement 0.2.
@@ -510,6 +618,7 @@ local function newTree(source, tokens, diagnostics)
 		count = 0, capacity = capacity,
 		columns = ffi.new("int32_t[?]", (capacity + 1) * STRIDE + 1),
 		values = ffi.new("double[?]", capacity + 1),
+		binding = ffi.new("int32_t[?]", capacity + 1),
 		ids = ffi.new("uint32_t[?]", idCapacity + 1), idCount = 0, idCapacity = idCapacity,
 		sliceHeads = ffi.new("uint32_t[?]", sliceCapacity + 1),
 		sliceLengths = ffi.new("uint32_t[?]", sliceCapacity + 1),
@@ -531,21 +640,34 @@ local function newTree(source, tokens, diagnostics)
 		poolMarks = ffi.new("struct lye_ast_pool_mark[?]", recordCapacity + 1),
 		markCount = 0, markCapacity = recordCapacity,
 		strings = {}, stringIds = {}, stringCount = 0,
+		finished = false,
 		kindHead = ffi.new("uint32_t[?]", KIND_COUNT + 1),
 		kindLength = ffi.new("uint32_t[?]", KIND_COUNT + 1),
 		kindNodes = ffi.new("uint32_t[?]", capacity + 1), kindNodeCapacity = capacity,
 		statements = ffi.new("uint32_t[?]", statementCapacity + 1), statementTotal = 0,
 		statementCapacity = statementCapacity,
-		rootId = 0,
+		rootId = 0 --[[@as lye.NodeId]],
 		source = source, tokens = tokens, diagnostics = diagnostics,
+		-- The parse recovered from a syntax problem. Type findings live on the engine result, not
+		-- on this tree, so this is the flag a cache/kind map must use for "recovered".
+		syntaxRecovered = diagnostics ~= nil and #diagnostics > 0,
 		resumeStats = { nodes = 0, tokens = 0 },
 	}, Tree)
+	self.declWords = ffi.cast("int32_t*", self.declarations)
+	self.scopeWords = ffi.cast("int32_t*", self.scopes)
+	self.fieldWords = ffi.cast("int32_t*", self.fields)
+	self.mapWords = ffi.cast("int32_t*", self.mapEntries)
+	self.spanWords = ffi.cast("int32_t*", self.spans)
+	self.elseIfWords = ffi.cast("int32_t*", self.elseIfs)
+	self.inlineWords = ffi.cast("int32_t*", self.inlines)
+	self.markWords = ffi.cast("int32_t*", self.poolMarks)
 	for id = 1, #HOT do
 		self.strings[id] = HOT[id]
 		self.stringIds[HOT[id]] = id
 	end
 	self.stringCount = #HOT
-	self.index = #registry + 1
+	registryCount = registryCount + 1
+	self.index = registryCount
 	registry[self.index] = self
 	return self
 end
@@ -590,7 +712,7 @@ function Tree:nodeCount()
 	return self.count
 end
 
----@return integer
+---@return lye.NodeId
 function Tree:root()
 	return self.rootId
 end
@@ -616,21 +738,41 @@ end
 
 ---@param id integer
 ---@return integer
-function Tree:start(id) return self.columns[id * STRIDE + C_START] end
+function Tree:start(id)
+	if CHECK_IDS and id > self.count then
+		error(string.format("start node %d out of range (count %d)\n%s",
+			id, self.count, debug.traceback("", 2)), 2)
+	end
+	return self.columns[id * STRIDE + C_START]
+end
 ---@param id integer
 ---@return integer
-function Tree:stop(id) return self.columns[id * STRIDE + C_STOP] end
+function Tree:stop(id)
+	if CHECK_IDS and id > self.count then
+		error(string.format("stop node %d out of range (count %d)\n%s",
+			id, self.count, debug.traceback("", 2)), 2)
+	end
+	return self.columns[id * STRIDE + C_STOP]
+end
 ---@param id integer
 ---@return integer
 function Tree:depth(id) return self.columns[id * STRIDE + C_DEPTH] end
 
 --- The parent node's id, or nil when the node belongs to no other.
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:parent(id)
 	local parent = self.columns[id * STRIDE + C_PARENT]
 	if parent == 0 then return nil end
-	return parent
+	return parent --[[@as lye.NodeId]]
+end
+
+--- The declaration a name node resolves to, as a declaration id, or 0 when the name is global
+--- or the node is not a name. The direct column is `tree.binding[id]`, which hot code reads.
+---@param id integer
+---@return integer
+function Tree:bindingOf(id)
+	return self.binding[id]
 end
 
 ---@param id integer
@@ -640,30 +782,34 @@ function Tree:slot(id, column)
 	return self.columns[id * STRIDE + column]
 end
 
+--- A node column read through the checked accessor. Readers outside this module use it so the
+--- bounds are asserted under `checkTrees` instead of being a silent out-of-range load; the
+--- function inlines to the same indexed load in a production trace.
+---@param id integer
+---@param column integer
+---@return integer
+function Tree:columnAt(id, column)
+	if CHECK_TREES then
+		if self.finished ~= true then
+			error("columnAt on an unfinished tree\n" .. debug.traceback("", 2), 2)
+		end
+		if id < 0 or id > self.capacity then
+			error(string.format("columnAt node %d out of range (capacity %d, count %d)\n%s",
+				id, self.capacity, self.count, debug.traceback("", 2)), 2)
+		end
+	end
+	if CHECK_IDS and id > self.count then
+		error(string.format("columnAt node %d out of range (count %d)\n%s",
+			id, self.count, debug.traceback("", 2)), 2)
+	end
+	return self.columns[id * STRIDE + column]
+end
+
 ---@param id integer
 ---@param column integer
 ---@param value integer
 function Tree:setSlot(id, column, value)
 	self.columns[id * STRIDE + column] = value
-end
-
---- Emit a row. The parser's construction-time setters fill its slots afterwards.
----@param kind integer
----@param start integer
----@param stop integer
----@param depth integer
----@return integer
-function Tree:add(kind, start, stop, depth)
-	local id = self.count + 1
-	ensureNodes(self, id)
-	self.count = id
-	local base = id * STRIDE
-	local columns = self.columns
-	columns[base + C_KIND] = kind
-	columns[base + C_START] = start
-	columns[base + C_STOP] = stop
-	columns[base + C_DEPTH] = depth
-	return id
 end
 
 ---@param id integer
@@ -686,24 +832,16 @@ local function optional(value)
 	return value
 end
 
+---@param value integer
+---@return lye.NodeId?
+local function optionalNode(value)
+	if value == 0 then return nil end
+	return value --[[@as lye.NodeId]]
+end
+
 ---@param id integer
 ---@param target integer
 function Tree:setTarget(id, target) self:setSlot(id, C_A, target) end
----@param id integer
----@param text string
-function Tree:setField(id, text) self:setSlot(id, C_B, self:intern(text)) end
----@param id integer
----@param text string
-function Tree:setCallField(id, text) self:setSlot(id, C_C, self:intern(text)) end
----@param id integer
----@param text string?
-function Tree:setCallee(id, text) self:setSlot(id, C_A, self:stringId(text)) end
----@param id integer
----@param text string?
-function Tree:setCallCallee(id, text) self:setSlot(id, C_B, self:stringId(text)) end
----@param id integer
----@param text string
-function Tree:setOp(id, text) self:setSlot(id, C_A, self:intern(text)) end
 ---@param id integer
 ---@param text string
 function Tree:setAssignmentOp(id, text) self:setSlot(id, C_H, self:intern(text)) end
@@ -717,63 +855,22 @@ function Tree:setName(id, text) self:setSlot(id, C_A, self:intern(text)) end
 ---@param text string
 function Tree:setFunctionName(id, text) self:setSlot(id, C_E, self:intern(text)) end
 ---@param id integer
+---@param node integer? the base name node
+function Tree:setFunctionBase(id, node) self:setSlot(id, C_I, node or 0) end
+---@param id integer
 ---@param text string
 function Tree:setText(id, text) self:setSlot(id, C_A, self:intern(text)) end
 ---@param id integer
 ---@param text string
 function Tree:setStringValue(id, text) self:setSlot(id, C_A, self:intern(text)) end
 
---- A number keeps both what it spells and what it is worth; a cdata-suffixed literal has only
---- the text, which is why the two presence flags exist.
----@param id integer
----@param text string
----@param value number?
-function Tree:setNumber(id, text, value)
-	self.columns[id * STRIDE + C_A] = self:intern(text)
-	if value then
-		self.values[id] = value
-		self:setFlag(id, FLAG.HAS_VALUE)
-	else
-		self:setFlag(id, FLAG.HAS_TEXT)
-	end
-end
 
----@param id integer
----@param node integer
-function Tree:setGroup(id, node) self:setSlot(id, C_B, node) end
----@param id integer
----@param node integer
-function Tree:setKey(id, node) self:setSlot(id, C_C, node) end
 ---@param id integer
 ---@param node integer
 function Tree:setBody(id, node) self:setSlot(id, C_A, node) end
 ---@param id integer
 ---@param node integer
 function Tree:setCondition(id, node) self:setSlot(id, C_A, node) end
----@param id integer
----@param node integer
-function Tree:setLeft(id, node)
-	if self:kind(id) == KIND.ternary then
-		self:setSlot(id, C_A, node)
-	else
-		self:setSlot(id, C_B, node)
-	end
-end
----@param id integer
----@param node integer
-function Tree:setRight(id, node)
-	if self:kind(id) == KIND.ternary then
-		self:setSlot(id, C_B, node)
-	else
-		self:setSlot(id, C_C, node)
-	end
-end
----@param id integer
----@param node integer
-function Tree:setAlternative(id, node) self:setSlot(id, C_C, node) end
----@param id integer
----@param node integer
-function Tree:setOperand(id, node) self:setSlot(id, C_B, node) end
 ---@param id integer
 ---@param node integer
 function Tree:setFromValue(id, node) self:setSlot(id, C_A, node) end
@@ -857,9 +954,6 @@ end
 
 ---@param id integer
 ---@param values integer[]
-function Tree:setArguments(id, values) self:setList(id, C_D, values) end
----@param id integer
----@param values integer[]
 function Tree:setParameters(id, values) self:setList(id, C_B, values) end
 --- Which column holds a node kind's body statements.
 ---@param kind integer
@@ -924,10 +1018,14 @@ function Tree:setElements(id, values) self:setList(id, C_C, values) end
 ---@return integer
 function Tree:newSpan(start, stop)
 	local span = self.spanCount + 1
-	self.spans = growStruct(self, "spans", "struct lye_ast_span", "spanCapacity", "spanCount", span)
+	if span > self.spanCapacity then
+		self.spans = growStruct(self, "spans", "struct lye_ast_span", "spanCapacity", "spanCount",
+			span) --[[@as ffi.array<lye_ast_span> ]]
+	end
 	self.spanCount = span
-	local row = self.spans[span]
-	row.start, row.stop = start, stop
+	local words = self.spanWords
+	local base = span * SPAN_WORDS
+	words[base], words[base + 1] = start, stop
 	return span
 end
 
@@ -963,11 +1061,14 @@ function Tree:setElseSpan(id, start, stop) self:setSlot(id, C_F, self:newSpan(st
 function Tree:newInline(text, start, stop)
 	if not text then return 0 end
 	local inline = self.inlineCount + 1
-	self.inlines = growStruct(self, "inlines", "struct lye_ast_inline", "inlineCapacity",
-		"inlineCount", inline)
+	if inline > self.inlineCapacity then
+		self.inlines = growStruct(self, "inlines", "struct lye_ast_inline", "inlineCapacity",
+			"inlineCount", inline) --[[@as ffi.array<lye_ast_inline> ]]
+	end
 	self.inlineCount = inline
-	local row = self.inlines[inline]
-	row.text, row.start, row.stop = self:intern(text), start or 0, stop or 0
+	local words = self.inlineWords
+	local base = inline * INLINE_WORDS
+	words[base], words[base + 1], words[base + 2] = self:intern(text), start or 0, stop or 0
 	return inline
 end
 
@@ -997,12 +1098,15 @@ function Tree:setInlineGenerics(id, text) self:setSlot(id, C_F, self:stringId(te
 ---@return integer
 function Tree:addElseIf(condition, body, bodyStart, bodyStop, start)
 	local record = self.elseIfTotal + 1
-	self.elseIfs = growStruct(self, "elseIfs", "struct lye_ast_else_if", "elseIfCapacity",
-		"elseIfTotal", record)
+	if record > self.elseIfCapacity then
+		self.elseIfs = growStruct(self, "elseIfs", "struct lye_ast_else_if", "elseIfCapacity",
+			"elseIfTotal", record) --[[@as ffi.array<lye_ast_else_if> ]]
+	end
 	self.elseIfTotal = record
-	local row = self.elseIfs[record]
-	row.condition, row.body, row.bodyStart, row.bodyStop, row.start =
-		condition, body, bodyStart, bodyStop, start
+	local words = self.elseIfWords
+	local base = record * ELSE_IF_WORDS
+	words[base], words[base + 1] = condition, body
+	words[base + 2], words[base + 3], words[base + 4] = bodyStart, bodyStop, start
 	return record
 end
 
@@ -1016,15 +1120,18 @@ end
 ---@return integer
 function Tree:addField(kind, name, nameStart, nameStop, key, value, separator)
 	local record = self.fieldTotal + 1
-	self.fields = growStruct(self, "fields", "struct lye_ast_field", "fieldCapacity",
-		"fieldTotal", record)
+	if record > self.fieldCapacity then
+		self.fields = growStruct(self, "fields", "struct lye_ast_field", "fieldCapacity",
+			"fieldTotal", record) --[[@as ffi.array<lye_ast_field> ]]
+	end
 	self.fieldTotal = record
-	local row = self.fields[record]
-	row.kind = kind
-	row.name = self:stringId(name)
-	row.nameStart, row.nameStop = nameStart or 0, nameStop or 0
-	row.key, row.value = key or 0, value
-	row.separator = self:stringId(separator)
+	local words = self.fieldWords
+	local base = record * FIELD_WORDS
+	words[base] = kind
+	words[base + 1] = self:stringId(name)
+	words[base + 2], words[base + 3] = nameStart or 0, nameStop or 0
+	words[base + 4], words[base + 5] = key or 0, value
+	words[base + 6] = self:stringId(separator)
 	return record
 end
 
@@ -1035,12 +1142,15 @@ end
 ---@return integer
 function Tree:addMapEntry(name, kind, value, anchor)
 	local record = self.mapTotal + 1
-	self.mapEntries = growStruct(self, "mapEntries", "struct lye_ast_map_entry", "mapCapacity",
-		"mapTotal", record)
+	if record > self.mapCapacity then
+		self.mapEntries = growStruct(self, "mapEntries", "struct lye_ast_map_entry", "mapCapacity",
+			"mapTotal", record) --[[@as ffi.array<lye_ast_map_entry> ]]
+	end
 	self.mapTotal = record
-	local row = self.mapEntries[record]
-	row.name, row.kind, row.value, row.anchor =
-		self:intern(name), self:intern(kind), value, anchor or 0
+	local words = self.mapWords
+	local base = record * MAP_WORDS
+	words[base], words[base + 1] = self:intern(name), self:intern(kind)
+	words[base + 2], words[base + 3] = value, anchor or 0
 	return record
 end
 
@@ -1049,8 +1159,9 @@ end
 ---@param value integer
 ---@param anchor integer?
 function Tree:setMapEntry(record, kind, value, anchor)
-	local row = self.mapEntries[record]
-	row.kind, row.value, row.anchor = self:intern(kind), value, anchor or 0
+	local words = self.mapWords
+	local base = record * MAP_WORDS
+	words[base + 1], words[base + 2], words[base + 3] = self:intern(kind), value, anchor or 0
 end
 
 ---@param name string
@@ -1060,20 +1171,34 @@ end
 ---@param depth integer
 ---@param isFunction boolean?
 ---@param position integer?
----@return integer
+---@return lye.DeclarationId
 function Tree:addDeclaration(name, qualifier, start, stop, depth, isFunction, position)
+	if CHECK_IDS then
+		local seen = self.declarationStarts
+		if seen == nil then seen = {}; self.declarationStarts = seen end
+		local previous = seen[start]
+		if previous ~= nil then
+			error(string.format("two declarations at %d: `%s` and `%s`", start, previous, name), 2)
+		end
+		seen[start] = name
+	end
 	local id = self.declTotal + 1
-	self.declarations = growStruct(self, "declarations", "struct lye_ast_decl",
-		"declarationCapacity", "declTotal", id)
+	if id > self.declarationCapacity then
+		self.declarations = growStruct(self, "declarations", "struct lye_ast_decl",
+			"declarationCapacity", "declTotal", id) --[[@as ffi.array<lye_ast_decl> ]]
+	end
 	self.declTotal = id
-	local row = self.declarations[id]
-	row.name = self:intern(name)
-	row.qualifier = QUALIFIER_IDS[qualifier] or QUALIFIER.localName
-	row.start, row.stop, row.depth = start, stop, depth
-	row.flags = isFunction and DECL_FLAG.FUNCTION or 0
-	row.initializer, row.value, row.valuePosition, row.anchor, row.position = 0, 0, 0, 0, position or 0
-	row.inlineType, row.inlineTypeStart, row.inlineTypeStop = 0, 0, 0
-	return id
+	local words = self.declWords
+	local base = id * DECL_WORDS
+	words[base] = self:intern(name)
+	words[base + 1] = QUALIFIER_IDS[qualifier] or QUALIFIER.localName
+	words[base + 2], words[base + 3], words[base + 4] = start, stop, depth
+	words[base + 5] = isFunction and DECL_FLAG.FUNCTION or 0
+	words[base + 6], words[base + 7], words[base + 8] = 0, 0, 0
+	words[base + 9], words[base + 10] = 0, position or 0
+	words[base + 11], words[base + 12], words[base + 13] = 0, 0, 0
+	words[base + 14] = 0
+	return id --[[@as lye.DeclarationId]]
 end
 
 ---@return integer
@@ -1154,42 +1279,47 @@ end
 ---@return integer
 function Tree:addScope(start, condition, isLoop)
 	local id = self.scopeTotal + 1
-	self.scopes = growStruct(self, "scopes", "struct lye_ast_scope", "scopeCapacity",
-		"scopeTotal", id)
+	if id > self.scopeCapacity then
+		self.scopes = growStruct(self, "scopes", "struct lye_ast_scope", "scopeCapacity",
+			"scopeTotal", id) --[[@as ffi.array<lye_ast_scope> ]]
+	end
 	self.scopeTotal = id
-	local row = self.scopes[id]
-	row.start, row.stop = start, start
-	row.depth = 0
-	row.branch, row.condition, row.flags = 0, condition or 0, isLoop and SCOPE_FLAG.LOOP or 0
+	local words = self.scopeWords
+	local base = id * SCOPE_WORDS
+	words[base], words[base + 1] = start, start
+	words[base + 2] = 0
+	words[base + 3], words[base + 4] = 0, condition or 0
+	words[base + 5] = isLoop and SCOPE_FLAG.LOOP or 0
 	return id
 end
 
 ---@param id integer
 ---@param depth integer
 function Tree:setScopeDepth(id, depth)
-	self.scopes[id].depth = depth
+	self.scopeWords[id * SCOPE_WORDS + 2] = depth
 end
 
 ---@param id integer
 ---@param stop integer
 ---@param branch string?
 function Tree:closeScope(id, stop, branch)
-	local row = self.scopes[id]
-	row.stop, row.branch = stop, self:stringId(branch)
+	local words = self.scopeWords
+	local base = id * SCOPE_WORDS
+	words[base + 1], words[base + 3] = stop, self:stringId(branch)
 end
 
 ---@param id integer
 ---@param condition integer
 function Tree:setScopeCondition(id, condition)
-	self.scopes[id].condition = condition
+	self.scopeWords[id * SCOPE_WORDS + 4] = condition
 end
 
 ---@param id integer
 ---@return integer
-function Tree:scopeStartAt(id) return self.scopes[id].start end
+function Tree:scopeStartAt(id) return self.scopeWords[id * SCOPE_WORDS] end
 ---@param id integer
 ---@return integer
-function Tree:scopeStopAt(id) return self.scopes[id].stop end
+function Tree:scopeStopAt(id) return self.scopeWords[id * SCOPE_WORDS + 1] end
 
 ---@return integer
 function Tree:scopeCount() return self.scopeTotal end
@@ -1401,17 +1531,17 @@ end
 function Tree:elseBodyAt(id, index) return self:listAt(id, C_E, index) end
 
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:group(id)
 	if self:kind(id) ~= KIND.prefix then return nil end
-	return optional(self:slot(id, C_B))
+	return optionalNode(self:slot(id, C_B))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:target(id)
 	local kind = self:kind(id)
 	if kind ~= KIND.index and kind ~= KIND.call and kind ~= KIND.assignment then return nil end
-	return optional(self:slot(id, C_A))
+	return optionalNode(self:slot(id, C_A))
 end
 
 --- Whether an access continues a chain a safe navigation guards: `s?.:lower():find(…)` runs only
@@ -1422,82 +1552,214 @@ end
 ---@return boolean
 function Tree:inSafeChain(id)
 	local at = id
+	-- Unroll the common short suffix: a loop in a helper called from another trace aborts as an
+	-- inner loop in the root trace. Long chains fall through to the same walk below.
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	local kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
+	if at == nil then return false end
+	if self:is(at, FLAG.SAFE) then return true end
+	kind = self:kind(at)
+	if kind ~= KIND.call and kind ~= KIND.index then return false end
+	at = self:target(at)
 	while at ~= nil do
 		if self:is(at, FLAG.SAFE) then return true end
-		local kind = self:kind(at)
+		kind = self:kind(at)
 		if kind ~= KIND.call and kind ~= KIND.index then return false end
 		at = self:target(at)
 	end
 	return false
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:key(id)
 	if self:kind(id) ~= KIND.index then return nil end
-	return optional(self:slot(id, C_C))
+	return optionalNode(self:slot(id, C_C))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:body(id)
 	if self:kind(id) ~= KIND["function"] then return nil end
-	return optional(self:slot(id, C_A))
+	return optionalNode(self:slot(id, C_A))
+end
+--- The region a function's body may be edited in: after its parameter list (and an inline
+--- return type a definition file writes) up to before the closing `end`. A cursor types on the
+--- first and last lines of a body before it types next to a statement, so the region starts where
+--- the header ends, not at the first body token. An arrow function stores its body node.
+---@param id integer
+---@return integer? bodyStart
+---@return integer? bodyStop
+function Tree:functionInterior(id)
+	if self:kind(id) ~= KIND["function"] then return nil, nil end
+	local body = self:body(id)
+	if body then return self:start(body), self:stop(body) end
+	local tokens = self.tokens
+	if tokens == nil then return nil, nil end
+	local arena, texts = tokens.arena, tokens.texts
+	local nodeStart, nodeStop = self:start(id), self:stop(id)
+	local low, high = 1, tokens.count
+	while low <= high do
+		local middle = math.floor((low + high) / 2)
+		if arena[middle].start < nodeStart then low = middle + 1 else high = middle - 1 end
+	end
+	local from, angle, opener = low, 0, nil
+	for index = from, tokens.count do
+		local token = arena[index]
+		if token.start > nodeStop then break end
+		local text = texts[token.index]
+		if text == "<" then
+			angle = angle + 1
+		elseif text == ">" then
+			if angle > 0 then angle = angle - 1 end
+		elseif text == "(" and angle == 0 then
+			opener = index
+			break
+		elseif text == "end" then
+			break
+		end
+	end
+	if opener == nil then return nil, nil end
+	local depth, closing = 0, nil
+	for index = opener, tokens.count do
+		local token = arena[index]
+		if token.start > nodeStop then break end
+		local text = texts[token.index]
+		if text == "(" then
+			depth = depth + 1
+		elseif text == ")" then
+			depth = depth - 1
+			if depth == 0 then
+				closing = token
+				break
+			end
+		end
+	end
+	if closing == nil then return nil, nil end
+	local bodyStart = (self:inlineReturnsStop(id) or closing.stop) + 1
+	-- A recovered header can make the first `(` a call's, so the interior would begin after a
+	-- statement the lowering still reads. The interior never starts later than the first body
+	-- statement: the body hash must cover every token the lowering consumes.
+	if self:bodyCount(id) > 0 then
+		local first = self:start(self:bodyAt(id, 1))
+		if first < bodyStart then bodyStart = first end
+	end
+	-- The last token is `end` for a block function; its keyword opens at `stop - 3`, and slicing
+	-- from its offset rather than assuming three bytes keeps a malformed tail from being cut off.
+	local lowLast, highLast, last = 1, tokens.count, nil
+	while lowLast <= highLast do
+		local middle = math.floor((lowLast + highLast) / 2)
+		if arena[middle].start <= nodeStop then last = arena[middle]; lowLast = middle + 1
+		else highLast = middle - 1 end
+	end
+	local bodyStop = nodeStop
+	if last ~= nil and last.stop == nodeStop and texts[last.index] == "end" then
+		bodyStop = last.start - 1
+	end
+	if bodyStop < bodyStart then bodyStop = bodyStart - 1 end
+	return bodyStart, bodyStop
+end
+
+--- The base name node of a dotted function statement, or nil for a plain name.
+--- `function t:m()` and `function a.b.c()` keep the node for `t` and `a`.
+---@param id integer
+---@return lye.NodeId?
+function Tree:functionBase(id)
+	if self:kind(id) ~= KIND["function"] then return nil end
+	return optionalNode(self:slot(id, C_I))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:condition(id)
 	local kind = self:kind(id)
 	if kind ~= KIND["if"] and kind ~= KIND["while"] and kind ~= KIND["repeat"] then return nil end
-	return optional(self:slot(id, C_A))
+	return optionalNode(self:slot(id, C_A))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:left(id)
 	local kind = self:kind(id)
 	if kind ~= KIND.binary and kind ~= KIND.ternary then return nil end
-	return optional(self:slot(id, kind == KIND.binary and C_B or C_A))
+	return optionalNode(self:slot(id, kind == KIND.binary and C_B or C_A))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:right(id)
 	local kind = self:kind(id)
 	if kind ~= KIND.binary and kind ~= KIND.ternary then return nil end
-	return optional(self:slot(id, kind == KIND.binary and C_C or C_B))
+	return optionalNode(self:slot(id, kind == KIND.binary and C_C or C_B))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:alternative(id)
 	if self:kind(id) ~= KIND.ternary then return nil end
-	return optional(self:slot(id, C_C))
+	return optionalNode(self:slot(id, C_C))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:operand(id)
 	if self:kind(id) ~= KIND.unary then return nil end
-	return optional(self:slot(id, C_B))
+	return optionalNode(self:slot(id, C_B))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:fromValue(id)
 	if self:kind(id) ~= KIND.forLoop then return nil end
-	return optional(self:slot(id, C_A))
+	return optionalNode(self:slot(id, C_A))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:toValue(id)
 	if self:kind(id) ~= KIND.forLoop then return nil end
-	return optional(self:slot(id, C_B))
+	return optionalNode(self:slot(id, C_B))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:stepValue(id)
 	if self:kind(id) ~= KIND.forLoop then return nil end
-	return optional(self:slot(id, C_C))
+	return optionalNode(self:slot(id, C_C))
 end
 ---@param id integer
----@return integer?
+---@return lye.NodeId?
 function Tree:valueIndex(id)
 	if self:kind(id) ~= KIND.assignment then return nil end
-	return optional(self:slot(id, C_B))
+	return optionalNode(self:slot(id, C_B))
 end
 ---@param id integer
 ---@return integer?
@@ -1559,11 +1821,16 @@ end
 ---@return string?
 function Tree:keyword(id) return self.strings[self:keywordId(id)] end
 ---@param id integer
+---@return integer
+function Tree:textId(id)
+	local kind = self:kind(id)
+	if kind ~= KIND.literal and kind ~= KIND.number then return 0 end
+	return self:slot(id, C_A)
+end
+---@param id integer
 ---@return string?
 function Tree:text(id)
-	local kind = self:kind(id)
-	if kind ~= KIND.literal and kind ~= KIND.number then return nil end
-	return self.strings[self:slot(id, C_A)]
+	return self.strings[self:textId(id)]
 end
 ---@param id integer
 ---@return string|number|nil
@@ -1824,18 +2091,18 @@ end
 ---@return lye.Node
 function Tree:node(id)
 	local ref = ffi.new("struct lye_node_ref")
-	ref.id = id
+	ref.id = id --[[@as lye.NodeId]]
 	ref.tree = self.index
-	return ref
+	return ref --[[@as lye.Node]]
 end
 
 ---@param id integer
 ---@return lye.Declaration
 function Tree:declaration(id)
 	local ref = ffi.new("struct lye_decl_ref")
-	ref.id = id
+	ref.id = id --[[@as lye.DeclarationId]]
 	ref.tree = self.index
-	return ref
+	return ref --[[@as lye.Declaration]]
 end
 
 ---@param id integer
@@ -1855,16 +2122,38 @@ end
 
 ---@param kind integer
 ---@param index integer
----@return integer
+---@return lye.NodeId
 function Tree:kindAt(kind, index)
-	return self.kindNodes[self.kindHead[kind] + index - 1]
+	if CHECK_TREES then
+		if self.finished ~= true then
+			error("kindAt on an unfinished tree\n" .. debug.traceback("", 2), 2)
+		end
+		local length = self.kindLength[kind]
+		assert(index >= 1 and index <= length, "kindAt index out of range")
+		local at = self.kindHead[kind] + index - 1
+		assert(at <= self.kindNodeCapacity, "kindAt past the kind node list")
+		return self.kindNodes[at] --[[@as lye.NodeId]]
+	end
+	return self.kindNodes[self.kindHead[kind] + index - 1] --[[@as lye.NodeId]]
 end
 
 ---@return integer
 function Tree:statementCount() return self.statementTotal end
 ---@param index integer
----@return integer
-function Tree:statementAt(index) return self.statements[index] end
+---@return lye.NodeId
+function Tree:statementAt(index)
+	if CHECK_TREES then
+		if index < 1 or index > self.statementTotal then
+			error(string.format("statementAt index %d out of range 1..%d\n%s",
+				index, self.statementTotal, debug.traceback("", 2)), 2)
+		end
+		if index > self.statementCapacity then
+			error(string.format("statementAt index %d outgrew its array (capacity %d, total %d)\n%s",
+				index, self.statementCapacity, self.statementTotal, debug.traceback("", 2)), 2)
+		end
+		end
+	return self.statements[index] --[[@as lye.NodeId]]
+end
 
 --- The chunk's children as a list that is always present: the old `topLevel` was `{}` for an
 --- empty file even though the chunk had no `children` field.
@@ -1879,28 +2168,93 @@ end
 function Tree:topLevelAt(index) return self:childAt(self.rootId, index) end
 
 --- The comparator `finish` sorts statements with. The columns are held by the closure, so the
---- comparator reads them as upvalues: a shared module slot would keep the last tree's columns
---- alive after the sort.
----@param columns ffi.array<ffi.int32_t>
-local function statementComparator(columns)
-	---@param left integer
-	---@param right integer
-	return function(left, right)
-		local startLeft = columns[left * STRIDE + C_START]
-		local startRight = columns[right * STRIDE + C_START]
-		if startLeft ~= startRight then return startLeft < startRight end
-		return left < right
-	end
-end
+--- A statement's sort key packs its start offset above its node id: 2^21 nodes is more than a
+--- single source file has, and the product stays exact in a double well past a 4 GiB file.
+local STATEMENT_BITS = 21
+local STATEMENT_STRIDE = 2 ^ STATEMENT_BITS
 
 --- Build the kind index and the statement list. Called once, when the parse is whole.
 function Tree:finish()
+	self.finished = false
 	local count = self.count
+	local old = self.resumeOldTree
+	local keep = old and self.resumeNodeCount or 0
 	ensureKindNodes(self, count)
 	ensureStatements(self, count)
 	local lengths, head, nodes = self.kindLength, self.kindHead, self.kindNodes
-	for kind = 1, KIND_COUNT do lengths[kind] = 0 end
 	local columns = self.columns
+	local statements = newTable(count, 0) --[[@as integer[] ]]
+	local statementCount = 0
+	if old then
+		-- The kept prefix already has its kind index and sorted statement list. Copy each kind's
+		-- prefix segment, then append the re-read suffix; no kept node is visited.
+		local oldLengths, oldHead, oldNodes = old.kindLength, old.kindHead, old.kindNodes
+		---@type table<integer, integer>
+		local prefixLengths = {}
+		---@type table<integer, integer>
+		local suffixLengths = {}
+		for kind = 1, KIND_COUNT do suffixLengths[kind] = 0 end
+		for id = keep + 1, count do
+			local kind = columns[id * STRIDE + C_KIND]
+			if kind ~= KIND.chunk then suffixLengths[kind] = (suffixLengths[kind] --[[@as integer ]]) + 1 end
+		end
+		local at = 1
+		for kind = 1, KIND_COUNT do
+			local oldCount = oldLengths[kind]
+			local start = oldHead[kind]
+			local low, high = 0, oldCount
+			while low < high do
+				local middle = math.floor((low + high + 1) / 2)
+				if oldNodes[start + middle - 1] <= keep then low = middle else high = middle - 1 end
+			end
+			prefixLengths[kind] = low
+			lengths[kind] = low + (suffixLengths[kind] --[[@as integer ]])
+			head[kind] = at
+			if low > 0 then ffi.copy(nodes + at, oldNodes + start, low * 4) end
+			at = at + lengths[kind]
+		end
+		---@type table<integer, integer>
+		local cursor = {}
+		for kind = 1, KIND_COUNT do cursor[kind] = head[kind] + (prefixLengths[kind] --[[@as integer ]]) end
+		for id = keep + 1, count do
+			local base = id * STRIDE
+			local kind = columns[base + C_KIND]
+			if kind ~= KIND.chunk then
+				local place = cursor[kind]
+				nodes[place] = id
+				cursor[kind] = place + 1
+			end
+			if bit.band(columns[base + C_FLAGS], FLAG.STATEMENT) ~= 0 then
+				statementCount = statementCount + 1
+				statements[statementCount] = id
+			end
+		end
+		local oldStatements = old.statements
+		local prefixCount = 0
+		local oldStatementCount = old.statementTotal
+		while prefixCount < oldStatementCount
+			and old:start(oldStatements[prefixCount + 1]) < self.resumeFrom do
+			prefixCount = prefixCount + 1
+		end
+		local target = self.statements
+		if prefixCount > 0 then ffi.copy(target + 1, oldStatements + 1, prefixCount * 4) end
+		if prefixCount + statementCount > self.statementCapacity then
+			-- The prefix scan and the re-read suffix can name the same straddling statement once
+			-- each; the estimate is by source length, so the total is measured, not assumed.
+			ensureStatements(self, prefixCount + statementCount)
+			target = self.statements
+		end
+		if CHECK_TREES then
+			assert(prefixCount + statementCount <= self.statementCapacity,
+				"statement index outgrew its array")
+		end
+		for index = 1, statementCount do target[prefixCount + index] = statements[index] end
+		self.statementTotal = prefixCount + statementCount
+		self.resumeOldTree = nil
+		self.finished = true
+		return
+	end
+	for kind = 1, KIND_COUNT do lengths[kind] = 0 end
 	for id = 1, count do
 		local kind = columns[id * STRIDE + C_KIND]
 		if kind ~= KIND.chunk then
@@ -1914,8 +2268,6 @@ function Tree:finish()
 	end
 	local cursor = {}
 	for kind = 1, KIND_COUNT do cursor[kind] = head[kind] end
-	local statements = newTable(count, 0)
-	local statementCount = 0
 	for id = 1, count do
 		local base = id * STRIDE
 		local kind = columns[base + C_KIND]
@@ -1926,13 +2278,30 @@ function Tree:finish()
 		end
 		if bit.band(columns[base + C_FLAGS], FLAG.STATEMENT) ~= 0 then
 			statementCount = statementCount + 1
-			statements[statementCount] = id
+			-- One number holds the statement's place in the file: its start offset above the
+			-- low `STATEMENT_BITS`, its node id below. Sorting numbers needs no comparator, and
+			-- a comparator is one interpreted call per comparison — tens of thousands for a file
+			-- this size, because `table.sort` cannot record a trace through its callback.
+			statements[statementCount] = columns[base + C_START] * STATEMENT_STRIDE + id
 		end
 	end
-	table.sort(statements, statementComparator(columns))
+	table.sort(statements)
 	self.statementTotal = statementCount
 	local target = self.statements
-	for index = 1, statementCount do target[index] = statements[index] end
+	for index = 1, statementCount do
+		local packed = statements[index] --[[@as integer ]]
+		target[index] = packed - math.floor(packed / STATEMENT_STRIDE) * STATEMENT_STRIDE
+	end
+	if CHECK_TREES then
+		local total = 0
+		for kind = 1, KIND_COUNT do
+			total = total + lengths[kind]
+			assert(head[kind] + lengths[kind] - 1 <= self.kindNodeCapacity + 1,
+				"kind index outgrew its node list")
+		end
+		assert(total == count - 1, "kind index dropped or duplicated nodes")
+	end
+	self.finished = true
 end
 
 --- Record every pool size at the start of a top-level statement. The pools only grow and a parse
@@ -1942,16 +2311,20 @@ end
 ---@param start integer the byte the statement begins at
 function Tree:addPoolMark(start)
 	local count = self.markCount + 1
-	self.poolMarks = growStruct(self, "poolMarks", "struct lye_ast_pool_mark", "markCapacity",
-		"markCount", count)
+	if count > self.markCapacity then
+		self.poolMarks = growStruct(self, "poolMarks", "struct lye_ast_pool_mark", "markCapacity",
+			"markCount", count) --[[@as ffi.array<lye_ast_pool_mark> ]]
+	end
 	self.markCount = count
-	local row = self.poolMarks[count]
-	row.start = start
-	row.slices, row.ids = self.sliceCount, self.idCount
-	row.spans, row.inlines = self.spanCount, self.inlineCount
-	row.elseIfs, row.fields, row.maps = self.elseIfTotal, self.fieldTotal, self.mapTotal
-	row.declarations, row.scopes = self.declTotal, self.scopeTotal
-	row.strings = self.stringCount
+	local words = self.markWords
+	local base = count * MARK_WORDS
+	words[base] = start
+	words[base + 1], words[base + 2] = self.sliceCount, self.idCount
+	words[base + 3], words[base + 4] = self.spanCount, self.inlineCount
+	words[base + 5], words[base + 6], words[base + 7] = self.elseIfTotal, self.fieldTotal,
+		self.mapTotal
+	words[base + 8], words[base + 9] = self.declTotal, self.scopeTotal
+	words[base + 10] = self.stringCount
 end
 
 --- The mark at a statement start, or nil when no statement begins there. Marks are appended in
@@ -1987,14 +2360,18 @@ function Tree:copyPrefix(resume)
 	local oldColumns, oldValues = old.columns, old.values
 	ffi.copy(columns, oldColumns, ((keep + 1) * STRIDE + 1) * 4)
 	ffi.copy(values, oldValues, (keep + 1) * 8)
+	ffi.copy(self.binding, old.binding, (keep + 1) * 4)
 	self.count = keep
 	-- The interner is copied to the prefix's entries only. Ids are assigned in intern order, so a
 	-- kept node's string id names the same text, and the texts the re-read suffix interns are
 	-- interned again rather than carried along with every edit.
 	local stringCount = resume.stringCount
-	for id = 1, stringCount do self.strings[id] = old.strings[id] end
-	for text, id in pairs(old.stringIds) do
-		if id <= stringCount then self.stringIds[text] = id end
+	local strings = self.strings
+	local stringIds = self.stringIds
+	for id = 1, stringCount do
+		local text = old.strings[id] --[[@as string ]]
+		strings[id] = text
+		stringIds[text] = id
 	end
 	self.stringCount = stringCount
 	local idCount = resume.idCount
@@ -2012,10 +2389,17 @@ function Tree:copyPrefix(resume)
 		ffi.copy(lengths, oldLengths, (sliceCount + 1) * 4)
 	end
 	self.sliceCount = sliceCount
+	---@param name string
+	---@param elementType string
+	---@param capacityField string
+	---@param countField string
+	---@param count integer
 	local function copyStruct(name, elementType, capacityField, countField, count)
-		self[name] = growStruct(self, name, elementType, capacityField, countField, count)
-		local array = self[name]
-		local source = old[name]
+		local fields = self --[[@as table<string, unknown>]]
+		local oldFields = old --[[@as table<string, unknown>]]
+		fields[name] = growStruct(self, name, elementType, capacityField, countField, count)
+		local array = fields[name] --[[@as ffi.dynamic* ]]
+		local source = oldFields[name] --[[@as ffi.dynamic* ]]
 		if count > 0 then ffi.copy(array, source, (count + 1) * ffi.sizeof(elementType)) end
 	end
 	copyStruct("spans", "struct lye_ast_span", "spanCapacity", "spanCount", resume.spanCount)
@@ -2051,47 +2435,450 @@ function Tree:copyPrefix(resume)
 	end
 	if markCount > 0 then
 		self.poolMarks = growStruct(self, "poolMarks", "struct lye_ast_pool_mark", "markCapacity",
-			"markCount", markCount)
+			"markCount", markCount) --[[@as ffi.array<lye_ast_pool_mark> ]]
 		ffi.copy(self.poolMarks, oldMarks, (markCount + 1) * ffi.sizeof("struct lye_ast_pool_mark"))
 	end
 	self.markCount = markCount
-	-- A kept statement was adopted by the old chunk, which is not kept. Clearing the link makes
-	-- it parentless again, which is what the new chunk adopts.
+	-- A kept top-level statement was adopted by the old chunk, which is not kept. Clearing the
+	-- link makes it parentless again, which is what the new chunk adopts; only the chunk's own
+	-- children can carry that link, so the walk is over those and not every kept node.
 	local chunk = resume.chunkIndex
-	for id = 1, keep do
-		local at = id * STRIDE + C_PARENT
-		if columns[at] == chunk then columns[at] = 0 end
+	local children = old:childCount(chunk)
+	for index = 1, children do
+		local id = old:childAt(chunk, index)
+		if id <= keep then columns[id * STRIDE + C_PARENT] = 0 end
+	end
+	self.resumeOldTree = old
+	self.resumeNodeCount = keep
+	self.resumeFrom = resume.from
+end
+
+--- The one string-id column a node kind carries, if any. String ids are the values that need
+--- remapping when the interner changed across the edit; node, slice and token ids do not.
+---@type table<integer, integer>
+local NODE_STRING_COLUMN = {
+	[KIND.prefix] = C_A,
+	[KIND.call] = C_B,
+	[KIND.index] = C_B,
+	[KIND.literal] = C_A,
+	[KIND.string] = C_A,
+	[KIND.number] = C_A,
+	[KIND.unary] = C_A,
+	[KIND.binary] = C_A,
+	[KIND["function"]] = C_E,
+	[KIND.assignment] = C_H,
+	[KIND.gotoStmt] = C_A,
+	[KIND.label] = C_A,
+	[KIND.breakStmt] = C_A,
+}
+
+--- Carry the suffix of a previous parse into this tree after the grammar has reached a
+--- statement boundary where the rest of the text is unchanged. The caller has checked the
+--- suffix bytes, the token stream, the pool counts at the boundary and the absence of parser
+--- problems in the old suffix, so every id this copies names the same thing it named there.
+--- Byte offsets move by the length the edit added; the token indices a node or declaration
+--- anchors to move by the tokens it added. Node, slice, declaration and scope ids do not move.
+---@param old lye.Tree
+---@param oldChunk integer the previous parse's chunk node id
+---@param markIndex integer the pool mark at the splice boundary
+---@param boundary integer the last old node id before the splice
+---@param delta integer bytes added by the edit
+---@param tokenDelta integer tokens added by the edit
+---@param names table<integer, integer>? the parser's current name bindings, for kept-prefix names
+---@param declBoundary integer? declarations at or below this id resolve through `names`
+---@param last integer? last node id to carry, defaults to the old chunk minus one
+---@param endMark lye.ast.ffi.poolMark? the previous parse's pool mark at the end of a nested block
+---@param markEnd integer? one past the last old pool mark to carry
+function Tree:spliceSuffix(old, oldChunk, markIndex, boundary, delta, tokenDelta, names, declBoundary,
+	last, endMark, markEnd)
+	-- The previous parse's chunk is its last node; the new parse emits its own, so the copy stops
+	-- above it. A nested block stops at its last carried statement instead.
+	local count = last or (old.count - 1)
+	ensureNodes(self, count)
+	local suffix = count - boundary
+	local columns, values, binding = self.columns, self.values, self.binding
+	if suffix > 0 then
+		-- The child column is the word after a full row, so the copy carries one column past the
+		-- rows it copies; the destination's next row is the new chunk and is written afterwards.
+		local first = (boundary + 1) * STRIDE
+		ffi.copy(columns + first, old.columns + first, (suffix * STRIDE + 1) * 4)
+		ffi.copy(values + boundary + 1, old.values + boundary + 1, suffix * 8)
+		ffi.copy(binding + boundary + 1, old.binding + boundary + 1, suffix * 4)
+	end
+	for id = boundary + 1, count do
+		local base = id * STRIDE
+		columns[base + C_START] += delta
+		columns[base + C_STOP] += delta
+		-- The old chunk adopted these statements; the new one is emitted after the splice.
+		if columns[base + C_PARENT] == oldChunk then columns[base + C_PARENT] = 0 end
+		-- An assignment anchors at the token its statement starts with.
+		if columns[base + C_KIND] == KIND.assignment then
+			local anchor = columns[base + C_G]
+			if anchor ~= 0 then columns[base + C_G] = anchor + tokenDelta end
+		end
+	end
+	self.count = count
+
+	-- The old chunk adopted its statements last: that child list is the last slice and the last
+	-- ids run, and the new parse allocates its own when it adopts this tree's chunk. Carrying the
+	-- old one would leave a duplicate list no node names.
+	local rootSlice = old.columns[old.count * STRIDE + C_CHILD]
+	local idCount, sliceCount = old.idCount, old.sliceCount
+	if endMark ~= nil then
+		idCount, sliceCount = endMark.ids, endMark.slices
+	elseif rootSlice ~= 0 and rootSlice == sliceCount then
+		local head = old.sliceHeads[rootSlice]
+		local length = old.sliceLengths[rootSlice]
+		if head + length - 1 == idCount then
+			idCount = idCount - length
+			sliceCount = sliceCount - 1
+		end
+	end
+	local mark = old.poolMarks[markIndex]
+	if idCount > mark.ids then
+		ensureIds(self, idCount)
+		ffi.copy(self.ids + mark.ids + 1, old.ids + mark.ids + 1, (idCount - mark.ids) * 4)
+	end
+	self.idCount = idCount
+
+	if sliceCount > mark.slices then
+		ensureSlices(self, sliceCount)
+		ffi.copy(self.sliceHeads + mark.slices + 1, old.sliceHeads + mark.slices + 1,
+			(sliceCount - mark.slices) * 4)
+		ffi.copy(self.sliceLengths + mark.slices + 1, old.sliceLengths + mark.slices + 1,
+			(sliceCount - mark.slices) * 4)
+	end
+	self.sliceCount = sliceCount
+
+	local spanCount = endMark ~= nil and endMark.spans or old.spanCount
+	local spans = growStruct(self, "spans", "struct lye_ast_span", "spanCapacity", "spanCount",
+		spanCount) --[[@as ffi.array<lye_ast_span> ]]
+	if spanCount > mark.spans then
+		local moved = spanCount - mark.spans
+		ffi.copy(spans + mark.spans + 1, old.spans + mark.spans + 1,
+			moved * ffi.sizeof("struct lye_ast_span"))
+		for index = mark.spans + 1, spanCount do
+			local row = spans[index]
+			if row.start ~= 0 then row.start += delta end
+			if row.stop ~= 0 then row.stop += delta end
+		end
+	end
+	self.spanCount = spanCount
+
+	local inlineCount = endMark ~= nil and endMark.inlines or old.inlineCount
+	local inlines = growStruct(self, "inlines", "struct lye_ast_inline", "inlineCapacity",
+		"inlineCount", inlineCount) --[[@as ffi.array<lye_ast_inline> ]]
+	if inlineCount > mark.inlines then
+		local moved = inlineCount - mark.inlines
+		ffi.copy(inlines + mark.inlines + 1, old.inlines + mark.inlines + 1,
+			moved * ffi.sizeof("struct lye_ast_inline"))
+		for index = mark.inlines + 1, inlineCount do
+			local row = inlines[index]
+			if row.start ~= 0 then row.start += delta end
+			if row.stop ~= 0 then row.stop += delta end
+		end
+	end
+	self.inlineCount = inlineCount
+
+	local elseIfTotal = endMark ~= nil and endMark.elseIfs or old.elseIfTotal
+	local elseIfs = growStruct(self, "elseIfs", "struct lye_ast_else_if", "elseIfCapacity",
+		"elseIfTotal", elseIfTotal) --[[@as ffi.array<lye_ast_else_if> ]]
+	if elseIfTotal > mark.elseIfs then
+		local moved = elseIfTotal - mark.elseIfs
+		ffi.copy(elseIfs + mark.elseIfs + 1, old.elseIfs + mark.elseIfs + 1,
+			moved * ffi.sizeof("struct lye_ast_else_if"))
+		for index = mark.elseIfs + 1, elseIfTotal do
+			local row = elseIfs[index]
+			if row.start ~= 0 then row.start += delta end
+			if row.bodyStart ~= 0 then row.bodyStart += delta end
+			if row.bodyStop ~= 0 then row.bodyStop += delta end
+		end
+	end
+	self.elseIfTotal = elseIfTotal
+
+	local fieldTotal = endMark ~= nil and endMark.fields or old.fieldTotal
+	local fields = growStruct(self, "fields", "struct lye_ast_field", "fieldCapacity", "fieldTotal",
+		fieldTotal) --[[@as ffi.array<lye_ast_field> ]]
+	if fieldTotal > mark.fields then
+		local moved = fieldTotal - mark.fields
+		ffi.copy(fields + mark.fields + 1, old.fields + mark.fields + 1,
+			moved * ffi.sizeof("struct lye_ast_field"))
+		for index = mark.fields + 1, fieldTotal do
+			local row = fields[index]
+			if row.nameStart ~= 0 then row.nameStart += delta end
+			if row.nameStop ~= 0 then row.nameStop += delta end
+		end
+	end
+	self.fieldTotal = fieldTotal
+
+	local mapTotal = endMark ~= nil and endMark.maps or old.mapTotal
+	local maps = growStruct(self, "mapEntries", "struct lye_ast_map_entry", "mapCapacity",
+		"mapTotal", mapTotal) --[[@as ffi.array<lye_ast_map_entry> ]]
+	if mapTotal > mark.maps then
+		local moved = mapTotal - mark.maps
+		ffi.copy(maps + mark.maps + 1, old.mapEntries + mark.maps + 1,
+			moved * ffi.sizeof("struct lye_ast_map_entry"))
+		for index = mark.maps + 1, mapTotal do
+			local anchor = maps[index].anchor
+			if anchor ~= 0 then maps[index].anchor = anchor + tokenDelta end
+		end
+	end
+	self.mapTotal = mapTotal
+
+	local declTotal = endMark ~= nil and endMark.declarations or old.declTotal
+	local declarations = growStruct(self, "declarations", "struct lye_ast_decl",
+		"declarationCapacity", "declTotal", declTotal) --[[@as ffi.array<lye_ast_decl> ]]
+	if declTotal > mark.declarations then
+		local moved = declTotal - mark.declarations
+		ffi.copy(declarations + mark.declarations + 1, old.declarations + mark.declarations + 1,
+			moved * ffi.sizeof("struct lye_ast_decl"))
+		for index = mark.declarations + 1, declTotal do
+			local row = declarations[index]
+			if row.start ~= 0 then row.start += delta end
+			if row.stop ~= 0 then row.stop += delta end
+			local anchor = row.anchor
+			if anchor ~= 0 then row.anchor = anchor + tokenDelta end
+			if row.inlineTypeStart ~= 0 then row.inlineTypeStart += delta end
+			if row.inlineTypeStop ~= 0 then row.inlineTypeStop += delta end
+		end
+	end
+	self.declTotal = declTotal
+
+	local scopeTotal = endMark ~= nil and endMark.scopes or old.scopeTotal
+	local scopes = growStruct(self, "scopes", "struct lye_ast_scope", "scopeCapacity",
+		"scopeTotal", scopeTotal) --[[@as ffi.array<lye_ast_scope> ]]
+	if scopeTotal > mark.scopes then
+		local moved = scopeTotal - mark.scopes
+		ffi.copy(scopes + mark.scopes + 1, old.scopes + mark.scopes + 1,
+			moved * ffi.sizeof("struct lye_ast_scope"))
+		for index = mark.scopes + 1, scopeTotal do
+			local row = scopes[index]
+			if row.start ~= 0 then row.start += delta end
+			if row.stop ~= 0 then row.stop += delta end
+		end
+	end
+	self.scopeTotal = scopeTotal
+
+	-- The interner may have diverged from the previous parse: the re-read text can intern a
+	-- different string where the old text did, and later first uses then land at different ids.
+	-- Every string-bearing slot in the carried rows is resolved by its old id's text and interned
+	-- into this tree. The references are ordered by the byte where they are written, which is the
+	-- order a fresh scan would intern them, so the carried marks can record the same counts.
+	local baseStringCount = self.stringCount
+	-- When the re-read text added no string at all, the new interner is the old one: every carried
+	-- id already names its text. Checking the texts (not just the count) keeps an edit that swaps
+	-- two existing strings for each other on the remapping path.
+	local sameInterner = self.stringCount == old.stringCount
+	if sameInterner then
+		local strings, oldStrings = self.strings, old.strings
+		for id = 1, self.stringCount do
+			if strings[id] ~= oldStrings[id] then
+				sameInterner = false
+				break
+			end
+		end
+	end
+	---@type table<integer, integer>?
+	local remap
+	if not sameInterner then
+	---@type { position: integer, value: integer }[]
+	local references = {}
+	---@param position integer?
+	---@param value integer
+	local function addReference(position, value)
+		if value ~= 0 and value <= old.stringCount and old.strings[value] ~= nil then
+			references[#references + 1] = { position = position or 0, value = value }
+		end
+	end
+	for id = boundary + 1, count do
+		local base = id * STRIDE
+		local kind = columns[base + C_KIND]
+		local column = NODE_STRING_COLUMN[kind]
+		if column ~= nil then addReference(columns[base + C_START], columns[base + column]) end
+		if kind == KIND.call then addReference(columns[base + C_START], columns[base + C_C]) end
+		if kind == KIND.forLoop then
+			local slice = columns[base + C_H]
+			if slice ~= 0 then
+				local head = self.sliceHeads[slice]
+				local length = self.sliceLengths[slice]
+				for at = head, head + length - 1 do addReference(columns[base + C_START], self.ids[at]) end
+			end
+		end
+	end
+	for index = mark.fields + 1, fieldTotal do
+		local row = fields[index]
+		addReference(row.nameStart, row.name)
+		addReference(row.nameStart, row.separator)
+	end
+	for index = mark.maps + 1, mapTotal do
+		local row = maps[index]
+		local position = 0
+		if row.anchor ~= 0 and row.anchor <= old.tokens.count then
+			position = old.tokens.starts[row.anchor]
+		end
+		addReference(position, row.name)
+		addReference(position, row.kind)
+	end
+	for index = mark.inlines + 1, inlineCount do
+		local row = inlines[index]
+		addReference(row.start, row.text)
+	end
+	for index = mark.declarations + 1, declTotal do
+		local row = declarations[index]
+		addReference(row.start, row.name)
+		addReference(row.start, row.initializer)
+		addReference(row.start, row.inlineType)
+	end
+	remap = {}
+	for referenceIndex = 1, #references do
+		local reference = references[referenceIndex]
+		if remap[reference.value] == nil then
+			remap[reference.value] = self:intern(old.strings[reference.value])
+		end
+	end
+	end
+	---@param value integer
+	---@return integer
+	local function fixString(value)
+		local map = remap
+		if map == nil then return value end
+		local mapped = map[value]
+		if mapped ~= nil then return mapped end
+		return value
+	end
+	for id = boundary + 1, count do
+		local base = id * STRIDE
+		local kind = columns[base + C_KIND]
+		local column = NODE_STRING_COLUMN[kind]
+		if column ~= nil and columns[base + column] ~= 0 then
+			columns[base + column] = fixString(columns[base + column])
+		end
+		if kind == KIND.call and columns[base + C_C] ~= 0 then
+			columns[base + C_C] = fixString(columns[base + C_C])
+		end
+	end
+	for index = mark.fields + 1, fieldTotal do
+		local row = fields[index]
+		if row.name ~= 0 then row.name = fixString(row.name) end
+		if row.separator ~= 0 then row.separator = fixString(row.separator) end
+	end
+	for index = mark.maps + 1, mapTotal do
+		local row = maps[index]
+		if row.name ~= 0 then row.name = fixString(row.name) end
+		if row.kind ~= 0 then row.kind = fixString(row.kind) end
+	end
+	for index = mark.inlines + 1, inlineCount do
+		local row = inlines[index]
+		if row.text ~= 0 then row.text = fixString(row.text) end
+	end
+	for index = mark.declarations + 1, declTotal do
+		local row = declarations[index]
+		if row.name ~= 0 then row.name = fixString(row.name) end
+		if row.initializer ~= 0 then row.initializer = fixString(row.initializer) end
+		if row.inlineType ~= 0 then row.inlineType = fixString(row.inlineType) end
+	end
+	for id = boundary + 1, count do
+		local base = id * STRIDE
+		if columns[base + C_KIND] == KIND.forLoop then
+			local slice = columns[base + C_H]
+			if slice ~= 0 then
+				local head = self.sliceHeads[slice]
+				local length = self.sliceLengths[slice]
+				for at = head, head + length - 1 do
+					if self.ids[at] ~= 0 then self.ids[at] = fixString(self.ids[at]) end
+				end
+			end
+		end
+	end
+	if names ~= nil then
+		-- A name that binds before the carried range resolves against the current parser's scope
+		-- map, because the re-read middle may have moved declaration ids even with equal counts.
+		-- Names bound to a carried declaration keep their old id, which is the same id here.
+		for id = boundary + 1, count do
+			local base = id * STRIDE
+			if columns[base + C_KIND] == KIND.prefix
+				and bit.band(columns[base + C_FLAGS], FLAG.DECLARATION) == 0 then
+				local declaration = old.binding[id]
+				if declaration <= declBoundary then
+					local nameId = columns[base + C_A]
+					self.binding[id] = (nameId ~= 0 and names[nameId]) or 0
+				end
+			end
+		end
+	end
+
+	-- A carried mark records the interner count at its statement in this tree: the new middle's
+	-- count plus every string this splice appended whose first reference lies before the mark.
+	local movedMarks = (markEnd or (old.markCount + 1)) - markIndex
+	if movedMarks > 0 then
+		local marks = growStruct(self, "poolMarks", "struct lye_ast_pool_mark", "markCapacity",
+			"markCount", self.markCount + movedMarks) --[[@as ffi.array<lye_ast_pool_mark> ]]
+		for at = 0, movedMarks - 1 do
+			local source = old.poolMarks[markIndex + at]
+			local target = marks[self.markCount + 1 + at]
+			target.start = source.start + delta
+			target.slices = source.slices
+			target.ids = source.ids
+			target.spans = source.spans
+			target.inlines = source.inlines
+			target.elseIfs = source.elseIfs
+			target.fields = source.fields
+			target.maps = source.maps
+			target.declarations = source.declarations
+			target.scopes = source.scopes
+			-- The count is the whole interner after this splice. A later resume may copy more
+			-- strings than a cold parse had at that statement, which is harmless: every id still
+			-- names the same text and the extra texts are reused when the new scan reaches them.
+			target.strings = self.stringCount
+		end
+		self.markCount = self.markCount + movedMarks
+	end
+	-- The binder can keep the previous index for this upper range as well as the kept prefix:
+	-- the rows were copied with their old ids and their byte offsets shifted. A nested block is
+	-- a hole in the id space, so only a whole-tail splice offers that.
+	if endMark == nil then
+		self.resumeSplicedAt = boundary
+		self.resumeSpliceDecls = mark.declarations
 	end
 end
 
 -- The metatype registrations. A handle answers methods only; reading an unknown name errors.
+---@param left unknown
+---@param right unknown
+---@return boolean
+local function nodeRefEquals(left, right)
+	if type(left) ~= "cdata" or type(right) ~= "cdata" then return false end
+	if not ffi.istype("struct lye_node_ref", left) or not ffi.istype("struct lye_node_ref", right) then
+		return false
+	end
+	local a = left --[[@as lye_node_ref ]]
+	local b = right --[[@as lye_node_ref ]]
+	return a.id == b.id and a.tree == b.tree
+end
 ffi.metatype("struct lye_node_ref", {
 	__index = Node,
-	__eq = function(left, right)
-		if type(left) ~= "cdata" or type(right) ~= "cdata" then return false end
-		if not ffi.istype("struct lye_node_ref", left) or not ffi.istype("struct lye_node_ref", right) then
-			return false
-		end
-		return left.id == right.id and left.tree == right.tree
-	end,
+	__eq = nodeRefEquals,
 })
 ffi.metatype("struct lye_decl_ref", { __index = Declaration })
 ffi.metatype("struct lye_scope_ref", { __index = Scope })
 
 ---@param ref lye.Node
+---@return lye.Tree
 local function nodeTree(ref)
 	if ref.tree ~= cachedIndex then selectTree(ref.tree) end
 	return cachedTree
 end
 
 ---@param ref lye.Declaration
+---@return lye.Tree
 local function declarationTree(ref)
-	return registry[ref.tree]
+	return assert(registry[ref.tree])
 end
 
 ---@param ref lye.Scope
+---@return lye.Tree
 local function scopeTree(ref)
-	return registry[ref.tree]
+	return assert(registry[ref.tree])
 end
 
 ---@return integer
@@ -2110,7 +2897,7 @@ end
 ---@return boolean
 function Node:is(flag) return bit.band(self:flags(), flag) ~= 0 end
 
----@return integer
+---@return lye.NodeId
 function Node:index() return self.id end
 ---@return integer
 function Node:start()
@@ -2147,8 +2934,6 @@ function Node:kindName() return KIND_NAMES[self:kind()] end
 ---@return boolean
 function Node:isStatement() return self:is(FLAG.STATEMENT) end
 ---@return boolean
-function Node:isGrouped() return self:is(FLAG.GROUPED) end
----@return boolean
 function Node:isSafe() return self:is(FLAG.SAFE) end
 ---@return boolean
 function Node:isMethod() return self:is(FLAG.METHOD) end
@@ -2163,8 +2948,6 @@ function Node:isVariadic() return self:is(FLAG.VARIADIC) end
 ---@return boolean
 function Node:isArrow() return self:is(FLAG.ARROW) end
 ---@return boolean
-function Node:isBareArrow() return self:is(FLAG.BARE_ARROW) end
----@return boolean
 function Node:isLocal() return self:is(FLAG.LOCAL) end
 ---@return boolean
 function Node:hasParens() return self:is(FLAG.HAS_PARENS) end
@@ -2172,10 +2955,6 @@ function Node:hasParens() return self:is(FLAG.HAS_PARENS) end
 function Node:isNumeric() return self:is(FLAG.NUMERIC) end
 ---@return boolean
 function Node:isField() return self:is(FLAG.FIELD) end
----@return boolean
-function Node:hasValue() return self:is(FLAG.HAS_VALUE) end
----@return boolean
-function Node:hasText() return self:is(FLAG.HAS_TEXT) end
 
 ---@return integer
 function Node:childCount() return nodeTree(self):childCount(self.id) end
@@ -2216,12 +2995,6 @@ function Node:declarationAt(index)
 end
 ---@return integer
 function Node:controlDeclarationCount() return nodeTree(self):controlDeclarationCount(self.id) end
----@param index integer
----@return lye.Declaration
-function Node:controlDeclarationAt(index)
-	local tree = nodeTree(self)
-	return tree:declaration(tree:controlDeclarationIdAt(self.id, index))
-end
 ---@return integer
 function Node:controlNameCount() return nodeTree(self):controlNameCount(self.id) end
 ---@param index integer
@@ -2257,30 +3030,12 @@ function Node:iteratorAt(index) local tree = nodeTree(self) return tree:node(tre
 ---@return integer
 function Node:elseIfCount() return nodeTree(self):elseIfCount(self.id) end
 ---@param index integer
----@return lye.Node
-function Node:elseIfConditionAt(index)
-	local tree = nodeTree(self)
-	return tree:node(assert(tree:elseIfCondition(self.id, index)))
-end
----@param index integer
----@return integer
-function Node:elseIfBodyCountAt(index) return nodeTree(self):elseIfBodyCount(self.id, index) end
----@param index integer
 ---@param at integer
 ---@return lye.Node
 function Node:elseIfBodyAt(index, at)
 	local tree = nodeTree(self)
 	return tree:node(tree:elseIfBodyAt(self.id, index, at))
 end
----@param index integer
----@return integer
-function Node:elseIfBodyStartAt(index) return assert(nodeTree(self):elseIfBodyStart(self.id, index)) end
----@param index integer
----@return integer
-function Node:elseIfBodyStopAt(index) return assert(nodeTree(self):elseIfBodyStop(self.id, index)) end
----@param index integer
----@return integer
-function Node:elseIfStartAt(index) return assert(nodeTree(self):elseIfStart(self.id, index)) end
 
 ---@return integer
 function Node:fieldCount() return nodeTree(self):fieldCount(self.id) end
@@ -2291,23 +3046,6 @@ function Node:fieldKindAt(index) return nodeTree(self):fieldKind(self.id, index)
 ---@return string?
 function Node:fieldNameAt(index) return nodeTree(self):fieldName(self.id, index) end
 ---@param index integer
----@return integer?
-function Node:fieldNameStartAt(index) return nodeTree(self):fieldNameStart(self.id, index) end
----@param index integer
----@return integer?
-function Node:fieldNameStopAt(index) return nodeTree(self):fieldNameStop(self.id, index) end
----@param index integer
----@return lye.Node?
-function Node:fieldKeyAt(index)
-	local tree = nodeTree(self)
-	local id = tree:fieldKey(self.id, index)
-	if not id then return nil end
-	return tree:node(id)
-end
----@param index integer
----@return lye.Node
-function Node:fieldValueAt(index) local tree = nodeTree(self) return tree:node(assert(tree:fieldValue(self.id, index))) end
----@param index integer
 ---@return string?
 function Node:fieldSeparatorAt(index) return nodeTree(self):fieldSeparator(self.id, index) end
 
@@ -2316,15 +3054,6 @@ function Node:mapCount() return nodeTree(self):mapCount(self.id) end
 ---@param index integer
 ---@return string?
 function Node:mapNameAt(index) return nodeTree(self):mapName(self.id, index) end
----@param index integer
----@return string?
-function Node:mapKindAt(index) return nodeTree(self):mapKind(self.id, index) end
----@param index integer
----@return lye.Node
-function Node:mapValueAt(index) local tree = nodeTree(self) return tree:node(assert(tree:mapValue(self.id, index))) end
----@param index integer
----@return integer?
-function Node:mapAnchorAt(index) return nodeTree(self):mapAnchor(self.id, index) end
 ---@return integer
 function Node:elementCount() return nodeTree(self):elementCount(self.id) end
 ---@param index integer
@@ -2357,6 +3086,8 @@ function Node:target() return optionalNode(self, nodeTree(self):target(self.id))
 function Node:key() return optionalNode(self, nodeTree(self):key(self.id)) end
 ---@return lye.Node?
 function Node:body() return optionalNode(self, nodeTree(self):body(self.id)) end
+---@return lye.Node?
+function Node:functionBase() return optionalNode(self, nodeTree(self):functionBase(self.id)) end
 ---@return lye.Node?
 function Node:condition() return optionalNode(self, nodeTree(self):condition(self.id)) end
 ---@return lye.Node?
@@ -2459,25 +3190,6 @@ end
 
 ---@param node lye.Node
 ---@param index integer
----@return integer?, lye.Node?
-local function bodyStep(node, index)
-	local following = index + 1
-	if following > node:bodyCount() then return nil end
-	local tree = nodeTree(node)
-	return following, tree:node(tree:bodyAt(node.id, following))
-end
-
----@param node lye.Node
----@param index integer
----@return integer?, lye.Declaration?
-local function parameterStep(node, index)
-	local following = index + 1
-	if following > node:parameterCount() then return nil end
-	return following, node:parameterAt(following)
-end
-
----@param node lye.Node
----@param index integer
 ---@return integer?, lye.Declaration?
 local function declarationStep(node, index)
 	local following = index + 1
@@ -2485,52 +3197,13 @@ local function declarationStep(node, index)
 	return following, node:declarationAt(following)
 end
 
----@param node lye.Node
----@param index integer
----@return integer?, lye.Node?
-local function targetStep(node, index)
-	local following = index + 1
-	if following > node:targetCount() then return nil end
-	local tree = nodeTree(node)
-	return following, tree:node(tree:targetAt(node.id, following))
-end
-
----@param node lye.Node
----@param index integer
----@return integer?, lye.Node?
-local function assignedValueStep(node, index)
-	local following = index + 1
-	if following > node:assignedValueCount() then return nil end
-	local tree = nodeTree(node)
-	return following, tree:node(tree:assignedValueAt(node.id, following))
-end
-
----@param node lye.Node
----@param index integer
----@return integer?, lye.Node?
-local function iteratorStep(node, index)
-	local following = index + 1
-	if following > node:iteratorCount() then return nil end
-	local tree = nodeTree(node)
-	return following, tree:node(tree:iteratorAt(node.id, following))
-end
-
 ---@return lye.parser.NodeStep, lye.Node, integer
 function Node:eachChild() return childStep, self, 0 end
 ---@return lye.parser.NodeStep, lye.Node, integer
 function Node:eachArg() return argStep, self, 0 end
----@return lye.parser.NodeStep, lye.Node, integer
-function Node:eachBody() return bodyStep, self, 0 end
----@return lye.parser.DeclarationStep, lye.Node, integer
-function Node:eachParameter() return parameterStep, self, 0 end
 ---@return lye.parser.DeclarationStep, lye.Node, integer
 function Node:eachDeclaration() return declarationStep, self, 0 end
----@return lye.parser.NodeStep, lye.Node, integer
-function Node:eachTarget() return targetStep, self, 0 end
----@return lye.parser.NodeStep, lye.Node, integer
-function Node:eachAssignedValue() return assignedValueStep, self, 0 end
----@return lye.parser.NodeStep, lye.Node, integer
-function Node:eachIterator() return iteratorStep, self, 0 end
+
 
 --- The declaration's name text.
 ---@return string?
@@ -2547,6 +3220,12 @@ function Declaration:start() return declarationTree(self).declarations[self.id].
 function Declaration:stop() return declarationTree(self).declarations[self.id].stop end
 ---@return integer
 function Declaration:depth() return declarationTree(self).declarations[self.id].depth end
+
+--- The function node whose parameter or body scope holds this declaration, or 0 for the chunk.
+---@return integer
+function Declaration:functionNode()
+	return declarationTree(self).declarations[self.id].functionNode
+end
 ---@return boolean
 function Declaration:isFunction()
 	return bit.band(declarationTree(self).declarations[self.id].flags, DECL_FLAG.FUNCTION) ~= 0
@@ -2556,11 +3235,11 @@ function Declaration:initializer()
 	local tree = declarationTree(self)
 	return tree.strings[tree.declarations[self.id].initializer]
 end
----@return integer?
+---@return lye.NodeId?
 function Declaration:valueIndex()
 	local value = declarationTree(self).declarations[self.id].value
 	if value == 0 then return nil end
-	return value
+	return value --[[@as lye.NodeId]]
 end
 ---@return lye.Node?
 function Declaration:value()
@@ -2616,7 +3295,7 @@ function Declaration:inlineTypeStop()
 	if value == 0 then return nil end
 	return value
 end
----@return integer
+---@return lye.DeclarationId
 function Declaration:index() return self.id end
 
 ---@return integer
@@ -2640,15 +3319,11 @@ function Scope:condition()
 	if value == 0 then return nil end
 	return tree:node(value)
 end
----@return boolean
-function Scope:isLoop()
-	return bit.band(scopeTree(self).scopes[self.id].flags, SCOPE_FLAG.LOOP) ~= 0
-end
 ---@return integer
 function Scope:index() return self.id end
 
 --- The tree-level iterators are made once, so a loop allocates nothing for itself.
----@type function[]
+---@type lye.parser.TreeStep[]
 local kindSteps = {}
 for kind = 1, KIND_COUNT do
 	---@param tree lye.Tree
@@ -2669,6 +3344,10 @@ end
 local function statementStep(tree, index)
 	local following = index + 1
 	if following > tree.statementTotal then return nil end
+	if CHECK_TREES and following > tree.statementCapacity then
+		error(string.format("statement iteration index %d outgrew its array (capacity %d, total %d)",
+			following, tree.statementCapacity, tree.statementTotal), 2)
+	end
 	return following, tree.statements[following]
 end
 
@@ -2692,7 +3371,7 @@ end
 
 ---@param kind integer
 ---@return lye.parser.TreeStep, lye.Tree, integer
-function Tree:eachOfKind(kind) return kindSteps[kind], self, 0 end
+function Tree:eachOfKind(kind) return assert(kindSteps[kind]), self, 0 end
 ---@return lye.parser.TreeStep, lye.Tree, integer
 function Tree:eachStatement() return statementStep, self, 0 end
 ---@return lye.parser.TreeDeclarationStep, lye.Tree, integer
@@ -2719,6 +3398,7 @@ end
 local ast = {
 	KIND = KIND,
 	KIND_COUNT = KIND_COUNT,
+	setTreeChecking = setTreeChecking,
 	KIND_NAMES = KIND_NAMES,
 	FLAG = FLAG,
 	DECL_FLAG = DECL_FLAG,

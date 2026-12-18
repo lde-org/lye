@@ -2,7 +2,7 @@
 	What an earlier run already worked out, kept between runs.
 
 	An entry is stored under a key its caller chooses — a hash of the text it is about and of what
-	it was read against — and holds a plain Lua table, written and read by `lye-doc.serial`. Every
+	it was read against — and holds a plain Lua table, written and read by `string.buffer`. Every
 	entry carries the version of the code that wrote it: the sources of the packages that do the
 	analysing, hashed, so a run of other code never reads this code's answers as its own.
 
@@ -20,7 +20,7 @@
 
 local fs = require("fs")
 local rapidhash = require("rapidhash")
-local serial = require("lye-doc.serial")
+local buffer = require("string.buffer")
 local ffi = require("ffi")
 
 local cache = {}
@@ -33,6 +33,10 @@ do
 	local ok, value = pcall(function() return ffi.C.getpid() end)
 	if ok then PID = tonumber(value) or 0 end
 end
+--- Two Lua states in one process share `PID` and start `math.random` from the same seed, so
+--- the write counter and a per-state address token are what keep their temporary names apart.
+local NONCE = tostring({}):match("0x%x+") or tostring(math.random(1, 1000000000))
+local writeSeq = 0
 
 local version = nil ---@type string?
 --- The version this run writes under, when a caller said what it is. A run that keeps nothing —
@@ -45,6 +49,7 @@ local named = nil ---@type string?
 
 --- The version an entry was written by: every source file of the packages whose code decides what
 --- an analysis finds, hashed together, with the definitions they are read through.
+---@return string
 local function hashedVersion()
 	if version then return version end
 
@@ -55,23 +60,28 @@ local function hashedVersion()
 		if type(text) == "string" then parts[#parts + 1] = rapidhash.hex(text) end
 	end
 
-	-- One function from each package, and the directory it was loaded from: every `.lua` beside it
-	-- is part of the code under test. A package that cannot be located — a bundled build — is
-	-- versioned by the executable that carries it, below.
+	-- One module from each package: every `.lua` beside it is part of the code under test. The
+	-- module is located through `package.path` rather than loaded, so computing the version does
+	-- not compile the checker on a run whose cache already answers. A package that cannot be
+	-- located — a bundled build — is versioned by the executable that carries it, below.
 	local sources = {
-		require("lye-analyzer").analyze,
-		require("lye-doc").parse,
-		require("lye-parser").parse,
-		require("lye-lexer").tokenize,
-		require("lye-cdef").parse,
-		require("lye-plugin").types,
-		cache.load,
+		"lye-engine",
+		"lye-check",
+		"lye-signature",
+		"lye-types",
+		"lye-skeleton",
+		"lye-lower",
+		"lye-resolve",
+		"lye-doc",
+		"lye-parser",
+		"lye-lexer",
+		"lye-cdef",
+		"lye-plugin",
 	}
 	local located = 0
-	for _, fn in ipairs(sources) do
-		local source = fn and debug.getinfo(fn, "S").source
-		local at = source and source:sub(1, 1) == "@" and source:sub(2) or nil
-		local dir = at and at:match("^(.*)/[^/]+$")
+	for _, name in ipairs(sources) do
+		local found = package.searchpath and package.searchpath(name, package.path)
+		local dir = found and found:match("^(.*)/[^/]+$")
 		if dir and fs.isdir(dir) then
 			located += 1
 			for path in fs.scan(dir, "**/*.lua", { absolute = true, followSymlinks = false, ignore = function() return false end }) do
@@ -109,6 +119,7 @@ function cache.enabled()
 end
 
 ---@param value boolean
+---@return nil
 function cache.setEnabled(value)
 	enabled = value
 end
@@ -116,6 +127,7 @@ end
 --- Where this run keeps what it worked out. A caller that names a directory — the command line,
 --- or a build that has its own idea — writes there instead of beside the project.
 ---@param dir string
+---@return nil
 function cache.setRoot(dir)
 	rootDir = nil
 	named = dir
@@ -124,12 +136,14 @@ end
 --- Whether a directory has already been named, by a caller or by `LYE_CACHE_DIR`. The language
 --- server asks before it points the cache at the workspace it was handed: a run that named one has
 --- said where it wants everything, and the server is not the one to overrule it.
+---@return boolean
 function cache.named()
 	return named ~= nil or (os.getenv("LYE_CACHE_DIR") or "") ~= ""
 end
 
 --- The directory everything this run keeps goes under: what a caller named, else `LYE_CACHE_DIR`,
 --- else `.lye` in the working directory — the project a check was called in.
+---@return string
 function cache.root()
 	if named then return named end
 	local set = os.getenv("LYE_CACHE_DIR")
@@ -142,11 +156,13 @@ end
 --- own — names one rather than paying to hash the code that decides the general answer.
 ---@return string
 function cache.codeVersion()
-	return runVersion or hashedVersion()
+	if runVersion then return runVersion end
+	return hashedVersion()
 end
 
 --- Name the version this run writes under, or nil to hash it again when it is next asked for.
 ---@param value string?
+---@return nil
 function cache.setVersion(value)
 	runVersion = value
 	rootDir = nil
@@ -176,14 +192,11 @@ end
 local CHECKED = "LYEC"
 local HASH_BYTES = 16
 
---- The entry written under `key`, or nil when there is none (or it cannot be read). `known` is the
---- caller's own tables for the names an entry was written with: a type the analysis reaches by
---- identity has to come back as the very table it was.
+--- The entry written under `key`, or nil when there is none (or it cannot be read).
 ---@param key string
----@param known { tables: table<string, unknown> }?
 ---@return table<unknown, unknown>? value
 ---@return boolean present whether an entry file was found at all, so a miss can say why
-function cache.load(key, known)
+function cache.load(key)
 	if not cache.enabled() then return nil, false end
 	local path = pathOf(key)
 	if not path then return nil, false end
@@ -191,8 +204,8 @@ function cache.load(key, known)
 	if type(text) ~= "string" then return nil, false end
 	local body = cache.verified(text)
 	if not body then return nil, true end
-	local value = serial.read(body, known)
-	if type(value) ~= "table" then return nil, true end
+	local ok, value = pcall(buffer.decode, body)
+	if not ok or type(value) ~= "table" then return nil, true end
 	return value, true
 end
 
@@ -215,7 +228,8 @@ end
 ---@return boolean
 function cache.writeWhole(path, text)
 	if fs.read(path) == text then return true end
-	local temporary = string.format("%s.tmp.%d-%d", path, PID, math.floor(math.random(1, 1e9)))
+	writeSeq = writeSeq + 1
+	local temporary = string.format("%s.tmp.%d-%d-%s", path, PID, writeSeq, NONCE)
 	if not fs.write(temporary, text) then return false end
 	if fs.move(temporary, path) then return true end
 	os.remove(temporary)
@@ -226,54 +240,25 @@ end
 --- without one.
 ---@param key string
 ---@param value table<unknown, unknown>
----@param known { names: table<unknown, string>, tables: table<string, unknown> }? the caller's own tables, written by name
-function cache.save(key, value, known)
+---@return boolean
+function cache.save(key, value)
 	if not cache.enabled() then return false end
 	local path = pathOf(key)
 	if not path then return false end
-	local text = serial.write(value, known)
-	if not text then return false end
+	local ok, text = pcall(buffer.encode, value)
+	if not ok or type(text) ~= "string" then return false end
 	return cache.writeWhole(path, CHECKED .. rapidhash.hex(text) .. text)
 end
 
 --- A key from the parts that make an entry what it is: the text it is about, and what it was read
 --- against. Two runs that agree on every part read the same entry.
 ---@param ... string
+---@return string
 function cache.key(...)
 	local count = select("#", ...)
 	if count == 0 then return rapidhash.hex("") end
 	if count == 1 then return rapidhash.hex((...)) end
 	return rapidhash.hex(table.concat({ ... }, "\0"))
-end
-
--- The name this format is written under. It is in every pre-pass key, so a change to what an
--- entry holds is a miss rather than another run's entry read as this one's — the code version
--- says the same thing for the code that decides the entry, and this says it for the shape.
-local PREPASS = "prepass1"
-
---- The key one file's pre-pass is kept under: the text it is about, the plugins that read it, and
---- the code that worked it out. Every input the pre-pass has is in the key, so a change to any of
---- them is a miss and nothing needs a separate invalidation pass.
----@param source string
----@param digest string the digest of the plugins that read the file
-function cache.preparedKey(source, digest)
-	return cache.key("prepass", PREPASS, rapidhash.hex(source), digest, cache.codeVersion())
-end
-
---- The pre-pass a previous run kept for a file of this text, when there is one. The entry is the
---- caller's to check against the text it read; this only says what was written under the key.
----@param source string
----@param digest string
-function cache.loadPrepared(source, digest)
-	return cache.load(cache.preparedKey(source, digest))
-end
-
---- Keep what the pre-pass worked out about a file, under the key its inputs make.
----@param source string
----@param digest string
----@param value table<unknown, unknown>
-function cache.savePrepared(source, digest, value)
-	return cache.save(cache.preparedKey(source, digest), value)
 end
 
 -- The bytes a workspace's cache may hold, across every version directory and every kind of entry
@@ -389,7 +374,7 @@ local hasSweptAtStartup = false
 --- again, so their whole directory goes. That is what keeps a cache from growing once per build.
 --- The budget is over the whole root and every kind of entry in it, so one workspace cannot hold
 --- more than its budget whatever wrote what.
----@param maxBytes integer?
+---@param maxBytes integer|false?
 ---@return { entries: integer, bytes: integer, removed: integer, versions: integer }?
 function cache.sweep(maxBytes)
 	if not cache.enabled() then return nil end
@@ -397,6 +382,7 @@ function cache.sweep(maxBytes)
 	local budget = maxBytes or cache.budget()
 	if not budget then return nil end
 	local current = cache.codeVersion()
+	---@type { path: string, size: integer, mtime: number, version: string }[]
 	local found = {}
 	local bytes, oldRemoved, versions = 0, 0, 0
 	for _, dir in ipairs(versionDirectories()) do
@@ -429,13 +415,16 @@ function cache.sweep(maxBytes)
 	for _, entry in ipairs(found) do bytes = bytes + entry.size + BLOCK_BYTES end
 	local before, evicted = #found, 0
 	if bytes > budget then
+		---@param left { path: string, mtime: number, size: number }
+		---@param right { path: string, mtime: number, size: number }
 		table.sort(found, function(left, right)
 			if left.mtime ~= right.mtime then return left.mtime < right.mtime end
 			return left.path < right.path
 		end)
 		for _, entry in ipairs(found) do
 			if bytes <= budget then break end
-			if fs.delete(entry.path) then
+			local removed = fs.delete(entry.path) --[[@as boolean?]]
+			if removed then
 				bytes -= entry.size + BLOCK_BYTES
 				evicted += 1
 			end

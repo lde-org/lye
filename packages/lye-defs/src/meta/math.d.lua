@@ -6,6 +6,7 @@
 ---@field huge       number
 ---The value of *π*.
 ---@field pi         number
+---@type mathlib
 math = {}
 
 ---Returns the absolute value of `x`.
@@ -100,7 +101,7 @@ function math.rad(x: number): number end
 ---@overload fun():number
 ---@overload fun(m: integer):integer
 ---@nodiscard
-function math.random(m: integer, n: integer): integer end
+function math.random(m?: integer, n?: integer): integer end
 
 ---Sets `x` as the "seed" for the pseudo-random generator.
 function math.randomseed(x?: integer) end

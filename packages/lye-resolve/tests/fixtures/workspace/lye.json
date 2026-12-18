@@ -1,0 +1,5 @@
+{
+	"requirePaths": ["./lib/?.lua", "./lib/?/init.lua", "../shared/?.lua"],
+	"libraryRoots": ["../shared"],
+	"strict": true
+}

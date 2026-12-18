@@ -17,7 +17,8 @@ local document_symbols = {}
 ---@return lye.lsp.DocumentSymbol[]?
 function document_symbols.compute(env)
 	local names = env.names
-	if not names or not env.text then return nil end
+	local text = env.text
+	if not names or not text then return nil end
 	local result = names.parser
 	---@param declaration lye.Declaration
 	---@return lye.lsp.DocumentSymbol
@@ -26,8 +27,8 @@ function document_symbols.compute(env)
 		if env.toRange then
 			range = env.toRange(declaration:start(), declaration:stop())
 		else
-			local index = env.index or require("lye-framework.position").buildLineIndex(env.text)
-			range = positions.plainRange(env.text, index, declaration:start(),
+			local index = env.index or require("lye-framework.position").buildLineIndex(text)
+			range = positions.plainRange(text, index, declaration:start(),
 				declaration:stop(), env.encoding)
 		end
 		return {
@@ -72,6 +73,7 @@ end
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.DocumentSymbol[]?
 function document_symbols.onDocumentSymbol(server, params)
 	local uri = params.textDocument?.uri
 	if not uri then return nil end
@@ -82,7 +84,7 @@ function document_symbols.onDocumentSymbol(server, params)
 	---@type table<string, lye.Tree>?
 	local analyses = server.analysis
 	---@type lye.Tree?
-	local result = (analyses and analyses[uri]) or views.analyze(server, uri)
+	local result = (analyses and analyses[uri]) or views.ensureForFeature(server, uri)
 	if not result then return nil end
 
 	local view = packages.view(server, uri)

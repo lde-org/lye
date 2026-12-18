@@ -1,0 +1,19 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-lower",
+	"version": "0.1.0",
+	"description": "Function binder and lowering into a flat control-flow IR for lye",
+	"dependencies": {
+		"lye-parser": {
+			"path": "../lye-parser"
+		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		}
+	},
+	"devDependencies": {
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		}
+	}
+}

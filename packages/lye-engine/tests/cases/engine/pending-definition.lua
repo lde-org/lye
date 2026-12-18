@@ -1,0 +1,7 @@
+--# defer
+--# query-first
+--- file: src/use.lua
+---@field t dep.Type --? class dep.Type: src/element.lua:11:18
+--- disk: src/element.lua
+---@class dep.Type
+---@field value number

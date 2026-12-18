@@ -2,9 +2,17 @@
 	The semantic token legend and the type-word walk both the walk and the comment carver use.
 ]]
 
-local types = require("lye-doc.type")
+local TYPE_KIND = require("lye-types.kind").KIND
 
-local TYPE_KIND = types.KIND
+---@class lye.lsp.TokenLegend
+---@field TOKEN_LEGEND { tokenTypes: string[], tokenModifiers: string[] }
+---@field KIND_NAME table<integer, string>
+---@field TOKEN_TYPE table<string, integer>
+---@field TOKEN_MODIFIER table<string, integer>
+---@field TYPE_KEYWORD table<string, boolean>
+---@field DOC_TAG string
+---@field DOC_TAG_NAME string
+---@field typeWords fun(text: string, from: integer, stop: integer, visit: fun(start: integer, stop: integer, target: string))
 
 local TOKEN_LEGEND = {
 	tokenTypes = {
@@ -72,8 +80,10 @@ local function typeWords(text, from, stop, visit)
 	end
 end
 
-return {
+---@type lye.lsp.TokenLegend
+local legend = {
 	TOKEN_LEGEND = TOKEN_LEGEND, KIND_NAME = KIND_NAME, TOKEN_TYPE = TOKEN_TYPE,
 	TOKEN_MODIFIER = TOKEN_MODIFIER, TYPE_KEYWORD = TYPE_KEYWORD,
 	DOC_TAG = DOC_TAG, DOC_TAG_NAME = DOC_TAG_NAME, typeWords = typeWords,
 }
+return legend

@@ -4,8 +4,8 @@
 
 local json = require("lye-json")
 local AST_KIND = require("lye-parser.ast").KIND
-local analyzer = require("lye-analyzer")
-local syntax = require("lye-lsp.language.names")
+local analyzer = require("lye-engine")
+local syntax = require("lye-lsp.language.semantic_map")
 local positions = require("lye-lsp.language.positions")
 
 
@@ -13,6 +13,7 @@ local call_hierarchy = {}
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.HierarchyItem[]?
 function call_hierarchy.onCallHierarchyPrepare(server, params)
 	local uri, text, index, names, offset = positions.resolvePosition(server, params)
 	local result = names and names.parser
@@ -84,14 +85,15 @@ function call_hierarchy.onCallHierarchyIncoming(server, params)
 	local result = analyses and uri and analyses[uri]
 	if not uri or not document or not names or not result then return json.array() end
 
-	---@type lye.analyzer.Variable?
+	---@type lye.engine.Variable?
 	local variable
 	if data and data.name then variable = analyzer.lookupAt(names, data.name, data.offset or 1) end
 	if not variable then return json.array() end
 
 	local text, index = document.text, document.lineIndex
-	local calls, byCaller = json.array(), {}
-	---@cast calls lye.lsp.CallHierarchyIncoming[]
+	---@type lye.lsp.CallHierarchyIncoming[]
+	local calls = json.array()
+	local byCaller = {}
 	for _, at in ipairs(variable.references) do
 		local caller = enclosingFunction(result, at)
 		if caller then
@@ -138,8 +140,9 @@ function call_hierarchy.onCallHierarchyOutgoing(server, params)
 	local text, index = document.text, document.lineIndex
 	local body = assert(owner:valueIndex())
 	local bodyStart, bodyStop = result:start(body), result:stop(body)
-	local out, byCallee = json.array(), {}
-	---@cast out lye.lsp.CallHierarchyOutgoing[]
+	---@type lye.lsp.CallHierarchyOutgoing[]
+	local out = json.array()
+	local byCallee = {}
 	for node = 1, result:nodeCount() do
 		local inside = result:kind(node) == AST_KIND.call
 			and result:start(node) >= bodyStart and result:stop(node) <= bodyStop + 1
@@ -195,7 +198,7 @@ function call_hierarchy.compute(env)
 	end
 	---@param offset integer
 	---@return lye.Declaration?
-	local function enclosingFunction(offset)
+	local function enclosingIn(offset)
 		---@type lye.Declaration?
 		local owner
 		for at = 1, tree:declarationCount() do
@@ -215,7 +218,7 @@ function call_hierarchy.compute(env)
 		if tree:kind(node) == AST_KIND.call then
 			local name = tree:field(node) or tree:callee(node)
 			local callee = name and analyzer.lookupAt(names, name, tree:start(node)) or nil
-			local caller = callee and enclosingFunction(tree:start(node)) or nil
+			local caller = callee and enclosingIn(tree:start(node)) or nil
 			if callee and caller then
 				local target = callee.declaration
 				local key = caller:start() .. "\0" .. target:start()

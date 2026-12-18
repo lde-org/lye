@@ -1,0 +1,16 @@
+require("lye-lexer.testing.setup")
+local test = require("lde-test")
+local preludeBytes = require("lye-prelude")
+require("lye-signature")
+local sigWorkspace = require("lye-signature.workspace")
+local types = require("lye-types")
+local resolve = require("lye-resolve")
+local ws = sigWorkspace.new(resolve.config("/tmp"), preludeBytes, nil)
+ws.private = true
+test.it("resolves an alias written after the function that uses it", function()
+	local readmode = ws.prelude.decls["readmode"]
+	test.truthy(readmode, "the alias is in the snapshot")
+	test.truthy(types.global:aliasBody(readmode) ~= 0, "the alias resolves to its body")
+	test.truthy(types.global:isAssignable(types.global:stringLiteral("a"), readmode), "a format the alias names fits")
+	test.falsy(types.global:isAssignable(types.global:stringLiteral("q"), readmode), "a format it does not name is refused")
+end)

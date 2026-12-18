@@ -1,0 +1,28 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-resolve",
+	"version": "0.1.0",
+	"description": "Module name to file resolution for lye workspaces and lde packages",
+	"dependencies": {
+		"fs": {
+			"version": "^0.3.0"
+		},
+		"lye-json": {
+			"path": "../lye-json"
+		},
+		"lye-defs": {
+			"path": "../lye-defs"
+		}
+	},
+	"devDependencies": {
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
+		"lye-parser": {
+			"path": "../lye-parser"
+		}
+	}
+}

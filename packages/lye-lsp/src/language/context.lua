@@ -14,9 +14,10 @@
 ]]
 
 local ffi = require("ffi")
-local timing = require("lye-lsp.timing")
+local timing = require("lye-lsp.trace")
 local cache = require("lye-lsp.cache")
 local stdio = require("lye-rpc.stdio")
+local engineState = require("lye-lsp.language.state")
 
 -- glibc keeps the pages a large array came from after the array is freed: the arena's arrays are
 -- tens of megabytes and a collection gives most of them back, but a process that never says so
@@ -37,6 +38,11 @@ local GC_FULL_BYTES = 8 * 1024 * 1024
 -- burst has had time to settle. The collector's own pause runs in between, and a close collects
 -- whatever the clock says. `timing.now()` counts milliseconds.
 local GC_FULL_MILLISECONDS = 1000
+-- A single analysis can allocate hundreds of megabytes before its answer is sent. The
+-- once-a-second guard exists to keep keystrokes from paying a full walk each, not to let an
+-- uncollected heap grow past a memory budget: once this much has accumulated since the last
+-- collection, collect fully regardless of how recently the previous full walk ran.
+local GC_FULL_URGENT_BYTES = 64 * 1024 * 1024
 -- One step is a bounded slice of the collector's work, not a full walk: enough to keep a typing
 -- session from piling garbage up, small enough not to be the pause the user feels.
 local GC_STEP_UNITS = 100
@@ -60,7 +66,6 @@ local TRACE_CLOSE_BYTES = 8 * 1024 * 1024
 ---@field lastTexts table<string, string>
 ---@field lastIndexes table<string, lye.framework.LineIndex>
 ---@field lastMessageAt number?
----@field stores table<string, lye.store.Files>? the frozen store of each root
 ---@field pendingDiagnostics table<string, boolean>? documents whose answer is due
 ---@field checkpoint fun(self: lye.Host, force: boolean?): boolean, boolean
 
@@ -71,17 +76,8 @@ local TRACE_CLOSE_BYTES = 8 * 1024 * 1024
 ---@field server lye.framework.Server
 ---@field analysis table<string, lye.Tree>
 ---@field analysisDiagnostics table<lye.Tree, lye.parser.Problem[]> the combined syntax and type problems of each analysis, beside its tree
----@field names table<string, lye.analyzer.Result>
+---@field names table<string, lye.engine.Result>
 ---@field packageRoots table<string, string|boolean>? which package each path belongs to, by `find`
----@field packageNames table<string, table<string, boolean|lye.Type>>? what each package's `target/` declares
----@field packageDigests table<string, string>? the digest of each package's links, keyed by root
----@field typeLocations table<string, { location: lye.DefinitionLocation, lines: string }>? where each class or alias is written
----@field annotationsDigest string? the digest of every annotation the workspace scan read
----@field declarations lye.Declarations the workspace/package declarations and their view
----@field modules lye.Modules what each required file gives, and the digest of the open documents
----@field prelude lye.analyzer.Prelude the definitions, prepared once for every analysis
----@field declaredBy table<string, table<string, boolean|lye.Type>> what each document declares, kept after its analysis is dropped
----@field known table<string, boolean|lye.Type>? what every file in the workspace declares, resolved
 ---@field order string[] the documents whose analyses are held, least recently used first
 ---@field cache lye.AnalysisCache the analyses, parses, predecessors and annotations this session holds
 ---@field epoch integer how many changes this session has seen, which a held result is recorded against
@@ -90,14 +86,18 @@ local TRACE_CLOSE_BYTES = 8 * 1024 * 1024
 ---@field lastFull integer? the epoch of the last full workspace scan
 ---@field views table<string, lye.View>? what lye reads of each open document, and the way back
 ---@field dirty table<string, boolean> documents whose analysis is stale
+---@field deferOpenLayout boolean? the open being handled arrived ahead of a request, which is answered first
+---@field deferredOpens string[]? opens whose layout waited for a request, oldest first, laid out when the thread is idle
 ---@field lastHeap number? the heap size at the last collection checkpoint
 ---@field dirtyAt table<string, number>? when each dirty document last changed, so the newest is analysed first
 ---@field dirtyEpoch table<string, integer>? which change count last marked each dirty document, breaking a tie on the clock
 ---@field tokens_ table<string, lye.lsp.TokenCache>? the token answer for a document that has not changed since it was worked out
 ---@field fastTokens_ table<string, lye.lsp.TokenCache>? a lexical answer for a text whose type pass is still pending
+---@field syntaxTokens_ table<string, lye.lsp.TokenCache>? the parse-only answer of a text whose bodies are still owed
+---@field tokensOwed_ table<string, boolean>? documents whose syntax answer a client holds, so a refinement is due
+---@field tokenRefresh boolean? whether the client declared semantic-token refreshes, so a syntax answer can be refined
 ---@field lastTexts table<string, string> the text each document held at the last change
 ---@field lastIndexes table<string, lye.framework.LineIndex> the line index of that text
----@field annotationFingerprints table<string, string>? what each document's annotations hash to
 ---@field pendingChanges table<string, lye.framework.Change[]>? the edits since the last answer
 ---@field pendingChangeTexts table<string, string>? the text those edits were written in
 ---@field lastMessageAt number? when the last message arrived, for the pause that ends a burst
@@ -105,15 +105,28 @@ local TRACE_CLOSE_BYTES = 8 * 1024 * 1024
 ---@field workspace lye.lsp.WorkspaceSymbol[]? the symbols of the workspace, listed once
 ---@field workspaceIndex lye.Workspace the lexical index of every file, for references and rename
 ---@field settings table<string, table<string, string>>? the `.editorconfig` per directory
----@field checkpoint fun(self: lye.Server, force: boolean?): boolean, boolean
----@field boundMemory fun(self: lye.Server, force: boolean?): lye.type.ArenaStats?
+---@field checkpoint fun(self: lye.Server, force: boolean?, quiet: boolean?): boolean, boolean
+---@field boundMemory fun(self: lye.Server, force: boolean?): boolean?
 ---@field useWorkspaceCache fun(self: lye.Server)
 ---@field packageRoot fun(self: lye.Server, uri: string?): string?
 ---@field definitionIndex fun(self: lye.Server): lye.Definitions
 ---@field textOf fun(self: lye.Server, uri: string): string?
----@field requirePaths fun(self: lye.Server, uri: string?): string[]
 ---@field plugins fun(self: lye.Server, uri: string?): lye.plugin.Spec[]
 ---@field isDefinition fun(self: lye.Server, uri: string): boolean
+---@field clientCapabilities lye.framework.ClientCapabilities?
+---@field connection lye.rpc.Connection?
+---@field deferredChecks table<string, boolean>?
+---@field deferredEpoch table<string, integer>?
+---@field documents lye.framework.DocumentStore?
+---@field encoding string?
+---@field handlers table<string, fun(self: lye.framework.Server, params: unknown, id: unknown): unknown>?
+---@field rootPath string?
+---@field rootPaths string[]?
+---@field sweep lye.lsp.Sweep?
+---@field tokenIncremental_ boolean?
+---@field openChecks table<string, boolean>?
+---@field checkedPublished table<string, { version: integer?, key: string }>?
+---@field prelude lye.doc.Namespace?
 
 --- The module a language session is built from.
 ---@class lye.LanguageModule
@@ -158,7 +171,7 @@ function Lye.newHost(server)
 		lastTexts = {}, lastIndexes = {}, lastHeap = timing.heap(),
 	}, Host)
 	-- The engine thread reads the workspace roots and the cache location from this state.
-	require("lye-lsp.engine").configure(host)
+	engineState.configure(host)
 	return host
 end
 
@@ -166,14 +179,10 @@ end
 ---@param server lye.framework.Server
 ---@return lye.Server
 function Lye.newServer(server)
-	local Declarations = require("lye-lsp.declarations")
-	local Modules = require("lye-lsp.modules")
 	local AnalysisCache = require("lye-lsp.analysis_cache")
 	local Workspace = require("lye-lsp.workspace")
-	local preludeModule = require("lye-lsp.language.prelude")
-
 	local lye = setmetatable({
-		server = server, declaredBy = {}, dirty = {}, epoch = 0, prelude = preludeModule.PRELUDE,
+		server = server, dirty = {}, epoch = 0,
 		lastTexts = {}, lastIndexes = {}, tokens_ = {}, fastTokens_ = {},
 		lastHeap = timing.heap(),
 		-- The combined problems of each analysis are keyed weakly by its tree: a tree nothing
@@ -183,8 +192,6 @@ function Lye.newServer(server)
 	-- The cache owns `analysis`, `names` and `order`; it publishes the same tables on `lye`,
 	-- because the declaration and module facades read them and must see what it clears.
 	lye.cache = AnalysisCache.new(lye)
-	lye.declarations = Declarations.new(lye)
-	lye.modules = Modules.new(lye)
 	lye.workspaceIndex = Workspace.new(lye)
 	return lye
 end
@@ -220,57 +227,47 @@ function Host:checkpoint(force)
 end
 
 --- What keeps the full state's memory bounded, run between messages whether or not the editor is
---- quiet. An editor whose files are being rewritten sends a change, its pulls and the watcher's
---- events without a pause, and a bound that waited for quiet never ran: the arena grew until the
---- process was killed. Both steps are amortized, so a session that is not growing pays one
---- comparison.
+--- quiet. A document the cache evicted is unreachable from Lua but not from the traces that read
+--- it: once the heap is large enough, the traces are flushed so a collection can reclaim it.
 ---@param self lye.Server
----@param force boolean? a close: flush and walk whatever the growth
----@return lye.type.ArenaStats? reclaimed what the arena gave back, when it collected
+---@param force boolean? a close: flush and return pages whatever the growth
+---@return boolean? whether traces were flushed
 function Server:boundMemory(force)
-	local typeArena = require("lye-doc.arena")
-	local arena = typeArena.global()
-	-- One comparison when the arena has not grown enough to be worth a walk: the steady case.
-	if not force and not arena:collectDue() then return nil end
-	-- A document the cache evicted is unreachable from Lua but not from the traces that read it,
-	-- and rows a trace keeps alive are rows the arena cannot reclaim, so the flush comes first.
 	local heapBytes = timing.heap() * 1024
 	if self.cache.traceGarbage
 	and (heapBytes >= TRACE_HEAP_BYTES or (force and heapBytes >= TRACE_CLOSE_BYTES)) then
+		local started = timing.now()
 		jit.flush()
 		self.lastFull = timing.now()
 		self.cache.traceGarbage = false
+		self.lastHeap = timing.heap()
+		timing.detail("trace-flush", started)
+		trimFree()
+		return true
 	end
-	-- Rows the last analyses left behind are unreachable now that their results were dropped. The
-	-- walk runs a full collection of its own, and only once the arena has allocated half again its
-	-- live set, which keeps its cost proportional to what was allocated; a close walks it at once,
-	-- since the arrays are then sized for what survives rather than for the session's peak.
-	local started = timing.now()
-	local reclaimed = arena:collect()
-	self.lastHeap = timing.heap()
-	timing.detail("arena", started, "freed=%d live=%d slab=%d field=%d maps=%d",
-		reclaimed.free, reclaimed.live, reclaimed.slab, reclaimed.fieldSlab, reclaimed.maps)
-	trimFree()
-	return reclaimed
+	if force then trimFree() end
+	return nil
 end
 
 --- The memory bound, then a bounded collection of the Lua heap when the editor is quiet.
 ---@param self lye.Server
 ---@param force boolean? collect fully whatever the growth
+---@param quiet boolean? the caller knows no message is waiting (the engine's idle thread)
 ---@return boolean collected
 ---@return boolean full
-function Server:checkpoint(force)
+function Server:checkpoint(force, quiet)
 	local started = timing.now()
 	local reclaimed = self:boundMemory(force)
 	-- The editor may already be sending the next key. A heap collection started now is a pause
 	-- the handler for that key waits through, and the Lua collector's own pace covers it until
 	-- the next quiet moment; the bound above has already run.
-	if not force and stdio.readable() then return reclaimed ~= nil, reclaimed ~= nil end
+	if not force and not quiet and stdio.readable() then return reclaimed ~= nil, reclaimed ~= nil end
 	local grown = (timing.heap() - (self.lastHeap or 0)) * 1024
 	local collect, full = Lye.gcDecision(grown, force)
 	if full and not force then
 		local now = timing.now()
-		if self.lastFull ~= nil and now - self.lastFull < GC_FULL_MILLISECONDS then
+		if self.lastFull ~= nil and now - self.lastFull < GC_FULL_MILLISECONDS
+		and grown < GC_FULL_URGENT_BYTES then
 			-- Downgrade to a bounded step: the pause a full walk costs belongs between bursts.
 			full = false
 		end
@@ -317,13 +314,6 @@ function Server:textOf(uri)
 end
 
 ---@param self lye.Server
----@param uri string?
----@return string[]
-function Server:requirePaths(uri)
-	local packages = require("lye-lsp.language.packages")
-	return packages.requirePaths(self, uri)
-end
-
 ---@param self lye.Server
 ---@param uri string?
 function Server:plugins(uri)

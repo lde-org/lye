@@ -15,6 +15,9 @@
 		}
 	},
 	"devDependencies": {
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
 		"lye-parser": {
 			"path": "../lye-parser"
 		},

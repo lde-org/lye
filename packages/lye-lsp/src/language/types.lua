@@ -39,6 +39,11 @@
 
 --- One document's token answer, packed as the protocol carries it, and the spans it described
 --- when it was worked out.
+---@class lye.lsp.TokenSignature
+---@field declHash integer
+---@field learnedHash integer
+---@field functions table<string, { sigHash: number, returnsHash: number }>
+
 ---@class lye.lsp.TokenCache
 ---@field text string
 ---@field resultId string
@@ -47,6 +52,11 @@
 ---@field spans ffi.array<lye.lsp.ffi.span>?
 ---@field spanCount integer? spans in `spans`
 ---@field spanCapacity integer? spans the `spans` array has room for
+---@field kinds table<integer, string>?
+---@field plugins lye.plugin.Span[]?
+---@field functions table<string, { bodyStart: integer?, bodyStop: integer? }>?
+---@field signature lye.lsp.TokenSignature?
+---@field recovered boolean?
 
 --- A symbol the workspace lists: the name a file declares, and where it is written.
 ---@class lye.lsp.WorkspaceSymbol
@@ -94,6 +104,9 @@
 ---@field source string?
 ---@field message string?
 ---@field tags integer[]?
+---@field notes { kind: string, text: string }[]?
+---@field data table<string, unknown>?
+---@field relatedInformation { location: lye.lsp.Location, message: string }[]?
 
 ---@class lye.lsp.TextDocument
 ---@field uri string
@@ -104,6 +117,7 @@
 ---@field uri string?
 ---@field name string?
 ---@field offset integer?
+---@field typeName string?
 
 ---@class lye.lsp.Item
 ---@field data lye.lsp.ItemData?
@@ -143,12 +157,89 @@
 ---@field files { oldUri: string, newUri: string }[]?
 ---@field event { added: { uri: string }[]?, removed: { uri: string }[]? }?
 ---@field previousResultId string?
+---@field previousResultIds { uri: string?, value: string? }[]?
 ---@field command string?
 ---@field arguments unknown[]?
----@field changes { uri: string?, path: string? }[]?
+---@field changes { uri: string?, path: string?, type: integer? }[]?
+---@field contentChanges lye.framework.Change[]?
 
 --- What a document change carries. The protocol sends the document, and the field is stated as
 --- present here: a table whose every field is optional makes a later argument mis-bind.
+--- The engine worker's configuration, copied across the state boundary.
+---@class lye.lsp.EngineConfig
+---@field rootPath string?
+---@field rootPaths string[]
+---@field encoding string
+---@field cacheRoot string?
+---@field cacheEnabled boolean
+---@field tokenRefresh boolean?
+---@field capabilities lye.framework.ClientCapabilities?
+
+--- The protocol's method names the server registers and routes.
+---@class lye.lsp.Methods
+---@field initialize string
+---@field initialized string
+---@field shutdown string
+---@field exit string
+---@field cancelRequest string
+---@field didOpen string
+---@field didChange string
+---@field didClose string
+---@field didSave string?
+---@field publishDiagnostics string
+---@field diagnostic string
+---@field progress string
+---@field workDoneProgressCreate string
+---@field showMessage string
+---@field logMessage string
+---@field registerCapability string
+---@field workspaceDidChangeWatchedFiles string
+---@field workspaceDidChangeConfiguration string
+---@field workspaceDidChangeWorkspaceFolders string
+---@field workspaceDiagnosticRefresh string
+---@field semanticTokensRefresh string
+---@field hover string
+---@field definition string
+---@field declaration string
+---@field typeDefinition string
+---@field implementation string
+---@field references string
+---@field rename string
+---@field prepareRename string
+---@field documentHighlight string
+---@field documentSymbol string
+---@field workspaceSymbol string
+---@field semanticTokens string
+---@field semanticTokensDelta string
+---@field semanticTokensRange string
+---@field completion string
+---@field completionResolve string
+---@field signatureHelp string
+---@field inlayHint string
+---@field inlayHintResolve string
+---@field foldingRange string
+---@field selectionRange string
+---@field codeAction string
+---@field codeActionResolve string
+---@field codeLens string
+---@field documentColor string
+---@field formatting string
+---@field formattingRange string
+---@field workspaceDiagnostic string
+---@field workspaceExecuteCommand string
+---@field workspaceWillRenameFiles string
+---@field typeFormatting string
+---@field callHierarchyPrepare string
+---@field callHierarchyIncoming string
+---@field callHierarchyOutgoing string
+---@field typeHierarchyPrepare string
+---@field typeHierarchySupertypes string
+---@field typeHierarchySubtypes string
+---@field inlineValue string
+---@field documentLink string
+---@field linkedEditingRange string
+---@field moniker string
+
 ---@class lye.lsp.ChangeParams: lye.framework.HandlerParams
 ---@field textDocument lye.lsp.TextDocument
 ---@field contentChanges lye.framework.Change[]? the edits this notification carried

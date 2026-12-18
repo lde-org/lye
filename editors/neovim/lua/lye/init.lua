@@ -17,7 +17,7 @@ local M = {}
 ---@field executable fun(): string?
 ---@field cmd fun(path?: string): string[]
 ---@field extensions fun(root?: string, path?: string): string[]
----@field setup fun(opts?: lye.Config?)
+---@field setup fun(opts?: lye.NeovimConfig?)
 ---@field restart fun()
 
 
@@ -60,7 +60,7 @@ function M.extensions(root, path)
 	return out
 end
 
----@class lye.Config
+---@class lye.NeovimConfig
 ---@field server_path string? path to the executable, looked up as `lye-lsp`/`lye` when absent
 ---@field discover_extensions boolean? read plugin extensions and add their filetypes; default true
 ---@field filetypes string[]? the filetypes the client starts on, filled in from the plugins when
@@ -72,7 +72,7 @@ end
 --- `on_attach`, `capabilities`, and the rest. These merge over `lsp/lye.lua`.
 
 --- Enable lye for Lua buffers, with anything the caller wants changed.
----@param opts lye.Config?
+---@param opts lye.NeovimConfig?
 function M.setup(opts)
 	opts = vim.deepcopy(opts or {})
 	local path = opts.server_path

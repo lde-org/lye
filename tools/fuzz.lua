@@ -19,24 +19,58 @@
 	findings/, and report.md grouping them, with the seed, the oracle and expected against got.
 ]]
 
-local analyzer = require("lye-analyzer")
-local types = require("lye-doc.type")
-local defs = require("lye-defs")
+-- Rule 11: this is an entry point, so it raises the trace limits before loading the pipeline.
+require("lye-lexer.jit")
 
-local PRELUDE = analyzer.prelude(defs)
+local engine = require("lye-engine")
+local lyeTypes = require("lye-types")
+
+local PRELUDE
 local URI = "file:///tmp/lye-fuzz/program.lua"
 
-local TYPE_KIND = types.KIND
-
--- The spelling of each kind, so a finding says the same name a reader of the report expects.
-local VARIANT = {}
-for name, kind in pairs(TYPE_KIND) do
-	if kind ~= TYPE_KIND.invalid then VARIANT[kind] = name end
+local NEW_KIND = {}
+for name, kind in pairs(lyeTypes.KIND) do
+	if kind ~= 0 then NEW_KIND[kind] = name end
 end
 
----@param held lye.Type
+---@class fuzz.Observed
+---@field text string LuaLS type text describing the value the run saw
+---@field variant string kind name used in finding signatures
+---@field externText string? the printed value of an FFI cdata observation
+
+---@param held integer|fuzz.Observed
+---@return string
 local function variantOf(held)
-	return VARIANT[held:kind()]
+	if type(held) == "table" then return held.variant end
+	return assert(NEW_KIND[engine.kindOf(held)])
+end
+
+---@param held integer|fuzz.Observed?
+---@return string
+local function displayOf(held)
+	if held == nil then return "none" end
+	if type(held) == "table" then return held.text end
+	return engine.display(held)
+end
+
+---@param inferred integer
+---@return boolean
+local function isUnknownOrAny(inferred)
+	local kind = engine.kindOf(inferred)
+	return kind == lyeTypes.KIND.unknown or kind == lyeTypes.KIND.any
+end
+
+--- Map a runtime-observed type into the type store the result uses for the soundness check.
+---@param observed fuzz.Observed
+---@param inferred integer
+---@param result lye.engine.Result?
+---@return boolean
+local function runtimeSatisfies(observed, inferred, result)
+	if type(inferred) ~= "number" then return true end
+	if result == nil then return true end
+	local ok, parsed = pcall(engine.typeOfText, result, displayOf(observed))
+	if not ok or not parsed or parsed == 0 then return true end
+	return engine.isAssignable(parsed, inferred)
 end
 
 -- A run may not outlive this, and the analysis that hangs on a small program is a finding itself.
@@ -89,6 +123,8 @@ while index <= #arguments do
 	end
 end
 
+PRELUDE = engine.prelude()
+
 ---@param text string
 local function shellQuote(text)
 	return "'" .. text:gsub("'", "'\\''") .. "'"
@@ -133,7 +169,7 @@ end
 ---@param choices string[]
 ---@return string
 function Random:pick(choices)
-	return choices[self:int(#choices)]
+	return assert(choices[self:int(#choices)])
 end
 
 --[[===========================================================================
@@ -217,40 +253,54 @@ end
 	Observed values as types
 ===========================================================================]]
 
---- A value from the run, as a type the solver could have named. A table becomes the shape it held
---- at that moment: the run calls this before the program moves on, so a later write cannot change
---- what was seen. A cycle is the bare `table`, the one honest thing to say about it.
+---@param text string
+---@return string
+local function quoteType(text)
+	local escaped = text:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r")
+	return '"' .. escaped .. '"'
+end
+
+--- A value from the run, as the type text a solver could have named. A table becomes the shape it
+--- held at that moment: the run calls this before the program moves on, so a later write cannot
+--- change what was seen. A cycle is the bare `table`, the one honest thing to say about it.
 ---@param value unknown
 ---@param depth integer
 ---@param seen table<unknown, boolean>
+---@return fuzz.Observed
 local function snapshot(value, depth, seen)
 	local kind = type(value)
-	if kind == "nil" then return types.NIL_TYPE end
-	if kind == "boolean" then return types.booleanValue(value) end
+	if kind == "nil" then return { text = "nil", variant = "nil" } end
+	if kind == "boolean" then return { text = tostring(value), variant = "boolean" } end
 	if kind == "number" then
 		local held = value --[[@as number]]
 		-- A NaN has no literal type and no value a solver would name, and an infinity is not a
 		-- number a generated program can spell; the base type is the honest answer.
-		if held ~= held or held == math.huge or held == -math.huge then return types.NUMBER end
-		return types.numberValue(held)
+		if held ~= held or held == math.huge or held == -math.huge then
+			return { text = "number", variant = "number" }
+		end
+		return { text = tostring(held), variant = "number" }
 	end
-	if kind == "string" then return types.stringValue(value --[[@as string]]) end
-	if kind == "function" then return types.FUNCTION end
-	if kind == "thread" then return types.base("thread") end
-	if kind == "userdata" then return types.base("userdata") end
-	if kind ~= "table" then return types.base(kind) end
+	if kind == "string" then
+		return { text = quoteType(value --[[@as string]]), variant = "string" }
+	end
+	if kind == "function" then return { text = "function", variant = "function" } end
+	if kind == "thread" then return { text = "thread", variant = "thread" } end
+	if kind == "userdata" then return { text = "userdata", variant = "userdata" } end
+	if kind ~= "table" then
+		return { text = "cdata", variant = "extern", externText = tostring(value) }
+	end
 
 	local held = value --[[@as table<unknown, unknown>]]
-	if depth <= 0 or seen[held] then return types.TABLE end
+	if depth <= 0 or seen[held] then return { text = "table", variant = "table" } end
 	seen[held] = true
 
-	---@type table<string, lye.Type>
+	---@type table<string, fuzz.Observed>
 	local fields = {}
-	---@type table<number, lye.Type>
+	---@type table<number, fuzz.Observed>
 	local numeric = {}
 	---@type number[]
 	local numericKeys = {}
-	---@type lye.Type?
+	---@type fuzz.Observed?
 	local otherValue
 	local isOnlyNumbers = true
 	local count = 0
@@ -275,7 +325,7 @@ local function snapshot(value, depth, seen)
 		end
 	end
 
-	if count == 0 then return types.object({}) end
+	if count == 0 then return { text = "{}", variant = "table" } end
 
 	-- A list is the shape a program builds with `t[#t + 1]` and reads with `ipairs`, and naming it
 	-- as one is what lets the comparison ask about the elements rather than the keys.
@@ -283,33 +333,55 @@ local function snapshot(value, depth, seen)
 		table.sort(numericKeys)
 		local isContiguous = numericKeys[1] == 1 and numericKeys[#numericKeys] == #numericKeys
 		if isContiguous then
-			---@type lye.Type[]
-			local members = {}
+			local parts, seenParts = {}, {}
 			for position = 1, #numericKeys do
-				members[position] = assert(numeric[numericKeys[position]])
+				local text = assert(numeric[numericKeys[position]]).text
+				if not seenParts[text] then
+					seenParts[text] = true
+					parts[#parts + 1] = text
+				end
 			end
-			return types.array(types.union(members))
+			local inner = table.concat(parts, "|")
+			if inner:find("|", 1, true) then inner = "(" .. inner .. ")" end
+			return { text = inner .. "[]", variant = "table" }
 		end
 	end
 
-	---@type lye.Type[]
-	local indexedMembers = {}
-	for _, fieldType in pairs(numeric) do indexedMembers[#indexedMembers + 1] = fieldType end
-	if otherValue then indexedMembers[#indexedMembers + 1] = otherValue end
-	---@type { key: string, type: lye.Type }?
-	local indexed
-	if #indexedMembers > 0 then
+	---@type string[]
+	local parts = {}
+	local names = {}
+	for name in pairs(fields) do names[#names + 1] = name end
+	table.sort(names)
+	for _, name in ipairs(names) do
+		parts[#parts + 1] = name .. ": " .. assert(fields[name]).text
+	end
+	local indexedParts, seenIndexed = {}, {}
+	local anyNumeric = #numericKeys > 0
+	for _, member in pairs(numeric) do
+		local text = member.text
+		if not seenIndexed[text] then
+			seenIndexed[text] = true
+			indexedParts[#indexedParts + 1] = text
+		end
+	end
+	if otherValue and not seenIndexed[otherValue.text] then
+		seenIndexed[otherValue.text] = true
+		indexedParts[#indexedParts + 1] = otherValue.text
+	end
+	if #indexedParts > 0 then
 		local key
 		if next(fields) == nil and otherValue == nil then
 			key = "integer"
-		elseif #numeric == 0 then
+		elseif not anyNumeric then
 			key = "string"
 		else
 			key = "any"
 		end
-		indexed = { key = key, type = types.union(indexedMembers) }
+		local valueText = table.concat(indexedParts, "|")
+		if #indexedParts > 1 then valueText = "(" .. valueText .. ")" end
+		parts[#parts + 1] = "[" .. key .. "]: " .. valueText
 	end
-	return types.object(fields, indexed)
+	return { text = "{ " .. table.concat(parts, ", ") .. " }", variant = "table" }
 end
 
 
@@ -318,7 +390,7 @@ end
 ===========================================================================]]
 
 ---@class fuzz.Run
----@field values table<integer, lye.Type>
+---@field values table<integer, fuzz.Observed>
 ---@field error string?
 ---@field syntaxError boolean
 ---@field timedOut boolean
@@ -331,7 +403,7 @@ local STANDARD_NAMES = {
 ---@param source string
 ---@return fuzz.Run
 local function runProgram(source)
-	---@type table<integer, lye.Type>
+	---@type table<integer, fuzz.Observed>
 	local values = {}
 	---@type table<string, unknown>
 	local environment = {}
@@ -390,7 +462,7 @@ local function errorKind(message)
 end
 
 ---@class fuzz.Analysis
----@field result lye.analyzer.Result?
+---@field result lye.engine.Result?
 ---@field error string?
 ---@field elapsed number
 
@@ -398,21 +470,21 @@ end
 ---@return fuzz.Analysis
 local function analyze(source)
 	local started = os.clock()
-	local ok, result = pcall(analyzer.analyze, source, PRELUDE, nil, nil, nil, nil, nil, nil, nil,
-		nil, { uri = URI })
+	local ok, result
+	ok, result = pcall(engine.analyze, source, { prelude = PRELUDE, uri = URI })
 	local elapsed = os.clock() - started
 	if not ok then
 		return { result = nil, error = tostring(result), elapsed = elapsed }
 	end
-	return { result = result --[[@as lye.analyzer.Result]], elapsed = elapsed }
+	return { result = result --[[@as lye.engine.Result]], elapsed = elapsed }
 end
 
----@param result lye.analyzer.Result
+---@param result lye.engine.Result
 ---@param observation fuzz.Observation
 local function typeOfObservation(result, observation)
-	local variable = analyzer.lookupAt(result, observation.name, observation.offset)
+	local variable = engine.lookupAt(result, observation.name, observation.offset)
 	if not variable then return nil end
-	return analyzer.typeAt(result, variable, observation.offset)
+	return engine.typeAt(result, variable, observation.offset)
 end
 
 --[[===========================================================================
@@ -441,7 +513,19 @@ local bySignature = {}
 local signatureCounts = {}
 ---@type table<string, integer>
 local coverage = {}
----@type table<string, integer>
+---@class fuzz.Statistics
+---@field programs integer
+---@field analyzed integer
+---@field threw integer
+---@field slow integer
+---@field ranClean integer
+---@field runtimeErrors integer
+---@field syntaxFailures integer
+---@field determinismChecked integer
+---@field nonDeterministic integer
+---@field observations integer
+
+---@type fuzz.Statistics
 local statistics = {
 	programs = 0,
 	analyzed = 0,
@@ -1452,6 +1536,235 @@ local function scenarioClosureField(g)
 	g:line(1, "end")
 end
 
+--- A local declared first and given a function later; closures made before the assignment run
+--- only after it. v2 reads the forward-declared name as its placeholder at the call.
+---@param g fuzz.Generator
+local function scenarioForwardDeclared(g)
+	g:line(1, "do")
+	local forward = g:name("forwardFn")
+	local make = g:name("forwardMake")
+	local closure = g:name("forwardClosure")
+	local call = g:name("forwardCall")
+	g:line(2, "local " .. forward)
+	g:line(2, "local function " .. make .. "()")
+	g:line(3, "return function()")
+	g:observe(4, forward, "forward-declared-inside")
+	g:line(4, "return " .. forward .. "()")
+	g:line(3, "end")
+	g:line(2, "end")
+	g:line(2, "local " .. closure .. " = " .. make .. "()")
+	g:line(2, "function " .. forward .. "() return " .. g:numberText(1, 9) .. " end")
+	g:line(2, "local " .. call .. " = " .. closure .. "()")
+	g:observe(2, call, "forward-declared-call")
+	g:observe(2, forward, "forward-declared-function")
+	g:line(1, "end")
+end
+
+--- `local unpack = unpack or table.unpack`, the compatibility idiom.
+---@param g fuzz.Generator
+local function scenarioCompatUnpack(g)
+	g:line(1, "do")
+	local unpack = g:name("unpackCompat")
+	local first = g:name("unpackFirst")
+	local second = g:name("unpackSecond")
+	g:line(2, "local " .. unpack .. " = unpack or table.unpack")
+	g:line(2, "local " .. first .. ", " .. second .. " = " .. unpack .. "({ 1, \"two\" })")
+	g:observe(2, first, "compat-unpack-first")
+	g:observe(2, second, "compat-unpack-second")
+	g:line(1, "end")
+end
+
+--- A penlight-style `class()` with an init hook, inheritance and instance fields.
+---@param g fuzz.Generator
+local function scenarioPenlightClass(g)
+	g:line(1, "do")
+	local class = g:name("penlightClass")
+	local animal = g:name("PenlightAnimal")
+	local dog = g:name("PenlightDog")
+	local dogInstance = g:name("penlightDog")
+	local nameParam = g:name("penlightName")
+	g:line(2, "local function " .. class .. "(base)")
+	g:line(3, "local created = {}")
+	g:line(3, "if base then setmetatable(created, { __index = base }) end")
+	g:line(3, "created.__index = created")
+	g:line(3, "created.new = function(...)")
+	g:line(4, "local instance = setmetatable({}, created)")
+	g:line(4, "if instance.init then instance:init(...) end")
+	g:line(4, "return instance")
+	g:line(3, "end")
+	g:line(3, "return created")
+	g:line(2, "end")
+	g:line(2, "local " .. animal .. " = " .. class .. "()")
+	g:line(2, "function " .. animal .. ":init(" .. nameParam .. ")")
+	g:line(3, "self.name = " .. nameParam)
+	g:line(2, "end")
+	g:line(2, "function " .. animal .. ":speak() return \"animal\" end")
+	g:line(2, "local " .. dog .. " = " .. class .. "(" .. animal .. ")")
+	g:line(2, "function " .. dog .. ":init(" .. nameParam .. ")")
+	g:line(3, "self.name = " .. nameParam)
+	g:line(3, "self.breed = \"lab\"")
+	g:line(2, "end")
+	g:line(2, "function " .. dog .. ":speak() return \"dog\" end")
+	g:line(2, "local " .. dogInstance .. " = " .. dog .. ".new(\"Rex\")")
+	g:observe(2, dogInstance, "penlight-instance")
+	local name = g:name("penlightNameRead")
+	local breed = g:name("penlightBreedRead")
+	local spoken = g:name("penlightSpeak")
+	g:line(2, "local " .. name .. " = " .. dogInstance .. ".name")
+	g:line(2, "local " .. breed .. " = " .. dogInstance .. ".breed")
+	g:line(2, "local " .. spoken .. " = " .. dogInstance .. ":speak()")
+	g:observe(2, name, "penlight-field")
+	g:observe(2, breed, "penlight-field")
+	g:observe(2, spoken, "penlight-method")
+	g:line(1, "end")
+end
+
+--- A middleclass-style `Class:subclass()` with `:new`, methods and instance fields.
+---@param g fuzz.Generator
+local function scenarioMiddleclass(g)
+	g:line(1, "do")
+	local class = g:name("MiddleClass")
+	local animal = g:name("MiddleAnimal")
+	local dog = g:name("MiddleDog")
+	local dogInstance = g:name("middleDog")
+	local nameParam = g:name("middleName")
+	g:line(2, "local " .. class .. " = {}")
+	g:line(2, class .. ".__index = " .. class)
+	g:line(2, "function " .. class .. ":subclass()")
+	g:line(3, "local created = {}")
+	g:line(3, "created.__index = created")
+	g:line(3, "created.super = self")
+	g:line(3, "setmetatable(created, { __index = self })")
+	g:line(3, "return created")
+	g:line(2, "end")
+	g:line(2, "function " .. class .. ":new(...)")
+	g:line(3, "local instance = setmetatable({}, self)")
+	g:line(3, "if instance.init then instance:init(...) end")
+	g:line(3, "return instance")
+	g:line(2, "end")
+	g:line(2, "local " .. animal .. " = " .. class .. ":subclass()")
+	g:line(2, "function " .. animal .. ":init(" .. nameParam .. ")")
+	g:line(3, "self.name = " .. nameParam)
+	g:line(2, "end")
+	g:line(2, "function " .. animal .. ":speak() return \"animal\" end")
+	g:line(2, "local " .. dog .. " = " .. animal .. ":subclass()")
+	g:line(2, "function " .. dog .. ":init(" .. nameParam .. ")")
+	g:line(3, "self.name = " .. nameParam)
+	g:line(3, "self.breed = \"lab\"")
+	g:line(2, "end")
+	g:line(2, "function " .. dog .. ":speak() return \"dog\" end")
+	g:line(2, "local " .. dogInstance .. " = " .. dog .. ":new(\"Rex\")")
+	g:observe(2, dogInstance, "middleclass-instance")
+	local name = g:name("middleNameRead")
+	local breed = g:name("middleBreedRead")
+	local spoken = g:name("middleSpeak")
+	g:line(2, "local " .. name .. " = " .. dogInstance .. ".name")
+	g:line(2, "local " .. breed .. " = " .. dogInstance .. ".breed")
+	g:line(2, "local " .. spoken .. " = " .. dogInstance .. ":speak()")
+	g:observe(2, name, "middleclass-field")
+	g:observe(2, breed, "middleclass-field")
+	g:observe(2, spoken, "middleclass-method")
+	g:line(1, "end")
+end
+
+--- A property table whose fields exist only because setters write them.
+---@param g fuzz.Generator
+local function scenarioPropertySetters(g)
+	g:line(1, "do")
+	local properties = g:name("properties")
+	local setter = g:name("propertySet")
+	local getter = g:name("propertyGet")
+	local key = g:name("propertyKey")
+	local value = g:name("propertyValue")
+	g:line(2, "local " .. properties .. " = {}")
+	g:line(2, "function " .. properties .. ":set(" .. key .. ", " .. value .. ")")
+	g:line(3, "self[" .. key .. "] = " .. value)
+	g:line(2, "end")
+	g:line(2, "function " .. properties .. ":get(" .. key .. ")")
+	g:line(3, "return self[" .. key .. "]")
+	g:line(2, "end")
+	g:line(2, properties .. ":set(\"width\", " .. g:numberText(1, 9) .. ")")
+	g:line(2, properties .. ":set(\"label\", \"fuzz\")")
+	local width = g:name("propertyWidth")
+	local label = g:name("propertyLabel")
+	g:line(2, "local " .. width .. " = " .. properties .. ":get(\"width\")")
+	g:line(2, "local " .. label .. " = " .. properties .. ":get(\"label\")")
+	g:observe(2, properties, "property-table")
+	g:observe(2, width, "property-read")
+	g:observe(2, label, "property-read")
+	g:line(1, "end")
+end
+
+--- Varargs forwarded through wrappers that hand the whole list on.
+---@param g fuzz.Generator
+local function scenarioVarargsForward(g)
+	g:line(1, "do")
+	local count = g:name("forwardCount")
+	local wrapper = g:name("forwardWrapper")
+	g:line(2, "local function " .. count .. "(...)")
+	g:line(3, "return select(\"#\", ...)")
+	g:line(2, "end")
+	g:line(2, "local function " .. wrapper .. "(...)")
+	g:line(3, "return " .. count .. "(...)")
+	g:line(2, "end")
+	local total = g:name("forwardedCount")
+	g:line(2, "local " .. total .. " = " .. wrapper .. "(1, 2, 3)")
+	g:observe(2, total, "varargs-forward-count")
+
+	local capture = g:name("forwardCapture")
+	local forward = g:name("forwardValues")
+	local first = g:name("forwardedFirst")
+	local second = g:name("forwardedSecond")
+	g:line(2, "local function " .. capture .. "(...)")
+	g:line(3, "local a, b = ...")
+	g:line(3, "return a, b")
+	g:line(2, "end")
+	g:line(2, "local function " .. forward .. "(...)")
+	g:line(3, "return " .. capture .. "(...)")
+	g:line(2, "end")
+	g:line(2, "local " .. first .. ", " .. second .. " = " .. forward .. "(\"a\", \"b\")")
+	g:observe(2, first, "varargs-forward-first")
+	g:observe(2, second, "varargs-forward-second")
+	g:line(1, "end")
+end
+
+--- LPeg-style pattern values with annotated multiplication and division operators.
+---@param g fuzz.Generator
+local function scenarioOperatorUserdata(g)
+	local class = "FuzzPattern" .. tostring(g.counter + 1)
+	g:line(1, "do")
+	g:line(2, "---@class " .. class)
+	g:line(2, "---@operator mul(" .. class .. "): " .. class)
+	g:line(2, "---@operator div(" .. class .. "): " .. class)
+	g:line(2, "---@field label string")
+	local pattern = g:name("patternClass")
+	local first = g:name("patternA")
+	local second = g:name("patternB")
+	local product = g:name("patternProduct")
+	local quotient = g:name("patternQuotient")
+	g:line(2, "local " .. pattern .. " = {}")
+	g:line(2, pattern .. ".__index = " .. pattern)
+	g:line(2, "function " .. pattern .. ".new(label)")
+	g:line(3, "return setmetatable({ label = label }, " .. pattern .. ")")
+	g:line(2, "end")
+	g:line(2, pattern .. ".__mul = function(a, b)")
+	g:line(3, "return " .. pattern .. ".new(a.label .. \"*\" .. b.label)")
+	g:line(2, "end")
+	g:line(2, pattern .. ".__div = function(a, b)")
+	g:line(3, "return " .. pattern .. ".new(a.label .. \"/\" .. b.label)")
+	g:line(2, "end")
+	g:line(2, "local " .. first .. " = " .. pattern .. ".new(\"a\")")
+	g:line(2, "local " .. second .. " = " .. pattern .. ".new(\"b\")")
+	g:line(2, "local " .. product .. " = " .. first .. " * " .. second)
+	g:line(2, "local " .. quotient .. " = " .. product .. " / " .. first)
+	g:observe(2, product, "operator-product")
+	g:observe(2, quotient, "operator-quotient")
+	local label = g:name("patternLabel")
+	g:line(2, "local " .. label .. " = " .. quotient .. ".label")
+	g:observe(2, label, "operator-field")
+	g:line(1, "end")
+end
+
 --- Every scenario is a block; the hazard list is different on purpose and is a program of its
 --- own, because a hazard that fails is what the false-negative oracle wants.
 ---@type (fun(g: fuzz.Generator))[]
@@ -1492,6 +1805,13 @@ local SCENARIOS = {
 	scenarioAliasType,
 	scenarioParamMutation,
 	scenarioClosureField,
+	scenarioForwardDeclared,
+	scenarioCompatUnpack,
+	scenarioPenlightClass,
+	scenarioMiddleclass,
+	scenarioPropertySetters,
+	scenarioVarargsForward,
+	scenarioOperatorUserdata,
 }
 
 ---@param g fuzz.Generator
@@ -1609,11 +1929,11 @@ local function buildProgram(g, isHazard)
 				tries += 1
 			end
 			chosen[index] = true
-			SCENARIOS[index](g)
+			assert(SCENARIOS[index])(g)
 		end
 	else
-		SCENARIOS[g.random:int(#SCENARIOS)](g)
-		HAZARDS[g.random:int(#HAZARDS)](g)
+		assert(SCENARIOS[g.random:int(#SCENARIOS)])(g)
+		assert(HAZARDS[g.random:int(#HAZARDS)])(g)
 	end
 	g:line(1, "end")
 	g:line(1, "main()")
@@ -1673,7 +1993,7 @@ local function displayKey(display)
 end
 
 ---@param run fuzz.Run
----@param diagnostics lye.analyzer.Diagnostic[]
+---@param diagnostics lye.engine.Diagnostic[]
 ---@param source string
 local function firstErrorOnErrorLine(run, diagnostics, source)
 	local message = run.error
@@ -1692,50 +2012,51 @@ end
 ---@param source string
 ---@param seed integer
 ---@param observations fuzz.Observation[]
----@param result lye.analyzer.Result
+---@param result lye.engine.Result
 ---@param run fuzz.Run
 local function checkSoundness(source, seed, observations, result, run)
-	for _, observation in ipairs(observations) do
+	for _, rawObservation in ipairs(observations) do
+		local observation = assert(rawObservation)
 		local observed = run.values[observation.id]
 		if observed then
 			statistics.observations += 1
 			local inferred = typeOfObservation(result, observation)
 			if inferred then
-				if not types.satisfies(observed, inferred) then
+				if not runtimeSatisfies(observed, inferred, result) then
 					local line = lineOf(source, observation.offset)
 					record({
 						oracle = "soundness",
 						family = familyOf(observation.tag),
 						signature = "soundness|" .. observation.tag .. "|"
-							.. displayKey(types.display(inferred)) .. "|" .. variantOf(observed),
+							.. displayKey(displayOf(inferred)) .. "|" .. variantOf(observed),
 						seed = seed,
 						source = source,
 						detail = string.format(
 							"line %d: `%s` (%s): inferred %s, observed %s", line,
-							observation.name, observation.tag, types.display(inferred),
-							types.display(observed)),
+							observation.name, observation.tag, displayOf(inferred),
+							displayOf(observed)),
 						observation = observation.name,
 						observationId = observation.id,
 						observedVariant = variantOf(observed),
 					})
-				elseif inferred:is(TYPE_KIND.unknown) or inferred:is(TYPE_KIND.any) then
+				elseif isUnknownOrAny(inferred) then
 					-- A value the run saw exactly is not unknown; the solver gave up on a name that
 					-- a reader can see is a number or a string at that point.
-					local kind = variantOf(observed)
-					if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string"
-						or (kind == "extern" and types.stringValueOf(observed)) then
+						local kind = variantOf(observed)
+						if kind == "nil" or kind == "boolean" or kind == "number" or kind == "string"
+							or (kind == "extern" and observed.externText ~= nil) then
 						local line = lineOf(source, observation.offset)
 						record({
 							oracle = "precision",
 							family = familyOf(observation.tag),
 							signature = "precision|" .. observation.tag .. "|"
-								.. displayKey(types.display(inferred)) .. "|" .. kind,
+								.. displayKey(displayOf(inferred)) .. "|" .. kind,
 							seed = seed,
 							source = source,
 							detail = string.format(
 								"line %d: `%s` (%s): inferred %s, runtime value is %s", line,
-								observation.name, observation.tag, types.display(inferred),
-								types.display(observed)),
+								observation.name, observation.tag, displayOf(inferred),
+								displayOf(observed)),
 							observation = observation.name,
 							observationId = observation.id,
 							observedVariant = kind,
@@ -1749,7 +2070,7 @@ end
 
 ---@param source string
 ---@param seed integer
----@param result lye.analyzer.Result
+---@param result lye.engine.Result
 ---@param run fuzz.Run
 local function checkFalsePositives(source, seed, result, run)
 	if run.error or run.syntaxError then return end
@@ -1773,7 +2094,7 @@ end
 
 ---@param source string
 ---@param seed integer
----@param result lye.analyzer.Result
+---@param result lye.engine.Result
 ---@param run fuzz.Run
 local function checkFalseNegatives(source, seed, result, run)
 	if not run.error or run.syntaxError or not isTypeError(run) then return end
@@ -1793,18 +2114,33 @@ local function checkFalseNegatives(source, seed, result, run)
 	end
 end
 
+--- Capture every observation's display while its result's store is the one that owns the ids.
+---@param result lye.engine.Result
+---@param observations fuzz.Observation[]
+---@return string[]
+local function observationTexts(result, observations)
+	local out = {}
+	for index = 1, #observations do
+		local observation = observations[index]
+		local held = typeOfObservation(result, observation)
+		out[index] = held and result.file.store:display(held) or "none"
+	end
+	return out
+end
+
 ---@param source string
 ---@param seed integer
 ---@param observations fuzz.Observation[]
----@param first lye.analyzer.Result
----@param second lye.analyzer.Result
-local function checkDeterminism(source, seed, observations, first, second)
+---@param first lye.engine.Result
+---@param firstTexts string[]
+---@param second lye.engine.Result
+local function checkDeterminism(source, seed, observations, first, firstTexts, second)
 	statistics.determinismChecked += 1
 	local same = #first.diagnostics == #second.diagnostics
 	if same then
 		for index = 1, #first.diagnostics do
-			local left = first.diagnostics[index]
-			local right = second.diagnostics[index]
+			local left = assert(first.diagnostics[index])
+			local right = assert(second.diagnostics[index])
 			if left.message ~= right.message or left.start ~= right.start
 				or left.stop ~= right.stop or (left.severity or 1) ~= (right.severity or 1) then
 				same = false
@@ -1815,11 +2151,10 @@ local function checkDeterminism(source, seed, observations, first, second)
 	local reason
 	if not same then reason = "diagnostics differ" end
 	if same then
-		for _, observation in ipairs(observations) do
-			local left = typeOfObservation(first, observation)
-			local right = typeOfObservation(second, observation)
-			local leftText = left and types.display(left) or "none"
-			local rightText = right and types.display(right) or "none"
+		local secondTexts = observationTexts(second, observations)
+		for index, observation in ipairs(observations) do
+			local leftText = firstTexts[index] or "none"
+			local rightText = secondTexts[index] or "none"
 			if leftText ~= rightText then
 				same = false
 				reason = string.format("`%s` reads %s then %s", observation.name, leftText,
@@ -1888,9 +2223,9 @@ local function reproduces(finding, candidate)
 				local inferred = typeOfObservation(result, observation)
 				if not inferred then return false end
 				if finding.oracle == "soundness" then
-					return not types.satisfies(evaluated.run.values[observation.id], inferred)
+					return not runtimeSatisfies(evaluated.run.values[observation.id], inferred)
 				end
-				return inferred:is(TYPE_KIND.unknown) or inferred:is(TYPE_KIND.any)
+				return isUnknownOrAny(inferred)
 			end
 		end
 		return false
@@ -2119,11 +2454,11 @@ local function buildReport(groups, totalSeeds)
 		local held = families[finding.family]
 		if held then
 			held.signatures += 1
-			held.occurrences += signatureCounts[finding.signature]
+			held.occurrences += assert(signatureCounts[finding.signature])
 		else
 			families[finding.family] = {
 				signatures = 1,
-				occurrences = signatureCounts[finding.signature],
+				occurrences = assert(signatureCounts[finding.signature]),
 			}
 		end
 	end
@@ -2142,7 +2477,7 @@ local function buildReport(groups, totalSeeds)
 	add("## Which oracles to trust")
 	add("")
 	add("- **soundness**: trustworthy. The value is recorded by the running program at the exact")
-	add("  statement the type is asked about, and the comparison is `types.satisfies`. A table that")
+	add("  statement the type is asked about, checked by the engine's assignability rule. A table that")
 	add("  is mutated through another name (`alias.n = 1`, a parameter, or a call result) makes the")
 	add("  solver's answer differ from the runtime value; that is a real mismatch, though a reader")
 	add("  may decide alias tracking is out of scope rather than wrong.")
@@ -2156,7 +2491,7 @@ local function buildReport(groups, totalSeeds)
 	add("  the safe programs because the solver rejects them by design, so this oracle has a narrower")
 	add("  surface than a whole-program one and its absence is not a proof.")
 	add("- **determinism** and **robustness** (throw / >2 s): trustworthy; they only observe the")
-	add("  analyzer itself.")
+	add("  engine itself.")
 	add("")
 	add("## Findings")
 	add("")
@@ -2196,8 +2531,8 @@ local function refreshDetail(finding, source)
 					local inferred = typeOfObservation(result, observation)
 					if inferred then
 						local line = lineOf(source, observation.offset)
-						local inferredText = types.display(inferred)
-						local observedText = types.display(observed)
+						local inferredText = displayOf(inferred)
+						local observedText = displayOf(observed)
 						if finding.oracle == "soundness" then
 							finding.detail = string.format(
 								"line %d: `%s` (%s): inferred %s, observed %s", line,
@@ -2275,6 +2610,7 @@ for seed = firstSeed, lastSeed do
 	if result then
 		statistics.analyzed += 1
 		local observations = readObservations(source)
+		local firstTexts = observationTexts(result, observations)
 		local run = runProgram(source)
 		if run.syntaxError then
 			statistics.syntaxFailures += 1
@@ -2293,7 +2629,7 @@ for seed = firstSeed, lastSeed do
 		if determinismEvery > 0 and seed % determinismEvery == 0 then
 			local second = analyze(source)
 			if second.result then
-				checkDeterminism(source, seed, observations, result, second.result)
+				checkDeterminism(source, seed, observations, result, firstTexts, second.result)
 			end
 		end
 	end
@@ -2307,13 +2643,16 @@ end)
 
 ---@type table<string, integer>
 local perCategory = {}
-for number, finding in ipairs(findings) do
+for number, rawFinding in ipairs(findings) do
+	local finding = assert(rawFinding) --[[@as fuzz.Finding ]]
 	local reduced = finding.source
 	if isMinimizing and (finding.oracle == "soundness" or finding.oracle == "precision"
 		or finding.oracle == "false-positive" or finding.oracle == "false-negative") then
 		local budget = math.max(0, MINIMIZE_BUDGET - minimizeSpent)
 		if budget > 0 then
 			local started = os.clock()
+			---@param candidate string
+			---@return boolean
 			local function test(candidate) return reproduces(finding, candidate) end
 			reduced = removeBlocks(finding.source, test, 150)
 			reduced = minimizeSource(reduced, test, budget)

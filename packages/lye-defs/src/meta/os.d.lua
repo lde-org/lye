@@ -2,6 +2,7 @@
 
 ---
 ---@class oslib
+---@type oslib
 os = {}
 
 ---Returns an approximation of the amount in seconds of CPU time used by the program.

@@ -8,11 +8,7 @@
 	annotation on the commit rather than a line of log nobody scrolls back to.
 ]]
 
-local ffi = require("ffi")
-
--- `isatty` is the only way to know whether colour will be seen rather than printed as escape
--- codes into a file. Windows has no such symbol, so it is asked for and not insisted on.
-pcall(ffi.cdef, "int isatty(int fd);")
+local ansi = require("lye-lsp.ansi")
 
 local report = {}
 
@@ -26,28 +22,19 @@ local SEVERITY = {
 }
 
 local PAINT = {
-	error   = "\27[31m",
-	warning = "\27[33m",
-	hint    = "\27[90m",
-	path    = "\27[36m",
-	good    = "\27[32m",
-	bad     = "\27[31m",
-	dim     = "\27[90m",
-	reset   = "\27[0m",
+	error   = "red",
+	warning = "yellow",
+	hint    = "gray",
+	path    = "cyan",
+	good    = "green",
+	bad     = "red",
+	dim     = "gray",
 }
 
 --- Whether anything is watching: a terminal, rather than a pipe or a file.
 ---@return boolean
 function report.terminal()
-	local ok, isTerminal = pcall(function() return ffi.C.isatty(1) ~= 0 end)
-	return ok and isTerminal or false
-end
-
---- Whether that terminal will render escape codes rather than store them. `NO_COLOR` is the
---- environment's own word for no, and a dumb terminal means it has none.
-local function wantsColor()
-	if os.getenv("NO_COLOR") or os.getenv("TERM") == "dumb" then return false end
-	return report.terminal()
+	return ansi.isTTY
 end
 
 ---@param self lye.Report
@@ -55,7 +42,13 @@ end
 ---@param text string
 local function paint(self, name, text)
 	if not self.color then return text end
-	return (PAINT[name] or "") .. text .. PAINT.reset
+	return ansi.colorize(PAINT[name] or name, text)
+end
+
+---@param kind string
+---@return string
+local function noteColor(kind)
+	return kind == "help" and "green" or "cyan"
 end
 
 --- A workflow command escapes `%`, a newline and a carriage return; a property escapes the two
@@ -74,10 +67,14 @@ end
 ---@field color boolean
 ---@field github boolean
 ---@field counts table<string, integer>
+---@field codes boolean
+---@field pretty boolean
+---@field failed integer files that could not be read or answered
 ---@field collect lye.Report.Finding[]? findings kept instead of printed, for a worker process
 
 --- One diagnostic as a worker hands it over: the place it belongs to and what it says.
----@alias lye.Report.Entry { path: string, line: integer?, column: integer?, severity: integer?, message: string }
+---@alias lye.Report.Note { kind: string, text: string }
+---@alias lye.Report.Entry { path: string, line: integer?, column: integer?, severity: integer?, code: string?, message: string, notes: lye.Report.Note[]?, endColumn: integer?, lineText: string? }
 
 --- What a worker hands over: a diagnostic, or the file it is about when it could not be read —
 --- a diagnostic is about a position, and a file that would not open has none. A check that runs
@@ -88,7 +85,10 @@ end
 ---@return lye.Report
 function report.new()
 	return {
-		color = wantsColor(),
+		color = ansi.hasColor,
+		codes = false,
+		pretty = false,
+		failed = 0,
 		github = os.getenv("GITHUB_ACTIONS") == "true",
 		counts = { error = 0, warning = 0, hint = 0 },
 	}
@@ -99,6 +99,7 @@ end
 ---@class lye.Collector: lye.Report
 ---@field collect lye.Report.Finding[]
 
+---@return lye.Collector
 function report.collect()
 	local collector = report.new()
 	-- The table is a report that gains the findings list below; it is not built as a Collector,
@@ -108,9 +109,36 @@ function report.collect()
 	return collector
 end
 
+--- Include the stable diagnostic code in each line, for `--codes`.
+---@param self lye.Report
+---@param wanted boolean?
+---@return nil
+function report.codes(self, wanted) self.codes = wanted == true end
+
+--- Use the multi-line rustc layout, for `--pretty`.
+---@param self lye.Report
+---@param wanted boolean?
+---@return nil
+function report.pretty(self, wanted) self.pretty = wanted == true end
+
+--- A message with its notes after it, one per line: what a single-string consumer sees.
+---@param message string
+---@param notes lye.Report.Note[]?
+---@return string
+local function withNotes(message, notes)
+	if notes == nil or #notes == 0 then return message end
+	local parts = { message }
+	for index = 1, #notes do
+		local note = notes[index]
+		parts[#parts + 1] = note.kind .. ": " .. note.text
+	end
+	return table.concat(parts, "\n")
+end
+
 --- Turn colour off, for `--no-color`, and on, for a log that will render it.
 ---@param self lye.Report
 ---@param wanted boolean?
+---@return nil
 function report.plain(self, wanted) self.color = wanted == true end
 
 --- One diagnostic, on its own line.
@@ -120,13 +148,21 @@ function report.plain(self, wanted) self.color = wanted == true end
 ---@param column integer
 ---@param severity integer?
 ---@param message string
-function report.diagnostic(self, path, line, column, severity, message)
+---@param code string?
+---@param notes lye.Report.Note[]?
+---@param endColumn integer? 1-based exclusive, on `line`
+---@param sourceLine string? the line's text, for the caret layout
+---@return nil
+function report.diagnostic(self, path, line, column, severity, message, code, notes, endColumn, sourceLine)
 	local name = SEVERITY[severity or 1] or "error"
 	self.counts[name] = (self.counts[name] or 0) + 1
 
 	local collected = self.collect
 	if collected then
-		collected[#collected + 1] = { path = path, line = line, column = column, severity = severity, message = message }
+		collected[#collected + 1] = {
+			path = path, line = line, column = column, severity = severity, message = message,
+			code = code, notes = notes, endColumn = endColumn, lineText = sourceLine,
+		}
 		return
 	end
 
@@ -137,11 +173,55 @@ function report.diagnostic(self, path, line, column, severity, message)
 		-- A path the walk wrote with a `./` on the front is still the path from the repository
 		-- root, and that is what an annotation is placed against.
 		io.stdout:write(string.format("::%s file=%s,line=%d,col=%d,title=%s::%s\n", command,
-			escape((path:gsub("^%./", "")), true), line, column, escape("lye", true), escape(message)))
+			escape((path:gsub("^%./", "")), true), line, column, escape("lye", true),
+			escape(withNotes(message, notes))))
 	end
 
-	io.stdout:write(string.format("%s:%d:%d: %s: %s\n",
-		paint(self, "path", path), line, column, paint(self, name, name), message))
+	local severityColor = name == "error" and "red" or name == "warning" and "yellow" or "gray"
+	local label = paint(self, severityColor, name)
+	if self.codes and code and code ~= "" then
+		label = label .. paint(self, "dim", "[" .. code .. "]")
+	end
+	if self.pretty then
+		local lineNumber = tostring(line)
+		-- The snippet shows one line at a time, so its widest line number is this line's; the
+		-- arrow, pipe and caret line all stand in that gutter like rustc's.
+		local gutterWidth = #lineNumber
+		local gutter = string.rep(" ", gutterWidth)
+		local pipeIndent = string.rep(" ", gutterWidth + 1)
+		io.stdout:write(label .. ": " .. message .. "\n")
+		io.stdout:write(gutter .. paint(self, "blue", "-->") .. " " .. paint(self, "path", path)
+			.. ":" .. paint(self, "dim", line .. ":" .. column) .. "\n")
+		io.stdout:write(paint(self, "dim", pipeIndent .. "|") .. "\n")
+		if sourceLine ~= nil then
+			io.stdout:write(paint(self, "dim", lineNumber) .. " | " .. paint(self, "white", sourceLine) .. "\n")
+			local caretWidth = endColumn ~= nil and endColumn - column or 1
+			local room = #sourceLine - column + 1
+			if room < 1 then room = 1 end
+			if caretWidth < 1 then caretWidth = 1 end
+			if caretWidth > room then caretWidth = room end
+			local indent = column > 1 and string.rep(" ", column - 1) or ""
+			io.stdout:write(gutter .. " | " .. indent
+				.. paint(self, severityColor, string.rep("^", caretWidth)) .. "\n")
+		end
+		if notes ~= nil then
+			for index = 1, #notes do
+				local note = notes[index]
+				io.stdout:write("    " .. paint(self, "dim", "=") .. " "
+					.. paint(self, noteColor(note.kind), note.kind) .. ": " .. note.text .. "\n")
+			end
+		end
+		return
+	end
+	io.stdout:write(paint(self, "path", path) .. ":" .. paint(self, "dim", line .. ":" .. column)
+		.. ": " .. label .. ": " .. message .. "\n")
+	if notes ~= nil then
+		for index = 1, #notes do
+			local note = notes[index]
+			io.stdout:write("  " .. paint(self, "dim", "=") .. " "
+				.. paint(self, noteColor(note.kind), note.kind) .. ": " .. note.text .. "\n")
+		end
+	end
 end
 
 --- A file that could not be read: a report that collects findings keeps it beside a diagnostic,
@@ -150,33 +230,44 @@ end
 ---@param self lye.Report
 ---@param path string
 ---@param message string
+---@return nil
 function report.error(self, path, message)
+	self.counts.error = (self.counts.error or 0) + 1
+	self.failed = (self.failed or 0) + 1
 	local collected = self.collect
 	if collected then
 		collected[#collected + 1] = { path = path, err = message }
 		return
 	end
-	io.stderr:write(message .. "\n")
+	io.stderr:write(paint(self, "error", "error") .. ": " .. message .. "\n")
 end
 
 --- What was checked and what came of it, where a reader looks for it: last.
 ---@param self lye.Report
 ---@param files integer
+---@return nil
 function report.summary(self, files)
 	local counts = self.counts
+	local colors = { error = "red", warning = "yellow", hint = "gray" }
 	local parts = {}
 	for _, name in ipairs({ "error", "warning", "hint" }) do
 		if counts[name] > 0 then
-			parts[#parts + 1] = string.format("%d %s%s", counts[name], name, counts[name] == 1 and "" or "s")
+			local text = string.format("%d %s%s", counts[name], name, counts[name] == 1 and "" or "s")
+			parts[#parts + 1] = paint(self, colors[name] or "red", text)
 		end
 	end
-	local isOk = counts.error == 0
-	local found = #parts > 0 and table.concat(parts, ", ") or "nothing to report"
+	local found
+	if #parts > 0 then
+		found = table.concat(parts, ", ")
+	else
+		found = paint(self, "good", "nothing to report")
+	end
 	-- The diagnostics went to stdout, which is buffered when it is a pipe, and this goes to stderr,
 	-- which is not: without the flush the summary arrives first in any log that merges the two.
 	io.stdout:flush()
-	io.stderr:write(string.format("lye: %d file%s checked, %s\n", files, files == 1 and "" or "s",
-		isOk and paint(self, "good", found) or paint(self, "bad", found)))
+	local prefix = paint(self, "bold", "lye:") .. " " .. paint(self, "cyan", tostring(files))
+		.. (files == 1 and " file checked, " or " files checked, ")
+	io.stderr:write(prefix .. found .. "\n")
 end
 
 return report

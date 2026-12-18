@@ -196,5 +196,6 @@ the range; avoid it unless the line is genuinely uncheckable.
 
 ## Return annotations
 
-Drop `---@return` when the body already infers it and the hint says so. Keep the block form when the
-signature is long, has optional results, or has several values.
+Write `---@return` for every function, even when the body makes the type obvious: the annotation
+is the contract other files are checked against. Keep the block form when the signature is long,
+has optional results, or has several values.

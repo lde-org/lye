@@ -6,6 +6,9 @@
 	"dependencies": {
 		"lye-lexer": {
 			"path": "../lye-lexer"
+		},
+		"lye-parser": {
+			"path": "../lye-parser"
 		}
 	},
 	"devDependencies": {

@@ -1,0 +1,8 @@
+> initialize {"rootUri":"file:///$ROOT","capabilities":{}}
+< result.capabilities.hoverProvider true
+> didOpen main.lua
+< publishDiagnostics main.lua count=1 code=undefined-global
+> didClose main.lua
+< publishDiagnostics main.lua count=0
+> shutdown
+< result null

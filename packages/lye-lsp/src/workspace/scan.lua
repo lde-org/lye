@@ -71,97 +71,16 @@ function scan.unquote(text)
 	return table.concat(out)
 end
 
---- The name chain ending at `index`, read backwards over `.` and `:` separators. The owner is
---- every part but the last and the method is the last.
 ---@param tokens lye.lexer.Tokens
----@param index integer the last name token
----@return string? owner
----@return string? name
----@return integer start
----@return boolean isMethod
-local function chainAt(tokens, index)
-	local arena, texts = tokens.arena, tokens.texts
-	local parts, start, isMethod = {}, nil, false
-	local at = index
-	while at >= 1 do
-		if at < index then
-			local separator = texts[at + 1]
-			if separator == ":" then isMethod = true
-			elseif separator ~= "." then break end
-		end
-		if arena[at].kind ~= KIND.name then break end
-		table.insert(parts, 1, texts[at])
-		start = arena[at].start
-		-- Step over the separator before this name, if there is one.
-		if at >= 2 and (texts[at - 1] == "." or texts[at - 1] == ":") then at -= 2
-		else break end
-	end
-	if #parts < 2 then return nil, nil, index, false end
-	local name = parts[#parts]
-	table.remove(parts)
-	return table.concat(parts, "."), name, start, isMethod
-end
-
----@param tokens lye.lexer.Tokens
----@return lye.WorkspaceMethod[]
 ---@return lye.WorkspaceRequire[]
 local function scanStructure(tokens)
 	local arena, texts = tokens.arena, tokens.texts
-	local methods = {}
+	---@type lye.WorkspaceRequire[]
 	local requires = {}
-	---@param occurrence lye.WorkspaceMethod
-	local function addMethod(occurrence)
-		-- A declaration is one place; a file that mentions the same method twice still has one
-		-- declaration of it.
-		for _, held in ipairs(methods) do
-			if held.owner == occurrence.owner and held.name == occurrence.name
-			and held.start == occurrence.start then return end
-		end
-		methods[#methods + 1] = occurrence
-	end
-
 	for index = 1, tokens.count do
 		local kind = arena[index].kind
-		local text = texts[index]
-		if kind == KIND.keyword and text == "function" then
-			-- `function Owner:method(`. The next name starts the chain, and the `(` ends it.
-			local nextIndex = index + 1
-			while nextIndex <= tokens.count and arena[nextIndex].kind == KIND.comment do nextIndex += 1 end
-			if nextIndex <= tokens.count and arena[nextIndex].kind == KIND.name then
-				local last = nextIndex
-				while last <= tokens.count do
-					local after = last + 1
-					while after <= tokens.count and arena[after].kind == KIND.comment do after += 1 end
-					if after <= tokens.count and (texts[after] == "." or texts[after] == ":") then
-						local nameAt = after + 1
-						while nameAt <= tokens.count and arena[nameAt].kind == KIND.comment do nameAt += 1 end
-						if nameAt <= tokens.count and arena[nameAt].kind == KIND.name then last = nameAt
-						else break end
-					else
-						break
-					end
-				end
-				local owner, name, start, isMethod = chainAt(tokens, last)
-				if owner and name then
-					addMethod({ owner = owner, name = name, start = start, stop = arena[last].stop, isMethod = isMethod })
-				end
-			end
-		elseif kind == KIND.name and text ~= nil then
-			-- `Owner:method = function` and `Owner.method = function`, the assignment spelling.
-			local equal = index + 1
-			while equal <= tokens.count and arena[equal].kind == KIND.comment do equal += 1 end
-			if equal <= tokens.count and texts[equal] == "=" then
-				local functionIndex = equal + 1
-				while functionIndex <= tokens.count and arena[functionIndex].kind == KIND.comment do functionIndex += 1 end
-				if functionIndex <= tokens.count and arena[functionIndex].kind == KIND.keyword
-				and texts[functionIndex] == "function" then
-					local owner, name, start, isMethod = chainAt(tokens, index)
-					if owner and name then
-						addMethod({ owner = owner, name = name, start = start, stop = arena[index].stop, isMethod = isMethod })
-					end
-				end
-			end
-		elseif kind == KIND.string then
+		local text = texts[index] or ""
+		if kind == KIND.string then
 			-- `require("a.b")` and `require "a.b"`: the string is the module name, and a file rename
 			-- is the one caller that needs every spelling of it.
 			local previous = index - 1
@@ -179,46 +98,18 @@ local function scanStructure(tokens)
 			end
 		end
 	end
-	return methods, requires
+	return requires
 end
 
---- The class each table of a file declares: `---@class pkg.Thing` over `local Thing = {}` makes
---- `function Thing:grow` a method of `pkg.Thing`, and that is the name a class type is looked up
---- by in another file.
----@param source string
----@param annotations lye.doc.Annotation[]
-local function classOfTable(source, annotations)
-	local out = {}
-	for _, annotation in ipairs(annotations or {}) do
-		if annotation.tag == "class" then
-			local className = (annotation.text or annotation.name or ""):match("^([^%s:<]+)")
-			local rest = source:sub(annotation.stop + 1)
-			for line in rest:gmatch("([^\n]*)\n") do
-				if not line:match("^%s*$") and not line:match("^%s*%-%-") then
-					local global = line:match("^%s*([%w_%.]+)%s*=%s*{%s*}%s*$")
-					local localName = line:match("^%s*local%s+([%w_%.]+)%s*=%s*{%s*}%s*$")
-					if className and (global or localName) then
-						out[global or localName] = className
-					end
-					break
-				end
-			end
-		end
-	end
-	return out
-end
-
---- Scan one file: its packed occurrences, and the methods and requires it declares.
+--- Scan one file: its packed occurrences and the requires it declares.
 ---@param source string
 ---@param tokens lye.lexer.Tokens
----@return { bytes: string, names: string, methods: lye.WorkspaceMethod[], requires: lye.WorkspaceRequire[] }
+---@return { bytes: string, names: string, requires: lye.WorkspaceRequire[] }
 function scan.read(source, tokens)
 	local file = doc.parse(source, tokens)
-	local classOf = classOfTable(source, file.annotations)
-	local methods, requires = scanStructure(tokens)
-	for _, method in ipairs(methods) do method.class = classOf[method.owner] end
+	local requires = scanStructure(tokens)
 	local bytes, names = occurrences.encode(tokens, file.annotations)
-	return { bytes = bytes, names = names, methods = methods, requires = requires }
+	return { bytes = bytes, names = names, requires = requires }
 end
 
 return scan

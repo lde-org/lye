@@ -5,12 +5,9 @@
 	jump into them points at that copy: the same text the analyzer reads, so offsets line up.
 ]]
 
-local Parser = require("lye-parser")
-local AST_KIND = require("lye-parser.ast").KIND
-local doc = require("lye-doc")
 local fs = require("fs")
+local rapidhash = require("rapidhash")
 local cache = require("lye-lsp.cache")
-local position = require("lye-framework.position")
 
 local definitions = {}
 
@@ -36,12 +33,69 @@ local function cacheDir()
 	return path
 end
 
+--- The marker in the generated directory. It holds the digest of the definition text that wrote
+--- the files, so a later lye release regenerates them instead of leaving a client to open code
+--- from a different build.
+definitions.MARKER = ".lye-defs"
+local MARKER_SCHEMA = "lye-defs-1"
+
+--- The digest of a definition source bundle. The names are sorted, so two processes that read the
+--- same definitions agree whichever table order they got.
+---@param sources table<string, string>
+---@return string
+function definitions.version(sources)
+	local names = {} ---@type string[]
+	for name in pairs(sources) do names[#names + 1] = name end
+	table.sort(names)
+	local parts = { MARKER_SCHEMA }
+	for _, name in ipairs(names) do
+		parts[#parts + 1] = name
+		parts[#parts + 1] = sources[name]
+	end
+	return MARKER_SCHEMA .. ":" .. rapidhash.hex(table.concat(parts, "\0"))
+end
+
+--- Write the current definition sources when their marker is not this run's digest. A stale
+--- directory is replaced whole and files a previous release wrote are removed, so no old module
+--- keeps answering beside the new ones.
+---@param sources table<string, string>
+---@return boolean changed
+function definitions.ensure(sources)
+	local dir = cacheDir()
+	local marker = dir .. "/" .. definitions.MARKER
+	local expected = definitions.version(sources)
+	local current = fs.read(marker)
+	if current == expected or current == expected .. "\n" then return false end
+
+	-- One bundle, one directory: a file that is not part of this digest is the previous release's.
+	local known = {}
+	for name in pairs(sources) do known[name] = true end
+	for path in fs.scan(dir, "**/*.lua", {
+		absolute = true, followSymlinks = false, ignore = function() return false end,
+	}) do
+		local name = path:match("([^/]+)%.lua$")
+		if name == nil or not known[name] then os.remove(path) end
+	end
+
+	local complete = true
+	for name, text in pairs(sources) do
+		local path = dir .. "/" .. name .. ".lua"
+		if fs.read(path) ~= text and not cache.writeWhole(path, text) then complete = false end
+	end
+	if complete then cache.writeWhole(marker, expected) end
+	return true
+end
+
 --- Write the sources where a client can open them, and index what each file declares: a class or
 --- an alias by name, a function by the name it is declared under (`math.floor`), and a field by
 --- the class it belongs to (`Point.x`).
 ---@param sources table<string, string> definition text by name
 ---@return lye.Definitions index
 function definitions.prepare(sources)
+	definitions.ensure(sources)
+	local Parser = require("lye-parser")
+	local AST_KIND = require("lye-parser.ast").KIND
+	local doc = require("lye-doc")
 	local dir = cacheDir()
 	local index = { types = {}, names = {}, fields = {}, text = {}, lines = {}, modules = {} }
 
@@ -52,7 +106,7 @@ function definitions.prepare(sources)
 	for name in pairs(sources) do order[#order + 1] = name end
 	table.sort(order)
 	for _, name in ipairs(order) do
-		local text = sources[name]
+		local text = assert(sources[name])
 		local path = dir .. "/" .. name .. ".lua"
 		-- Beside the entries and written the same way: a session that already has this text writes
 		-- nothing, and one that has to write cannot be read half way through.
@@ -63,7 +117,7 @@ function definitions.prepare(sources)
 		-- A class, an alias and the fields of each, in the order they are written.
 		local current
 		for _, annotation in ipairs(doc.parse(text).annotations) do
-			if annotation.tag == "class" or annotation.tag == "alias" then
+			if annotation.tag == "class" or annotation.tag == "alias" or annotation.tag == "opaque" then
 				current = annotation.name
 				if annotation.name then
 					index.types[annotation.name] = {
@@ -108,6 +162,21 @@ function definitions.prepare(sources)
 	return index
 end
 
+--- Write one definition source on demand and return its path. A require naming a builtin needs
+--- the file a client may open, not the whole name index; the full index is built only when a
+--- definition/declaration query actually asks it.
+---@param sources table<string, string> definition text by name
+---@param name string
+---@return string?
+function definitions.pathFor(sources, name)
+	local text = sources[name]
+	if text == nil then return nil end
+	definitions.ensure(sources)
+	local path = cacheDir() .. "/" .. name .. ".lua"
+	cache.writeWhole(path, text)
+	return path
+end
+
 ---@param index lye.Definitions
 ---@param name string?
 ---@return lye.DefinitionLocation?
@@ -127,7 +196,7 @@ function definitions.sourceOf(index, uri)
 	local text = index.text[uri]
 	if not text then return nil end
 	if not index.lines[uri] then
-		index.lines[uri] = position.buildLineIndex(text)
+		index.lines[uri] = require("lye-framework.position").buildLineIndex(text)
 	end
 	return text, index.lines[uri]
 end
@@ -135,6 +204,7 @@ end
 --- The builtin a name refers to, when it is one.
 ---@param index lye.Definitions
 ---@param name string?
+---@return lye.DefinitionLocation?
 function definitions.find(index, name)
 	return locationOf(index, name)
 end

@@ -4,6 +4,7 @@
 
 local position = require("lye-framework.position")
 local json = require("lye-json")
+local sourcePaths = require("lye-lsp.language.source_paths")
 local symbols = require("lye-lsp.language.symbols")
 local packages = require("lye-lsp.language.packages")
 local positions = require("lye-lsp.language.positions")
@@ -13,6 +14,7 @@ local rename = {}
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return { range: lye.lsp.Range, placeholder: string }?
 function rename.onPrepareRename(server, params)
 	local target = symbols.symbolAt(server, params)
 	if not target then return nil end
@@ -36,7 +38,6 @@ function rename.onRename(server, params)
 		local edits = changes[reference.uri]
 		if not edits then
 			edits = json.array()
-			---@cast edits lye.lsp.TextEdit[]
 			changes[reference.uri] = edits
 		end
 		edits[#edits + 1] = { range = reference.range, newText = newName }
@@ -55,23 +56,19 @@ function rename.onWillRenameFiles(server, params)
 	---@type table<string, lye.lsp.TextEdit[]>
 	local changes = {}
 	local files = params.files or {}
-	---@cast files { oldUri: string, newUri: string }[]
 	for _, file in ipairs(files) do
 		local oldUri, newUri = file.oldUri, file.newUri
 		if type(oldUri) == "string" and type(newUri) == "string" then
 			local oldPath, newPath = oldUri:gsub("^file://", ""), newUri:gsub("^file://", "")
 			local oldRoot, newRoot = server.server:rootFor(oldUri), server.server:rootFor(newUri)
-			local declarations = server.declarations
 			local workspace = server.workspaceIndex
-			if not declarations or not workspace then return nil end
-			local oldName = oldRoot and declarations:moduleNameFor(oldRoot, oldPath)
-			local newName = newRoot and declarations:moduleNameFor(newRoot, newPath)
+			if not workspace then return nil end
+			local oldName = oldRoot and sourcePaths.moduleName(oldRoot, oldPath)
+			local newName = newRoot and sourcePaths.moduleName(newRoot, newPath)
 			if oldName and newName and oldName ~= newName then
 				for _, info in ipairs(workspace:requires()) do
-					---@cast info lye.WorkspaceFile
 					local text = workspace:text(info)
 					for _, required in ipairs(info.requires) do
-						---@cast required lye.WorkspaceRequire
 						if text and required.value == oldName
 						and packages.moduleFile(server, required.value, info.uri) == oldPath then
 							local lineIndex = position.buildLineIndex(text)
@@ -79,7 +76,6 @@ function rename.onWillRenameFiles(server, params)
 							local edits = changes[info.uri]
 							if not edits then
 								edits = json.array()
-								---@cast edits lye.lsp.TextEdit[]
 								changes[info.uri] = edits
 							end
 							edits[#edits + 1] = {

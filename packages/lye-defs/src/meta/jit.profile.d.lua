@@ -8,6 +8,6 @@ function profile.start(mode?: string, func: fun(L: thread, samples: integer, vms
 function profile.stop() end
 
 ---@overload fun(th: thread, fmt: string, depth: integer): string
-function profile.dumpstack(fmt: string, depth: integer): string end
+function profile.dumpstack(a: thread|string, b: string|integer, c?: integer): string end
 
 return profile

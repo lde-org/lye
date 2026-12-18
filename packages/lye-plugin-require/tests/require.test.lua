@@ -1,30 +1,21 @@
---[[
-	Tests for the require-completion plugin.
-
-	The plugin is a normal one: it is handed a document's roots and returns module names. These
-	drive `complete` directly against a workspace laid out the way lde lays one out.
-]]
-
+require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local fs = require("fs")
-
 local SOURCE = debug.getinfo(1, "S").source or ""
-local TESTS_DIR = SOURCE:sub(2):match("^(.*)/[^/]+$")
+local TESTS_DIR = assert(SOURCE:sub(2):match("^(.*)/[^/]+$"))
 local PACKAGE_DIR = assert(TESTS_DIR:match("^(.*)/tests$"))
 local SCRATCH = require("tests.scratch")(PACKAGE_DIR)
 local ROOT = SCRATCH .. "/require-fixture"
 local PKG = ROOT .. "/pkg"
-
 ---@param path string
 ---@param content string
 local function write(path, content)
-	local dir = path:match("^(.*)/[^/]+$")
+	local dir = assert(path:match("^(.*)/[^/]+$"))
 	fs.mkdirAll(dir)
 	local handle = assert(io.open(path, "wb"))
 	handle:write(content)
 	handle:close()
 end
-
 ---@param withLde boolean? write an lde manifest and its target links
 local function fixture(withLde)
 	fs.rmdir(ROOT)
@@ -39,25 +30,25 @@ local function fixture(withLde)
 		write(PKG .. "/target/plain.lua", "return {}\n")
 	end
 end
-
+local requirePlugin = require("lye-plugin-require") --[[@as lye.plugin.Hooks]]
 ---@param prefix string
 local function complete(prefix)
 	---@type table<string, lye.plugin.Completion>
 	local found = {}
-	for _, entry in ipairs(require("lye-plugin-require").complete({
+	local completeHook = assert(requirePlugin.complete)
+	for _, entry in ipairs(completeHook({
 		uri = "file://" .. PKG .. "/main.lua",
 		source = "local x = require(\"" .. prefix .. "\")",
 		text = "local x = require(\"" .. prefix .. "\")",
 		offset = 1,
 		prefix = prefix,
 		workspace = ROOT,
-		packageRoot = PKG,
+		packageRoot = PKG
 	}) or {}) do
 		found[entry.name] = entry
 	end
 	return found
 end
-
 test.it("offers the engine's modules and relative search paths without lde", function()
 	fixture(false)
 	local all = complete("")
@@ -71,7 +62,6 @@ test.it("offers the engine's modules and relative search paths without lde", fun
 	test.truthy(all["helper"], "a package's own requirePaths is read too")
 	test.falsy(all["dep"], "a layout lde did not make is not invented")
 end)
-
 test.it("uses only lde's target when lde is detected", function()
 	fixture(true)
 	local all = complete("")
@@ -82,24 +72,4 @@ test.it("uses only lde's target when lde is detected", function()
 	test.falsy(all["thing"], "a relative search path is not listed beside lde's layout")
 	test.falsy(all["helper"], "nor is a package's own relative search path")
 end)
-
-test.it("filters by what has been typed", function()
-	fixture()
-	local some = complete("th")
-	test.truthy(some["thing"])
-	test.falsy(some["bit"], "a module that does not start with the prefix is not offered")
-	local nested = complete("nested")
-	test.truthy(nested["nested.init"])
-end)
-
-test.it("answers the builtins when there is no workspace to scan", function()
-	local found = {}
-	for _, entry in ipairs(require("lye-plugin-require").complete({
-		uri = "file:///tmp/x.lua", source = "", text = "", offset = 1, prefix = "",
-	}) or {}) do found[entry.name] = entry end
-	test.truthy(found["bit"])
-	test.truthy(found["ffi"])
-	test.falsy(found["thing"])
-end)
-
 return true

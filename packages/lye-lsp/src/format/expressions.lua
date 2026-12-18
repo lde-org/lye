@@ -55,6 +55,7 @@ end
 ---@param parentLevel integer?
 ---@param isRight boolean?
 ---@param parentOp string?
+---@return nil
 function Printer:writeOperand(index, indent, parentLevel, isRight, parentOp)
 	if not index then return end
 	local tree = self.tree
@@ -93,6 +94,7 @@ end
 ---@param index integer?
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeExpression(index, indent)
 	self:writeOperand(index, indent, nil, false, nil)
 end
@@ -128,6 +130,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeCommentedExpression(id, indent)
 	local tree = self.tree
 	local kind = tree:kind(id)
@@ -238,6 +241,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writePlainExpression(id, indent)
 	local tree = self.tree
 	local kind = tree:kind(id)

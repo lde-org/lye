@@ -1,0 +1,23 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-engine",
+	"version": "0.1.0",
+	"description": "Incremental query layer and editor facade for lye",
+	"dependencies": {
+		"lye-types": { "path": "../lye-types" },
+		"lye-parser": { "path": "../lye-parser" },
+		"lye-lexer": { "path": "../lye-lexer" },
+		"lye-doc": { "path": "../lye-doc" },
+		"lye-skeleton": { "path": "../lye-skeleton" },
+		"lye-signature": { "path": "../lye-signature" },
+		"lye-resolve": { "path": "../lye-resolve" },
+		"lye-lower": { "path": "../lye-lower" },
+		"lye-check": { "path": "../lye-check" },
+		"lye-cdef": { "path": "../lye-cdef" },
+		"lye-prelude": { "path": "../lye-prelude" },
+		"lye-defs": { "path": "../lye-defs" }
+	},
+	"devDependencies": {
+		"lde-test": { "path": "../../../lde/packages/lde-test" }
+	}
+}

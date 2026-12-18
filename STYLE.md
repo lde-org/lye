@@ -82,7 +82,9 @@ Do write `---@type` for a local whose type inference fails or is ambiguous
 (for example, a table built from dynamic keys). Do NOT write `---@type` for
 values the language server already infers.
 
-Do NOT use `---@param` to repeat an inferred type. Do NOT annotate the obvious.
+Do annotate every function's parameters and return values, even where inference could find
+them: the annotation is the contract other files are checked against, and it lets them be
+checked without reading the body.
 
 Do use `---@cast` to narrow a type after a runtime check. Do NOT cast to
 silence real type errors. Fix the error instead.

@@ -2,6 +2,7 @@
 	Module, package and plugin resolution for a document URI.
 ]]
 
+local fs = require("fs")
 local framework = require("lye-framework")
 local position = require("lye-framework.position")
 local json = require("lye-json")
@@ -19,32 +20,112 @@ local packages = {}
 ---@param from string? the document the completion is for, which says which layout it uses
 ---@return { name: string, path: string?, detail: string? }[]
 function packages.moduleNames(server, prefix, from)
-	local declarations = server.declarations
-	if not declarations then return {} end
-	return declarations:moduleNames(prefix, from)
+	local analyzer = require("lye-engine")
+	local sourcePaths = require("lye-lsp.language.source_paths")
+	---@type { name: string, path: string?, detail: string? }[]
+	local found = {}
+	---@type table<string, boolean>
+	local seen = {}
+	---@param name string
+	---@param path string?
+	---@param detail string?
+	local function addModule(name, path, detail)
+		found[#found + 1] = { name = name, path = path, detail = detail }
+	end
+	local root = from and server.server:rootFor(from) or server.server.rootPath
+	local usesLde = from ~= nil and packages.packageRoot(server, from) ~= nil
+	if not usesLde and root and root ~= "" then
+		usesLde = fs.exists(root .. "/lde.json")
+	end
+	if root and root ~= "" and not usesLde and from ~= nil then
+		for _, file in ipairs(analyzer.workspaceFiles(from)) do
+			local name = sourcePaths.moduleName(root, file.path)
+			if name and name:sub(1, #prefix) == prefix and not seen[name] then
+				seen[name] = true
+				addModule(name, file.path, nil)
+			end
+		end
+	end
+	local definitions = server:definitionIndex()
+	for name in pairs(definitions.modules) do
+		if name:sub(1, #prefix) == prefix and not seen[name] then
+			seen[name] = true
+			addModule(name, nil, "LuaJIT")
+		end
+	end
+	table.sort(found, function(left, right) return left.name < right.name end)
+	return found
 end
 
---- The file a module name resolves to, without the declarations layer: the search paths a project
---- declared, the layouts the workspace builds, and the engine's own modules.
+--- A builtin module's path from the engine's own prelude, without building the whole definitions
+--- index. A name the prelude does not know falls through to the definition index below.
+---@param server lye.Server
+---@param name string
+---@param from string?
+---@return string?
+local function builtinModulePath(server, name, from)
+	local names = from and server.names and server.names[from]
+	local file = names and rawget(names, "file")
+	local ws = file and file.ws
+	local prelude = ws and ws.sig and ws.sig.prelude
+	if prelude ~= nil and prelude.modules ~= nil and prelude.modules[name] ~= nil then
+		local definitionsIndex = require("lye-lsp.definitions")
+		return definitionsIndex.pathFor(require("lye-defs"), name)
+	end
+	return nil
+end
+
+--- The file a module name resolves to before feature guards: the engine's module resolver
+--- answers every workspace, package and lde layout; a builtin's generated definition file is the
+--- only path the resolver does not own.
+---@param server lye.Server
+---@param name string
+---@param from string?
+---@return string?
+local function moduleFileCandidate(server, name, from)
+	local analyzer = require("lye-engine")
+	local found = from and analyzer.modulePath(from, name) or nil
+	if found then return found end
+	local lazyBuiltin = builtinModulePath(server, name, from)
+	if lazyBuiltin then return lazyBuiltin end
+	local builtin = server:definitionIndex().modules[name]
+	return builtin and builtin.path or nil
+end
+
+--- The file a module name resolves to, without the declarations layer: the engine's resolver
+--- plus a builtin's generated definition file.
 ---@param server lye.Server
 ---@param name string
 ---@param from string? the document the require is written in
+---@param guard lye.platform.Guard?
 ---@return string?
-function packages.moduleFile(server, name, from)
-	local declarations = server.declarations
-	if not declarations then return nil end
-	return declarations:moduleFile(name, from)
+function packages.moduleFile(server, name, from, guard)
+	local found = moduleFileCandidate(server, name, from)
+	if not found then return nil end
+	local workspaceRoot = from and server.server:rootFor(from) or server.server.rootPath
+	if features.disabledDependency(from and packages.packageRoot(server, from), name, workspaceRoot, guard) then
+		return nil
+	end
+	if features.isInactiveFile(found, workspaceRoot, guard) then return nil end
+	return found
 end
 
 --- Why a module a feature flag gated is not found, naming the flags that would open it.
 ---@param server lye.Server
 ---@param name string
 ---@param from string? the document the require is written in
+---@param guard lye.platform.Guard?
 ---@return string? message
-function packages.unavailableMessage(server, name, from)
-	local declarations = server.declarations
-	if not declarations then return nil end
-	return declarations:moduleUnavailableMessage(name, from)
+function packages.unavailableMessage(server, name, from, guard)
+	local workspaceRoot = from and server.server:rootFor(from) or server.server.rootPath
+	local owner = from and packages.packageRoot(server, from)
+	local reason = features.unavailableMessage(owner, name, workspaceRoot, guard)
+	if reason then return reason end
+	local found = moduleFileCandidate(server, name, from)
+	if not found then return nil end
+	local flags = features.inactiveFileFlags(found, workspaceRoot, guard)
+	if not flags then return nil end
+	return features.message(name, flags)
 end
 
 --- The directory of the lde package a document belongs to: the nearest one above it that declares
@@ -52,6 +133,7 @@ end
 --- lde resolves within, and everything it can `require` is linked into that package's `target/`.
 ---@param server lye.Server
 ---@param uri string?
+---@return string?
 function packages.packageRoot(server, uri)
 	local root = server.server.rootPath
 	if not uri or not root then return nil end
@@ -74,48 +156,6 @@ function packages.packageRoot(server, uri)
 		server.packageRoots[at] = false
 		at = at:match("^(.*)/[^/]+$")
 	end
-end
-
---- The search paths a document's project declares, each with `?` where the module name goes. Two
---- files are read, the package's and the workspace's, because a monorepo may have its own idea of
---- where a shared library lives and a package may have another.
----@param server lye.Server
----@param uri string?
----@return string[]
-function packages.requirePaths(server, uri)
-	local out = {}
-	local seen = {}
-	-- The decoded config is a table whose fields the project names. Reading it through a typed
-	-- parameter keeps the JSON value's own `any` out of every pattern it lists.
-	---@param config table<unknown, unknown>
-	---@param dir string
-	---@param patterns string[]
-	local function addRequirePaths(config, dir, patterns)
-		local listed = config.requirePaths
-		if type(listed) ~= "table" then return end
-		for _, pattern in ipairs(listed) do
-			if type(pattern) == "string" and pattern ~= "" then
-				-- A pattern is written the way `package.path` writes one; an absolute one is left
-				-- alone and a relative one is read from the file that declared it.
-				patterns[#patterns + 1] = pattern:sub(1, 1) == "/" and pattern or (dir .. "/" .. pattern)
-			end
-		end
-	end
-	---@param dir string?
-	local function read(dir)
-		if not dir or seen[dir] then return end
-		seen[dir] = true
-		local handle = io.open(dir .. "/lye.json", "rb")
-		if not handle then return end
-		local written = handle:read("*a")
-		handle:close()
-		local ok, config = pcall(require("lye-json").decode, written)
-		if not ok or type(config) ~= "table" then return end
-		addRequirePaths(config, dir, out)
-	end
-	read(packages.packageRoot(server, uri))
-	read(server.server:rootFor(uri))
-	return out
 end
 
 --- Whether a document is an inactive module of its package: no flag claiming it is active for the
@@ -145,6 +185,7 @@ end
 --- `---@meta` file does, and the analyzer holds it to its annotations rather than to a body.
 ---@param server lye.Server
 ---@param uri string
+---@return boolean
 function packages.isDefinition(server, uri)
 	return uri:match("%.d%.lua$") ~= nil
 end
@@ -186,6 +227,7 @@ end
 --- loaded again on every keystroke is code that is loaded for nothing.
 ---@param server lye.Server
 ---@param uri string?
+---@return lye.plugin.Spec[]
 function packages.plugins(server, uri)
 	local root = packages.packageRoot(server, uri) or server.server.rootPath
 	server.plugins_ = server.plugins_ or {}
@@ -322,29 +364,17 @@ end
 --- the text it was read from, and that pair is the document's own.
 ---@param server lye.Server
 ---@param index lye.framework.LineIndex?
+---@return lye.View?
 function packages.viewOf(server, index)
 	return index and server.viewByIndex and server.viewByIndex[index] or nil
-end
-
---- What `require("name")` is: the type the module file returns, analysed once and kept until its
---- text changes.
----@param server lye.Server
----@param name string
----@param from string? the document the require is written in, which is what says which package it
---- resolves within
----@return lye.Type?
----@param server lye.Server
-function packages.moduleType(server, name, from)
-	local modules = server.modules
-	if not modules then return nil end
-	return modules:type(name, from, packages.target(server, from))
 end
 
 --- Where this session keeps what it works out: the workspace the editor opened, so a second
 --- editor on the same project reads what the first one worked out. A run that named a directory —
 --- `LYE_CACHE_DIR`, or the command line — has said where it wants everything, and this leaves it
 --- there.
----@param server lye.Server
+---@param server lye.Server|lye.Host
+---@return nil
 function packages.useWorkspaceCache(server)
 	local root = server.server.rootPath
 	local isKnown = root ~= nil and root ~= ""

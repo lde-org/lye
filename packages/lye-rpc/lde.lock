@@ -18,6 +18,9 @@
 		"lye-json": {
 			"path": "../lye-json"
 		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
 		"path": {
 			"branch": "master",
 			"commit": "72c972d5818a2b496666e00103f4d1b582c728fa",
@@ -34,6 +37,6 @@
 			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "bc0408254f198908",
+	"manifestHash": "18dbd650db160553",
 	"version": "1"
 }

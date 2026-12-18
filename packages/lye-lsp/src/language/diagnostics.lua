@@ -4,7 +4,7 @@
 
 local framework = require("lye-framework")
 local json = require("lye-json")
-local directives = require("lye-analyzer.directives")
+local directives = require("lye-doc.directives")
 local config = require("lye-lsp.config")
 local views = require("lye-lsp.language.views")
 local packages = require("lye-lsp.language.packages")
@@ -12,6 +12,55 @@ local positions = require("lye-lsp.language.positions")
 
 
 local diagnostics = {}
+
+--- Whether the client wants notes beside the message rather than appended to it.
+---@param server { clientCapabilities: unknown?, server: { clientCapabilities: unknown? }? }
+---@return boolean
+local function relatedInformationSupported(server)
+	local capabilities = server.clientCapabilities
+		or (server.server and server.server.clientCapabilities)
+	if type(capabilities) ~= "table" then return false end
+	local textDocument = capabilities.textDocument
+	if type(textDocument) ~= "table" then return false end
+	local publish = textDocument.publishDiagnostics
+	if type(publish) ~= "table" then return false end
+	return publish.relatedInformation == true
+end
+
+--- Put each entry's notes where this client can read them: related information when it asks for
+--- it, and otherwise the message's own following lines. Both are computed from the first-line
+--- message, so the unknown-type dedupe has already run.
+---@param items lye.lsp.Diagnostic[]
+---@param uri string
+---@param supported boolean
+---@return nil
+local function attachNotes(items, uri, supported)
+	for index = 1, #items do
+		local item = items[index]
+		local notes = item.notes
+		item.notes = nil
+		if notes ~= nil and #notes > 0 then
+			if supported then
+				local information = json.array()
+				for noteIndex = 1, #notes do
+					local note = notes[noteIndex]
+					information[#information + 1] = {
+						location = { uri = uri, range = item.range },
+						message = note.kind .. ": " .. note.text,
+					}
+				end
+				item.relatedInformation = information
+			else
+				local message = item.message or ""
+				for noteIndex = 1, #notes do
+					local note = notes[noteIndex]
+					message = message .. "\n" .. note.kind .. ": " .. note.text
+				end
+				item.message = message
+			end
+		end
+	end
+end
 
 ---@param server lye.Server
 ---@param uri string
@@ -26,26 +75,50 @@ function diagnostics.diagnosticItems(server, uri, result)
 	local names = server.names[uri]
 	-- The analysis keeps its combined list beside the tree; a tree handed in from elsewhere has
 	-- only the parser's own problems, which is what `diagnostics` holds.
-	local entries = server.analysisDiagnostics[result] or result.diagnostics
-	-- A directive in the document and the workspace's policy are applied here rather than in the
-	-- analyzer: the same analysis then serves every policy, and changing `lye.json` does not cost
-	-- a re-analysis.
+	local entries = names ~= nil and views.combinedDiagnostics(server, uri, result, names)
+		or server.analysisDiagnostics[result] or result.diagnostics
 	entries = directives.apply(entries, text, names and names.doc, diagnostics.diagnosticsPolicy(server, uri))
-	local diagnostics = json.array()
+	local items = json.array()
 	for _, entry in ipairs(entries) do
-		diagnostics[#diagnostics + 1] = {
-			range = positions.toRange(server, text, index, entry.start, entry.stop),
+		local record = entry
+		items[#items + 1] = {
+			range = positions.toRange(server, text, index, record.start, record.stop),
 			-- The severity the analysis gave it: a syntax error has none and is the loudest, and
 			-- an unused local is a warning. Publishing everything as an error is how a warning
 			-- becomes a red squiggle.
-			severity = entry.severity or 1,
-			code = entry.code or "syntax",
+			severity = record.severity or 1,
+			code = record.code or "syntax",
 			source = "lye",
-			message = entry.message,
+			message = record.message,
+			notes = record.notes,
+			data = record.data,
 		}
 	end
-	return diagnostics, document
+	-- One annotation name is one finding: a file-level query may publish it at the file start
+	-- and the body check at the declaration. Keep the declaration answer.
+	local nonzero = {}
+	for _, item in ipairs(items) do
+		if item.code == "unknown-type"
+			and not (item.range.start.line == 0 and item.range.start.character == 0) then
+			nonzero[item.message] = true
+		end
+	end
+	if next(nonzero) ~= nil then
+		local kept = json.array()
+		for _, item in ipairs(items) do
+			if not (item.code == "unknown-type" and item.range.start.line == 0
+				and item.range.start.character == 0 and nonzero[item.message]) then
+				kept[#kept + 1] = item
+			end
+		end
+		items = kept
+	end
+	attachNotes(items, uri, relatedInformationSupported(server))
+	return items, document
 end
+
+diagnostics.attachNotes = attachNotes
+diagnostics.relatedInformationSupported = relatedInformationSupported
 
 --- The workspace's diagnostic policy for a document: its package's `lye.json`, then the
 --- workspace's. Kept out of the analysis so a configuration change is a re-report rather than a
@@ -54,7 +127,10 @@ end
 ---@param uri string?
 ---@return lye.DiagnosticPolicy?
 function diagnostics.diagnosticsPolicy(server, uri)
-	local settings = config.forPath(uri and packages.packageRoot(server, uri), server.server.rootPath)
+	-- The workspace that holds the document, not the first root the session opened: a multi-root
+	-- session reads each document under the policy of the folder it belongs to.
+	local workspaceRoot = uri ~= nil and server.server:rootFor(uri) or server.server.rootPath
+	local settings = config.forPath(uri and packages.packageRoot(server, uri), workspaceRoot)
 	return config.policy(settings)
 end
 
@@ -62,6 +138,7 @@ end
 --- and the package answers are about folders and are read again.
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return nil
 function diagnostics.workspaceFoldersChanged(server, params)
 	local event = params.event or {}
 	local removed = {}
@@ -85,19 +162,16 @@ function diagnostics.workspaceFoldersChanged(server, params)
 		end
 	end
 	server.server.rootPaths = roots
-	server.server.rootPath = roots[1]
+	if roots[1] ~= nil then server.server.rootPath = roots[1] end
 	server.workspace = nil
-	server.known = nil
-	server.packageNames = nil
-	server.declarations:setRoots(roots)
 	server.workspaceIndex:clear()
-	server.modules:clear()
 	diagnostics.republishOpen(server)
 end
 
 --- Read every open document again under the policy now in force. A configuration change changes
 --- what is reported, not what was inferred.
 ---@param server lye.Server
+---@return nil
 function diagnostics.republishOpen(server)
 	if not server.server.documents then return end
 	for uri in pairs(server.server.documents.byUri) do
@@ -109,6 +183,7 @@ end
 ---@param server lye.Server
 ---@param uri string
 ---@param result lye.Tree
+---@return nil
 function diagnostics.publishDiagnostics(server, uri, result)
 	local diagnostics, document = diagnostics.diagnosticItems(server, uri, result)
 	if not diagnostics or not document then return end
@@ -135,9 +210,16 @@ function diagnostics.onTextDocumentDiagnostic(server, params)
 	if not uri then return { kind = "full", items = json.array() } end
 	---@type lye.Tree?
 	local result = server.analysis[uri]
-	if not result then result = views.analyze(server, uri) end
-	if not result then return { kind = "full", items = json.array() } end
-	---@cast result lye.Tree
+	local names = server.names and server.names[uri]
+	local file = names and names.file
+	if file ~= nil and (file.checkPending == true or file.bodiesReleased == true) then
+		-- A pull is a final answer. A deferred layout leaves its body checks to the idle cursor,
+		-- and whether that cursor reached this document before the request is a property of the
+		-- machine's load, not of the file. Finish the checks here.
+		result = views.analyze(server, uri, nil, false) or result
+	end
+	if result == nil then result = views.analyze(server, uri) end
+	if result == nil then return { kind = "full", items = json.array() } end
 	local items, document = diagnostics.diagnosticItems(server, uri, result)
 	if not items or not document then return { kind = "full", items = json.array() } end
 	return {
@@ -145,61 +227,6 @@ function diagnostics.onTextDocumentDiagnostic(server, params)
 		resultId = uri .. ":" .. tostring(document.version or 0),
 		items = items,
 	}
-end
-
---- Workspace pull diagnostics: check every Lua file under the workspace root and return the
---- findings grouped by URI. This is the editor-visible equivalent of `lye check`.
----@param server lye.Server
----@param params lye.lsp.Params
----@return unknown
-function diagnostics.onWorkspaceDiagnostic(server, params)
-	local roots = server.server.rootPaths or { server.server.rootPath }
-	local check = require("lye-lsp.check")
-	local report = require("lye-lsp.report")
-	local collector = report.collect()
-	---@type string[]
-	local paths = {}
-	for _, root in ipairs(roots) do
-		if root then
-			for _, path in ipairs(check.expand({ root })) do paths[#paths + 1] = path end
-		end
-	end
-	if #paths == 0 then return { items = json.array() } end
-	check.files(paths, collector)
-	local byUri = {}
-	for _, entry in ipairs(collector.collect or {}) do
-		if entry.line and entry.column and not entry.err then
-			local path = entry.path
-			---@cast path string
-			local absolute = path:sub(1, 1) == "/" or path:sub(1, 1) == "\\"
-			or path:match("^%a:[/\\]") ~= nil
-			if not absolute then
-				local base = server.server:rootFor("file://" .. path)
-				or (server.server.rootPaths or {})[1] or server.server.rootPath
-				if base then path = base .. "/" .. path:gsub("^%./", "") end
-			end
-			local uri = "file://" .. path
-			local item = {
-				range = {
-					start = { line = entry.line - 1, character = entry.column - 1 },
-					["end"] = { line = entry.line - 1, character = entry.column },
-				},
-				severity = entry.severity or 1,
-				source = "lye",
-				message = entry.message,
-			}
-			local list = byUri[uri]
-			if not list then list = json.array(); byUri[uri] = list end
-			list[#list + 1] = item
-		end
-	end
-	local items = json.array()
-	for uri, diagnostics in pairs(byUri) do
-		items[#items + 1] = {
-			uri = uri, version = nil, kind = "full", resultId = uri, items = diagnostics,
-		}
-	end
-	return { items = items }
 end
 
 return diagnostics

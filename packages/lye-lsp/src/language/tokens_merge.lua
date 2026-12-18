@@ -18,7 +18,9 @@ function tokenMerge.merge(spans, asked, view)
 	-- Every span in the editor's own offsets, in order, with what a plugin coloured cut out of what
 	-- the walk found: a `%d` inside a string is a conversion, and the string is written around it.
 	-- Flat from the start, because this list is the other half of what a colour cache holds.
-	local flat, total
+	---@type (integer|string)[]
+	local flat = {}
+	local total = 0
 	if view.map:isEmpty() then
 		-- The walk's offsets are already the editor's: plugin spans are the only thing that can
 		-- cut them, and that overlay is merged in one pass over both lists.
@@ -51,18 +53,14 @@ function tokenMerge.merge(spans, asked, view)
 			pieces[pieceCount - 1], pieces[pieceCount] = kind, modifiers or 0
 		end
 		for index = 1, #spans, 4 do
-			local spanFrom, spanTo = spans[index], spans[index + 1]
-			local spanKind, spanMods = spans[index + 2], spans[index + 3]
-			---@cast spanFrom integer
-			---@cast spanTo integer
-			---@cast spanKind string
-			---@cast spanMods integer
+			local spanFrom = spans[index] --[[@as integer]]
+			local spanTo = spans[index + 1] --[[@as integer]]
+			local spanKind = spans[index + 2] --[[@as string]]
+			local spanMods = spans[index + 3] --[[@as integer]]
 			-- What lye read out of the text a plugin wrote has nowhere to be pointed at: `---@type
 			-- number` exists in the lowered text, not in the line the reader wrote.
 			if not view.map:rangeIsWritten(spanFrom, spanTo) then
 				local from, to = sourceMap.originalRange(view.map, spanFrom, spanTo)
-				---@cast from integer
-				---@cast to integer
 				local at = from
 				while at <= to do
 					local asked = askedKind[at]
@@ -92,18 +90,22 @@ function tokenMerge.merge(spans, asked, view)
 
 		-- Sorting the flat list in place would need an order over four fields; sorting the positions
 		-- of its spans is one small array and keeps the spans themselves flat.
+		---@type integer[]
 		local order = {}
 		total = pieceCount / 4
 		for index = 1, total do order[index] = index end
 		table.sort(order, function(left, right)
 			local leftAt, rightAt = (left - 1) * 4, (right - 1) * 4
-			local leftFrom, rightFrom = pieces[leftAt + 1], pieces[rightAt + 1]
+			local leftFrom = pieces[leftAt + 1] --[[@as integer]]
+			local rightFrom = pieces[rightAt + 1] --[[@as integer]]
 			if leftFrom ~= rightFrom then return leftFrom < rightFrom end
-			return pieces[leftAt + 2] > pieces[rightAt + 2]
+			local leftTo = pieces[leftAt + 2] --[[@as integer]]
+			local rightTo = pieces[rightAt + 2] --[[@as integer]]
+			return leftTo > rightTo
 		end)
 		flat = {}
 		for index = 1, total do
-			local fromAt, toAt = (order[index] - 1) * 4, (index - 1) * 4
+			local fromAt, toAt = (assert(order[index]) - 1) * 4, (index - 1) * 4
 			flat[toAt + 1], flat[toAt + 2] = pieces[fromAt + 1], pieces[fromAt + 2]
 			flat[toAt + 3], flat[toAt + 4] = pieces[fromAt + 3], pieces[fromAt + 4]
 		end

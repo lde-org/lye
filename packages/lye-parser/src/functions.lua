@@ -61,7 +61,13 @@ local function skipInlineType(self)
 			if depth > 0 then depth = depth - 1 end
 		elseif depth == 0
 			and (text == "," or text == "=" or text == "end" or text == "do") then
-			break
+			-- A function type's return list starts after `):`/`) ->`; its commas separate
+			-- results, not the next declaration, and run to the enclosing delimiter.
+			local written = from and self.source:sub(from, starts[token] - 1) or ""
+			local functionType = written:match("^%s*fn?%s*") ~= nil
+			local returnsList = functionType
+				and (written:find("%)%s*:") ~= nil or written:find("%)%s*%-%>") ~= nil)
+			if text ~= "," or not returnsList then break end
 		elseif not isTypeToken(self, token) then
 			break
 		end
@@ -109,6 +115,8 @@ local function new(parseExpression)
 	local parseName = tokens.parseName
 	local pushScope, popScope = build.pushScope, build.popScope
 	local declare = build.declare
+	local activateDeclaration = build.activateDeclaration
+	local pushFunction, popFunction = build.pushFunction, build.popFunction
 
 	--- A function body, from `(` to `end`. The name and the `local` marker are known by the caller
 	--- before the body is read, so they are passed in and written at emission: no patch follows.
@@ -125,12 +133,18 @@ local function new(parseExpression)
 		-- declares its name outside the scope that holds its parameters and body, so the name stays
 		-- visible after the declaration. Opening it at the statement put the name inside it.
 		local paramsStart = self.starts[self.index]
+		local openIndex = self.index
 		expect(self, "(")
 		pushScope(self, paramsStart)
+		pushFunction(self)
 		local params = {}
 		if isMethod then
-			local implicit = declare(self, "self", "param", self.index)
+			-- The `(` is the implicit receiver's own span. Declaring it at `self.index` after the
+			-- expect gave it the first parameter's span, so every start-keyed map kept the
+			-- parameter and a hover on `self` read the parameter's type.
+			local implicit = declare(self, "self", "param", openIndex)
 			tree:setDeclarationImplicit(implicit)
+			activateDeclaration(self, implicit)
 			params[#params + 1] = implicit
 		end
 
@@ -157,6 +171,7 @@ local function new(parseExpression)
 			local nameText, token = parseName(self)
 			if nameText and token then
 				local param = declare(self, nameText, "param", token)
+				activateDeclaration(self, param)
 				params[#params + 1] = param
 				-- A definition file writes the type where a caller reads it: `function f(n: number)`.
 				if self.definition then
@@ -199,13 +214,23 @@ local function new(parseExpression)
 		if isMethod then tree:setFlag(index, FLAG.METHOD) end
 		if isLocal then tree:setFlag(index, FLAG.LOCAL) end
 		if isStatementForm then tree:setFlag(index, FLAG.FUNCTION_STATEMENT) end
-		if name then tree:setFunctionName(index, name) end
+		if name then
+			tree:setFunctionName(index, name)
+			-- A plain `function f()` statement is the write half of a forward declaration:
+			-- `local f; function f() end`. The statement node carries the binding so a consumer
+			-- does not have to reconstruct it from a name.
+			if isStatementForm and not name:find("[%.:]") then
+				local nameId = tree:intern(name)
+				tree.binding[index] = self.names[nameId] or 0
+			end
+		end
 		if generics then tree:setInlineGenerics(index, generics) end
 		tree:setParameters(index, params)
 		tree:setBodyStatements(index, bodyStatements)
 		tree:setBodySpan(index, bodyStart, bodyStop)
 		tree:setInlineReturns(index, inlineReturns, inlineReturnsStart, inlineReturnsStop)
 		tree:setInlineVariadic(index, inlineVariadic, inlineVariadicStart, inlineVariadicStop)
+		popFunction(self, index)
 		-- Set last, since parsing the body overwrites it.
 		self.lastKind = "function"
 		return index

@@ -1,0 +1,44 @@
+name: Check
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: lde-org/setup-lde@v2
+        with:
+          version: nightly
+
+      - name: Cold self-check with the current source
+        # The output is the cold half of the cache-parity gate below. `lye check` exits 0 clean,
+        # 1 on findings and 2 on a crash, so a zero-findings self-check is enforced by the exit
+        # code alone.
+        shell: bash
+        run: |
+          set -o pipefail
+          lde run -C packages/lye-lsp src/main.lua check "$PWD" --cache "$RUNNER_TEMP/lye-cache" --no-color 2>&1 | tee "$RUNNER_TEMP/lye-cold.out"
+
+      - name: Persisted cache parity
+        run: tools/cache-parity.sh --cache "$RUNNER_TEMP/lye-cache" --cold-output "$RUNNER_TEMP/lye-cold.out" "$PWD"
+
+  # Runs after the self-check so PRs and workflow_call callers get both.
+  test:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: lde-org/setup-lde@v2
+        with:
+          version: nightly
+
+      - name: Run the test suite
+        run: lde test --jobs 1

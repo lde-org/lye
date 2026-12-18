@@ -6,7 +6,6 @@
 	`BrainFuck`, whose conditionals read one instruction off the front of the program.
 
 	    lye check tools/type-brainfuck.lua
-	    ROUNDS=20 lde run -C packages/lye-lsp tools/bench.lua tools/type-brainfuck.lua
 
 	`SetTable` replaces one cell through a mapped type and `Append` grows the loop stack. Alias
 	arguments are canonicalized when they are read, so a recursive step carries the current table

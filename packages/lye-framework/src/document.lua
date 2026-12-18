@@ -61,7 +61,45 @@ function Document:applyChange(change, encoding)
 	)
 	if to < from then from, to = to, from end
 
-	self:setText(self.text:sub(1, from - 1) .. (change.text or "") .. self.text:sub(to), self.version)
+	local inserted = change.text or ""
+	local removed = self.text:sub(from, to - 1)
+	local newText = self.text:sub(1, from - 1) .. inserted .. self.text:sub(to)
+	local index = self.lineIndex
+	-- A change that stays on one line keeps every later line start and only moves it by the length
+	-- difference. A CRLF pair split by the change is not one line: `\r` before the edit or a line
+	-- break at its end means the terminator itself moved, so the whole index is read again.
+	local before = from > 1 and self.text:byte(from - 1) or nil
+	local after = self.text:byte(to)
+	if not removed:find("[\r\n]") and not inserted:find("[\r\n]")
+		and before ~= 13 and after ~= 10 and after ~= 13 then
+		local line = position.lineAt(index, from) + 1
+		local delta = #inserted - #removed
+		local oldStarts = index.starts
+		---@type integer[]
+		local starts = {}
+		for position = 1, line do starts[position] = oldStarts[position] end
+		for position = line + 1, #oldStarts do starts[position] = oldStarts[position] + delta end
+		-- The index is immutable: a reader may still hold the one this text was built with.
+		local wide
+		if index.wide ~= nil then
+			wide = {}
+			for number in pairs(index.wide) do wide[number] = true end
+		end
+		local isWide = false
+		for position = starts[line], (starts[line + 1] or (#newText + 1)) - 1 do
+			if newText:byte(position) >= 0x80 then isWide = true; break end
+		end
+		if isWide then
+			wide = wide or {}
+			wide[line] = true
+		elseif wide ~= nil then
+			wide[line] = nil
+		end
+		self.text = newText
+		self.lineIndex = { starts = starts, length = #newText, wide = wide }
+		return
+	end
+	self:setText(newText, self.version)
 end
 
 ---@class lye.framework.DocumentStore
@@ -69,6 +107,7 @@ end
 local DocumentStore = {}
 DocumentStore.__index = DocumentStore
 
+---@return lye.framework.DocumentStore
 function DocumentStore.new()
 	return setmetatable({ byUri = {} }, DocumentStore)
 end
@@ -77,6 +116,7 @@ end
 ---@param uri string
 ---@param text string
 ---@param version integer?
+---@return lye.framework.Document
 function DocumentStore:open(uri, text, version)
 	local document = Document.new(uri, text, version)
 	self.byUri[uri] = document
@@ -92,6 +132,7 @@ end
 
 ---@param self lye.framework.DocumentStore
 ---@param uri string
+---@return nil
 function DocumentStore:close(uri)
 	self.byUri[uri] = nil
 end
@@ -101,6 +142,7 @@ end
 ---@param changes lye.framework.Change[]
 ---@param encoding string
 ---@param self lye.framework.DocumentStore
+---@return lye.framework.Document?
 function DocumentStore:change(uri, version, changes, encoding)
 	local document = self.byUri[uri]
 	if not document then return nil end

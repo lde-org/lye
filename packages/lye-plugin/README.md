@@ -275,7 +275,7 @@ answer back. The server asks every plugin in workspace order and uses the first 
 
 These three started in the server. The `ffi` one is the proof that a plugin can carry a dialect
 all the way — parse, types and colours — and the tests that they still answer what they used to are
-in `lye-plugin`, `lye-analyzer` and `lye-lsp`.
+in `lye-plugin` and `lye-lsp`.
 
 ## Layout
 

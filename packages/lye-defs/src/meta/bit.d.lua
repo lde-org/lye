@@ -1,6 +1,7 @@
 ---@meta bit
 
 ---@class bitlib
+---@type bitlib
 bit = {}
 
 ---@nodiscard

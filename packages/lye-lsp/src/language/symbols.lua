@@ -4,11 +4,10 @@
 
 local position = require("lye-framework.position")
 local json = require("lye-json")
-local analyzer = require("lye-analyzer")
-local types = require("lye-doc.type")
+local analyzer = require("lye-engine")
+local types = require("lye-types")
 local plugin = require("lye-plugin")
-local syntax = require("lye-lsp.language.names")
-local expressions = require("lye-lsp.language.expressions")
+local syntax = require("lye-lsp.language.semantic_map")
 local definition = require("lye-lsp.language.definition")
 local packages = require("lye-lsp.language.packages")
 local positions = require("lye-lsp.language.positions")
@@ -18,6 +17,7 @@ local symbols = {}
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.SymbolTarget? target
 function symbols.symbolAt(server, params)
 	local uri, text, index, names, offset = positions.resolvePosition(server, params)
 	if not uri or not text or not index or not names or not offset then return nil end
@@ -66,8 +66,8 @@ function symbols.symbolAt(server, params)
 		local node = syntax.nodeAt(names, offset)
 		local tree = names.parser
 		if node and tree:field(node) == name and tree:target(node) then
-			local base = expressions.typeOfExpression(names, tree:target(node), offset)
-			target.owner = base and types.ownerOf(base) or nil
+			local base = syntax.typeOfExpression(names, tree:target(node), offset)
+			target.owner = base and analyzer.ownerOf(base) or nil
 		end
 		return target
 	end
@@ -89,7 +89,7 @@ function symbols.symbolAt(server, params)
 end
 
 --- Forward declaration: the places helper is defined below the target resolvers that use it.
----@type fun(server: lye.Server, text: string, index: lye.framework.LineIndex, variable: lye.analyzer.Variable): lye.lsp.Range[]
+---@type fun(server: lye.Server, text: string, index: lye.framework.LineIndex, variable: lye.engine.Variable): lye.lsp.Range[]
 local placesOf
 
 --- Every place a target is written. A local is answered from the analysis of its document; a
@@ -185,14 +185,14 @@ end
 --- references while it resolves them, so this is a lookup rather than a search.
 ---@param server lye.Server
 ---@param params lye.lsp.Params
----@return lye.analyzer.Variable?
----@return lye.analyzer.Result?
+---@return lye.engine.Variable?
+---@return lye.engine.Result?
 ---@return lye.Tree?
 local function targetAt(server, params)
 	local _, _, _, names, offset = positions.resolvePosition(server, params)
 	if not names or not offset then return nil, nil, nil end
 	local name = syntax.nameAt(names.parser, offset)
-	---@type lye.analyzer.Variable?
+	---@type lye.engine.Variable?
 	local variable = name and analyzer.lookupAt(names, name, offset)
 	return variable, names
 end
@@ -200,7 +200,7 @@ end
 ---@param server lye.Server
 ---@param text string
 ---@param index lye.framework.LineIndex
----@param variable lye.analyzer.Variable
+---@param variable lye.engine.Variable
 ---@return lye.lsp.Range[] ranges
 function placesOf(server, text, index, variable)
 	local ranges = json.array()
@@ -229,7 +229,9 @@ function symbols.onReferences(server, params)
 			local out = json.array()
 			for _, answer in ipairs(answers) do
 				local targetUri = answer.uri or uri
-				if targetUri == uri then
+				if targetUri ~= uri and not definition.usableLocation({ uri = targetUri, start = 0, stop = 0 }) then
+					-- A host-only module without a file cannot be opened; skip it.
+				elseif targetUri == uri then
 					out[#out + 1] = {
 						uri = uri,
 						range = positions.toRange(server, view.source, view.sourceIndex, answer.from, answer.to),
@@ -251,7 +253,9 @@ function symbols.onReferences(server, params)
 	local include = params.context == nil or params.context.includeDeclaration ~= false
 	local out = json.array()
 	for _, reference in ipairs(symbols.referencesTo(server, target, include)) do
-		out[#out + 1] = { uri = reference.uri, range = reference.range }
+		if definition.usableLocation({ uri = reference.uri, start = 0, stop = 0 }) then
+			out[#out + 1] = { uri = reference.uri, range = reference.range }
+		end
 	end
 	return out
 end
@@ -262,7 +266,7 @@ end
 ---@param server lye.Server
 ---@param text string
 ---@param lineIndex lye.framework.LineIndex
----@param names lye.analyzer.Result
+---@param names lye.engine.Result
 ---@param written string
 ---@return lye.lsp.Range[] ranges
 function symbols.placesOfType(server, text, lineIndex, names, written)
@@ -300,22 +304,22 @@ end
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.Highlight[]
 function symbols.onDocumentHighlight(server, params)
 	local uri, text, index, names, offset = positions.resolvePosition(server, params)
 	-- A type named in an annotation is not a name the parser sees: the annotation is one comment
 	-- token. What is highlighted is the name written there, wherever it is written again — a
 	-- client that is given nothing falls back to its own idea of a word, and its idea splits on
 	-- the dots a type name is made of.
-	local written = names and text and offset and syntax.nameInAnnotation(names, text, offset)
-	if written then
-		---@cast text string
-		---@cast index lye.framework.LineIndex
-		---@cast names lye.analyzer.Result
-		local out = json.array()
-		for _, range in ipairs(symbols.placesOfType(server, text, index, names, written)) do
-			out[#out + 1] = { range = range, kind = 2 }
+	if text ~= nil and index ~= nil and names ~= nil and offset ~= nil then
+		local written = syntax.nameInAnnotation(names, text, offset)
+		if written then
+			local out = json.array()
+			for _, range in ipairs(symbols.placesOfType(server, text, index, names, written)) do
+				out[#out + 1] = { range = range, kind = 2 }
+			end
+			if #out > 0 then return out end
 		end
-		if #out > 0 then return out end
 	end
 
 	local variable = targetAt(server, params)

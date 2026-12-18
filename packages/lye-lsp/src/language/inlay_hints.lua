@@ -5,8 +5,8 @@
 local json = require("lye-json")
 local position = require("lye-framework.position")
 local AST_KIND = require("lye-parser.ast").KIND
-local analyzer = require("lye-analyzer")
-local types = require("lye-doc.type")
+local analyzer = require("lye-engine")
+local types = require("lye-types")
 local TYPE_KIND = types.KIND
 local sourceMap = require("lye-lsp.language.source_map")
 local views = require("lye-lsp.language.views")
@@ -17,8 +17,10 @@ local HINT_LIMIT = 32
 
 local inlay_hints = {}
 
+---@param type integer
+---@return string?
 local function hintText(type)
-	local shown = types.display(type)
+	local shown = analyzer.display(type)
 	if #shown <= HINT_LIMIT then return shown end
 	if shown:sub(1, 1) == "{" then return nil end
 	local cut = shown:sub(1, HINT_LIMIT)
@@ -34,15 +36,19 @@ end
 --- string, a boolean or nil says its own type; a table shape, a call or an expression does not.
 ---@param tree lye.Tree
 ---@param node integer?
----@param initializer lye.Type?
+---@param initializer integer?
 local function literalInitializer(tree, node, initializer)
 	if node then
 		local kind = tree:kind(node)
-		if kind == AST_KIND.number or kind == AST_KIND.string or kind == AST_KIND.literal then
+		if kind == AST_KIND.number or kind == AST_KIND.string or kind == AST_KIND.literal
+			or kind == AST_KIND.table then
+			-- A table constructor is a shape whose type is the fields written in it. A hint that
+			-- clips the shape into a smaller table is worse than none, and one that says `table`
+			-- says nothing the initializer did not.
 			return true
 		end
 	end
-	if initializer then
+	if initializer and type(initializer) ~= "number" then
 		local kind = initializer:kind()
 		if kind == TYPE_KIND.number and initializer:value() ~= nil then return true end
 		if kind == TYPE_KIND.boolean and initializer:value() ~= nil then return true end
@@ -61,31 +67,31 @@ end
 --- The type a hint shows for a declaration that evolves. The name is written again below, so what
 --- it holds then is the type a reader wants; a literal that was one value widens to its base, and
 --- `0 | 1` becomes `number` rather than two literals nobody wants to read.
----@param variable lye.analyzer.Variable
----@param names lye.analyzer.Result
----@return lye.Type?
+---@param variable lye.engine.Variable
+---@param names lye.engine.Result
+---@return integer?
 local function evolvedHintType(variable, names)
-	if #variable.assignments == 0 then
-		return analyzer.typeAt(names, variable, variable.declaration:stop())
+	local offset = variable.declaration:stop()
+	if #variable.assignments > 0 then
+		local last = variable.assignments[#variable.assignments]
+		offset = last.at or offset
 	end
-	local held = variable.declared or variable.evolvedType or variable.initializer or types.mutable()
-	for _, assignment in ipairs(variable.assignments) do
-		if assignment.type then
-			held = types.combine(types.widenLiteral(held), types.widenLiteral(assignment.type))
-		end
-	end
-	return types.widenLiteral(held)
+	local held = analyzer.typeAt(names, variable, offset)
+	return held ~= nil and analyzer.widenLiterals(held) or nil
 end
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.InlayHint[]
 function inlay_hints.onInlayHint(server, params)
 	local uri = params.textDocument?.uri
 	---@type lye.framework.Document?
 	local document = uri and server.server.documents:get(uri)
-	local nameTable = server.names
-	local names = nameTable and uri and nameTable[uri]
-	if not uri or not document or not names then return json.array() end
+	if not uri or not document then return json.array() end
+	-- A document that has only been parsed has no variables yet; analyse it now, the way hover
+	-- does, rather than answering no hints for a file nobody has typed in.
+	local names = views.featureNames(server, uri, true)
+	if not names then return json.array() end
 
 	local view = packages.view(server, uri)
 	local text = views.textOf(server, uri)
@@ -103,7 +109,7 @@ function inlay_hints.onInlayHint(server, params)
 
 	local out = json.array()
 	local tree = names.parser
-	for _, variable in ipairs(names.variables) do
+	for _, variable in ipairs(analyzer.variables(names)) do
 		local declaration = variable.declaration
 		local value = declaration:valueIndex()
 		-- A function's own declaration is not a name whose type a reader has to guess, and the
@@ -141,6 +147,7 @@ end
 --- answer is the honest one.
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return unknown
 function inlay_hints.onInlineValue(server, params)
 	return json.array()
 end
@@ -181,7 +188,7 @@ function inlay_hints.compute(env)
 
 	local out = {}
 	local tree = names.parser
-	for _, variable in ipairs(names.variables) do
+	for _, variable in ipairs(analyzer.variables(names)) do
 		local declaration = variable.declaration
 		local value = declaration:valueIndex()
 		local isFunction = value ~= nil and tree:kind(value) == AST_KIND["function"]

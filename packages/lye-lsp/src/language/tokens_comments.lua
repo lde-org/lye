@@ -10,7 +10,9 @@ local tokenComments = {}
 ---@param text string
 ---@param annotations lye.doc.Annotation[]
 ---@param emitSpan fun(from: integer, to: integer, target: string, modifiers: integer?)
+---@return fun(token: lye.lexer.ffi.token, written: string)
 function tokenComments.emitter(text, annotations, emitSpan)
+	local documentationModifier = tokensLegend.TOKEN_MODIFIER.documentation --[[@as integer?]]
 	local annotationAt = 1
 	---@param token lye.lexer.ffi.token
 	---@param written string
@@ -85,7 +87,8 @@ function tokenComments.emitter(text, annotations, emitSpan)
 					local target = "variable"
 					if annotation.tag == "param" then
 						target = "parameter"
-					elseif annotation.tag == "class" or annotation.tag == "alias" then
+					elseif annotation.tag == "class" or annotation.tag == "alias" or annotation.tag == "opaque"
+						or annotation.tag == "generic" then
 						target = "type"
 					elseif annotation.tag == "field" and annotation.name then
 						-- `---@field [integer] T` names a key type rather than a field, and a key
@@ -94,12 +97,19 @@ function tokenComments.emitter(text, annotations, emitSpan)
 					end
 					carve(nameStart, nameStop, target)
 				end
-				---@type integer?
-				local typeStart = annotation.typeStart
-				---@type integer?
-				local typeStop = annotation.typeStop
-				if typeStart and typeStop then
-					tokensLegend.typeWords(text, typeStart, typeStop, carve)
+				local typeSpans = annotation.typeSpans
+				if typeSpans and #typeSpans > 0 then
+					for _, span in ipairs(typeSpans) do
+						tokensLegend.typeWords(text, span.start, span.stop, carve)
+					end
+				else
+					---@type integer?
+					local typeStart = annotation.typeStart
+					---@type integer?
+					local typeStop = annotation.typeStop
+					if typeStart and typeStop then
+						tokensLegend.typeWords(text, typeStart, typeStop, carve)
+					end
 				end
 			end
 		end
@@ -133,7 +143,7 @@ function tokenComments.emitter(text, annotations, emitSpan)
 		for _, span in ipairs(carved) do
 			if span.start > seen then
 				if span.start > cursor then
-					emitLines(cursor, span.start - 1, "comment", tokensLegend.TOKEN_MODIFIER.documentation)
+					emitLines(cursor, span.start - 1, "comment", documentationModifier)
 				end
 				emitLines(span.start, span.stop, span.target)
 				cursor = span.stop + 1
@@ -141,7 +151,7 @@ function tokenComments.emitter(text, annotations, emitSpan)
 			end
 		end
 		if cursor <= token.stop then
-			emitLines(cursor, token.stop, "comment", tokensLegend.TOKEN_MODIFIER.documentation)
+			emitLines(cursor, token.stop, "comment", documentationModifier)
 		end
 	end
 

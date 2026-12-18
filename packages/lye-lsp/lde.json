@@ -14,14 +14,14 @@
 		"lye-lexer": {
 			"path": "../lye-lexer"
 		},
+		"lye-types": {
+			"path": "../lye-types"
+		},
 		"lye-parser": {
 			"path": "../lye-parser"
 		},
 		"lye-rpc": {
 			"path": "../lye-rpc"
-		},
-		"lye-analyzer": {
-			"path": "../lye-analyzer"
 		},
 		"lye-doc": {
 			"path": "../lye-doc"
@@ -49,6 +49,9 @@
 		},
 		"threading": {
 			"path": "../../../threading"
+		},
+		"lye-engine": {
+			"path": "../lye-engine"
 		}
 	},
 	"devDependencies": {

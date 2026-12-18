@@ -2,6 +2,7 @@
 
 ---
 ---@class debuglib
+---@type debuglib
 debug = {}
 
 ---@class debuginfo
@@ -44,18 +45,21 @@ function debug.gethook(co?: thread) end
 ---Returns a table with information about a function.
 ---@overload fun(f: integer|function, what?: infowhat):debuginfo
 ---@nodiscard
-function debug.getinfo(thread: thread, f: integer|function, what?: infowhat): debuginfo end
+function debug.getinfo(a: thread|integer|function, b?: integer|function|infowhat, what?: infowhat): debuginfo end
 
 ---Returns the name and the value of the local variable with index `local` of the function at level `f` of the stack.
 ---@overload fun(f: integer|function, index: integer):string, any
 ---@return string name
 ---@return any    value
 ---@nodiscard
-function debug.getlocal(thread: thread, f: integer|function, index: integer) end
+function debug.getlocal(a: thread|integer|function, b?: integer|function, index?: integer) end
 
 ---Returns the metatable of the given value.
+---@generic T
+---@param object T
+---@return T["__metatable"]?
 ---@nodiscard
-function debug.getmetatable(object: any): lye.Metatable<any>? end
+function debug.getmetatable(object) end
 
 ---Returns the registry table.
 ---@nodiscard
@@ -81,12 +85,12 @@ function debug.setfenv<T>(object: T, env: table<string, any>): T end
 ---thread may be named first, which is the only difference between the two shapes.
 ---@overload fun(hook: fun(event: string, line: integer?)?, mask?: hookmask, count?: integer)
 ---@overload fun(thread: thread?, hook: fun(event: string, line: integer?)?, mask?: hookmask, count?: integer)
-function debug.sethook(thread: thread, hook: fun(event: string, line: integer?), mask: hookmask, count?: integer) end
+function debug.sethook(a: thread|(fun(event: string, line: integer?)?), b?: (fun(event: string, line: integer?)?)|hookmask, c?: hookmask|integer, count?: integer) end
 
 ---Assigns the `value` to the local variable with index `local` of the function at `level` of the stack.
 ---@overload fun(level: integer, index: integer, value: any):string
 ---@return string name
-function debug.setlocal(thread: thread, level: integer, index: integer, value: any) end
+function debug.setlocal(a: thread|integer, b?: integer, index?: integer, value?: any) end
 
 ---Sets the metatable for the given value to the given table (which can be `nil`).
 function debug.setmetatable(value: any, meta?: lye.Metatable<any>): boolean end

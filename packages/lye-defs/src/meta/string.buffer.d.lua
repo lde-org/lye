@@ -159,7 +159,7 @@ function buf:putf(format: string, ...: string.buffer.data): string.buffer end
 --- The stored reference is an anchor for the garbage collector and keeps the originally passed string or FFI cdata object alive.
 ---
 ---@overload fun(self:string.buffer, cdata:ffi.cdata*, len:integer):string.buffer
-function buf:set(str: string): string.buffer end
+function buf:set(str: string|ffi.cdata*, len?: integer): string.buffer end
 
 --- Reset (empty) the buffer. The allocated buffer space is not freed and may be reused.
 function buf:reset(): string.buffer end
@@ -313,7 +313,7 @@ function buffer.decode(str: string): nil|boolean|number|string|table end
 --- The optional table options sets various serialization options.
 ---
 ---@overload fun(options: string.buffer.serialization.opts):string.buffer
-function buffer.new(size?: integer, options?: string.buffer.serialization.opts): string.buffer end
+function buffer.new(size?: integer|string.buffer.serialization.opts, options?: string.buffer.serialization.opts): string.buffer end
 
 
 return buffer

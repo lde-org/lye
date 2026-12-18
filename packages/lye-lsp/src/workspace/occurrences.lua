@@ -39,37 +39,23 @@ local FLAG = {
 }
 occurrences.FLAG = FLAG
 
--- One name a file writes: where its occurrences start and where its text is kept.
----@class lye.ffi.occurrenceName: ffi.cdata*
----@field first number the first occurrence of this name
----@field count number how many occurrences the name has
----@field offset number where the name's text starts in the record's text
----@field length number how many bytes the name's text is
-
--- One place a name is written.
----@class lye.ffi.occurrence: ffi.cdata*
----@field name number the name's id — its position in the record's name table
----@field start number
----@field stop number
----@field flags number the `FLAG` bits
-
-pcall(ffi.cdef, [[
-	struct lye_occurrence_name {
+pcall(function() ffi.cdef[[
+	typedef struct {
 		uint32_t first;
 		uint32_t count;
 		uint32_t offset;
 		uint32_t length;
-	};
-	struct lye_occurrence {
+	} lye_occurrence_name;
+	typedef struct {
 		uint32_t name;
 		uint32_t start;
 		uint32_t stop;
 		uint8_t flags;
-	};
-]])
+	} lye_occurrence;
+]] end)
 
-local NAME_BYTES = ffi.sizeof("struct lye_occurrence_name")
-local OCCURRENCE_BYTES = ffi.sizeof("struct lye_occurrence")
+local NAME_BYTES = ffi.sizeof("lye_occurrence_name")
+local OCCURRENCE_BYTES = ffi.sizeof("lye_occurrence")
 local HEADER_BYTES = 16
 
 --- Pack one file's occurrences: the names it writes, sorted by hash, and each name's occurrences
@@ -81,7 +67,7 @@ local HEADER_BYTES = 16
 function occurrences.encode(tokens, annotations)
 	---@class lye.OccurrenceName
 	---@field name string
-	---@field hash ffi.cdata*
+	---@field hash ffi.uint64_t
 	---@field count integer
 	---@field starts number[]
 	---@field stops number[]
@@ -99,7 +85,7 @@ function occurrences.encode(tokens, annotations)
 	local function add(name, start, stop, flags)
 		local held = at[name]
 		if not held then
-			held = { name = name, hash = rapidhash.hash(name), count = 0, starts = {}, stops = {}, flags = {} }
+			held = { name = name, hash = rapidhash.hash(name) , count = 0, starts = {}, stops = {}, flags = {} }
 			at[name] = held
 			names[#names + 1] = held
 		end
@@ -121,7 +107,7 @@ function occurrences.encode(tokens, annotations)
 			if previous == "local" or previous == "const" or previous == "for" then
 				flags = bit.bor(flags, FLAG.declaration)
 			end
-			add(texts[index], token.start, token.stop, flags)
+			add(assert(texts[index]), token.start, token.stop, flags)
 		end
 		if token.kind ~= KIND.comment then previous = texts[index] end
 	end
@@ -129,7 +115,7 @@ function occurrences.encode(tokens, annotations)
 	for _, annotation in ipairs(annotations or {}) do
 		if annotation.name and annotation.nameStart then
 			local flags = FLAG.annotation
-			if annotation.tag == "class" or annotation.tag == "alias"
+			if annotation.tag == "class" or annotation.tag == "alias" or annotation.tag == "opaque"
 			or annotation.tag == "enum" or annotation.tag == "field" or annotation.tag == "param" then
 				flags = bit.bor(flags, FLAG.declaration)
 			end
@@ -179,9 +165,12 @@ function occurrences.encode(tokens, annotations)
 	header[1] = occurrences.VERSION
 	header[2] = nameCount
 	header[3] = occurrenceCount
+	---@type ffi.ptr<ffi.uint64_t>
 	local hashTable = ffi.cast("uint64_t*", buffer + hashesAt)
-	local nameTable = ffi.cast("struct lye_occurrence_name*", buffer + nameAt)
-	local occurrenceTable = ffi.cast("struct lye_occurrence*", buffer + occurrenceAt)
+	---@type ffi.ptr<lye_occurrence_name>
+	local nameTable = ffi.cast("lye_occurrence_name*", buffer + nameAt)
+	---@type ffi.ptr<lye_occurrence>
+	local occurrenceTable = ffi.cast("lye_occurrence*", buffer + occurrenceAt)
 	local textOffset = 0
 	local occurrenceIndex = 0
 	for index, held in ipairs(names) do
@@ -196,24 +185,16 @@ function occurrences.encode(tokens, annotations)
 		for at_ = 1, held.count do
 			local occurrence = occurrenceTable[occurrenceIndex]
 			occurrence.name = index - 1
-			occurrence.start = held.starts[at_]
-			occurrence.stop = held.stops[at_]
-			occurrence.flags = held.flags[at_]
+			occurrence.start = assert(held.starts[at_])
+			occurrence.stop = assert(held.stops[at_])
+			occurrence.flags = assert(held.flags[at_])
 			occurrenceIndex += 1
 		end
 	end
 	return ffi.string(buffer, total), ffi.string(buffer + hashesAt, nameCount * 8)
 end
 
---- The section for a file, from its text alone. The indexer has the text; this lexes and parses
---- it so the section it stores is the one the query readers were written for.
----@param source string
----@return string bytes
-function occurrences.encodeSource(source)
-	local tokens = lexer.tokenize(source)
-	local file = doc.parse(source, tokens)
-	return (occurrences.encode(tokens, file.annotations))
-end
+
 
 --- A packed section, kept for the duration of a query. The blob holds the arrays; a field of it is
 --- read through a pointer rather than decoded into tables.
@@ -221,10 +202,10 @@ end
 ---@field bytes string the bytes the pointers address, kept so they cannot be collected
 ---@field nameCount integer
 ---@field count integer
----@field hashes ffi.cdata* the sorted 64-bit name hashes
----@field names_ lye.ffi.occurrenceName*
----@field occurrences_ lye.ffi.occurrence*
----@field text ffi.cdata* where the name texts start
+---@field hashes ffi.ptr<ffi.uint64_t> the sorted 64-bit name hashes
+---@field names_ ffi.ptr<lye_occurrence_name>
+---@field occurrences_ ffi.ptr<lye_occurrence>
+---@field text ffi.ptr<ffi.uint8_t> where the name texts start
 local Occurrences = {}
 Occurrences.__index = Occurrences
 
@@ -250,14 +231,14 @@ function occurrences.open(bytes)
 		nameCount = nameCount,
 		count = count,
 		hashes = ffi.cast("const uint64_t*", base + hashesAt),
-		names_ = ffi.cast("const struct lye_occurrence_name*", base + namesAt),
-		occurrences_ = ffi.cast("const struct lye_occurrence*", base + occurrencesAt),
+		names_ = ffi.cast("const lye_occurrence_name*", base + namesAt),
+		occurrences_ = ffi.cast("const lye_occurrence*", base + occurrencesAt),
 		text = base + textAt,
 	}, Occurrences)
 end
 
 --- The first name whose hash is not below `hash`.
----@param hash ffi.cdata*
+---@param hash ffi.uint64_t
 ---@return integer
 function Occurrences:lowerBound(hash)
 	local low, high = 0, self.nameCount
@@ -272,7 +253,7 @@ end
 ---@param text string
 ---@return integer?
 function Occurrences:nameId(text)
-	local hash = rapidhash.hash(text)
+	local hash = rapidhash.hash(text) 
 	local index = self:lowerBound(hash)
 	while index < self.nameCount and self.hashes[index] == hash do
 		local entry = self.names_[index]
@@ -293,7 +274,7 @@ end
 
 --- Whether the file writes a name of this hash, without decoding its text. The caller that has a
 --- resident name → files map can skip a record whose hash list does not hold the name.
----@param hash ffi.cdata*
+---@param hash ffi.uint64_t
 ---@return boolean
 function Occurrences:hasHash(hash)
 	local index = self:lowerBound(hash)
@@ -327,13 +308,14 @@ function Occurrences:find(id)
 	local out = {}
 	if id < 0 or id >= self.nameCount then return out end
 	local entry = self.names_[id]
-	local first, count = tonumber(entry.first), tonumber(entry.count)
+	local first = tonumber(entry.first) or 0
+	local count = tonumber(entry.count) or 0
 	for at_ = first, first + count - 1 do
 		local occurrence = self.occurrences_[at_]
-		local flags = tonumber(occurrence.flags)
+		local flags = tonumber(occurrence.flags) or 0
 		out[#out + 1] = {
-			start = tonumber(occurrence.start),
-			stop = tonumber(occurrence.stop),
+			start = tonumber(occurrence.start) or 0,
+			stop = tonumber(occurrence.stop) or 0,
 			field = bit.band(flags, FLAG.field) ~= 0,
 			colon = bit.band(flags, FLAG.colon) ~= 0,
 			annotation = bit.band(flags, FLAG.annotation) ~= 0,
@@ -356,7 +338,7 @@ end
 
 --- Whether a sorted name-hash list holds a hash. The list is a section's `nameHashes` bytes.
 ---@param hashes string
----@param hash ffi.cdata*
+---@param hash ffi.uint64_t
 ---@return boolean
 function occurrences.hasHash(hashes, hash)
 	local count = math.floor(#hashes / 8)

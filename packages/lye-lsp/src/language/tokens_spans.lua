@@ -37,7 +37,7 @@ function tokensSpans.tokenEncoder(source, index, encoding)
 	--- The code-unit distance from the start of the current line to `offset`.
 	---@param offset integer
 	local function characterAt(offset)
-		local lineStart = starts[line + 1]
+		local lineStart = assert(starts[line + 1])
 		local byteCount = offset - lineStart
 		if encoding == position.UTF8 or byteCount <= 0 then return byteCount end
 		if not (index.wide and index.wide[line + 1]) then return byteCount end
@@ -66,18 +66,29 @@ function tokensSpans.tokenEncoder(source, index, encoding)
 			advanceTo(at)
 			local nextStart = starts[line + 2]
 			-- A token may not cross a line break: the newline itself is not part of the line the
-			-- editor colours. `nextStart - 2` is the byte before the `\n` that opens the next line.
-			local lineLimit = nextStart and (nextStart - 2) or to
+			-- editor colours. The last content byte is two back from the next line's start, and
+			-- three when the terminator is `\r\n`, whose carriage return is not a column either.
+			local lineLimit
+			if nextStart then
+				local last = nextStart - 2
+				if last >= 1 and source:byte(last) == 13 then last -= 1 end
+				lineLimit = math.min(to, last)
+			else
+				lineLimit = to
+			end
 			local lineStop = math.min(to, lineLimit)
 			if lineStop >= at then
 				local start = characterAt(at)
-				local stopCharacter = characterAt(lineStop)
+				-- `characterAt` counts the units before an offset, so the inclusive end's length is
+				-- the distance to one past it. A wide character at the end is one unit, not the
+				-- extra byte its last byte would otherwise contribute.
+				local stopCharacter = characterAt(lineStop + 1)
 				local deltaLine = isFirst and line or (line - lastLine)
 				local deltaStart = isFirst and start or (deltaLine == 0 and (start - lastStart) or start)
 				reserve()
 				data[count] = deltaLine
 				data[count + 1] = deltaStart
-				data[count + 2] = math.max(stopCharacter - start + 1, 1)
+				data[count + 2] = math.max(stopCharacter - start, 1)
 				data[count + 3] = kind
 				data[count + 4] = modifiers or 0
 				count += 5
@@ -206,6 +217,7 @@ function tokensSpans.overlaySpans(spans, asked, limit)
 		points[#points + 1] = span.to + 1
 	end
 	table.sort(points)
+	---@type (integer|string)[]
 	local overlay = {}
 	local overlayCount = 0
 	---@param from integer
@@ -231,8 +243,8 @@ function tokensSpans.overlaySpans(spans, asked, limit)
 					if span.from <= from and span.to >= to then winner = span end
 				end
 				if winner then
-					addOverlay(from --[[@as integer]], to --[[@as integer]],
-					winner.kind --[[@as string]], winner.modifiers --[[@as number]])
+					addOverlay(from , to ,
+					winner.kind , winner.modifiers )
 				end
 			end
 			previousPoint = point
@@ -242,6 +254,7 @@ function tokensSpans.overlaySpans(spans, asked, limit)
 	if overlayTotal == 0 then return spans, #spans / 4 end
 
 	-- The scanner's spans with the overlay cut out of them, in source order.
+	---@type (integer|string)[]
 	local pieces = {}
 	local pieceCount = 0
 	---@param from integer
@@ -256,20 +269,21 @@ function tokensSpans.overlaySpans(spans, asked, limit)
 	end
 	local overlayAt = 1
 	for index = 1, #spans, 4 do
-		local spanFrom, spanTo = spans[index], spans[index + 1]
-		local spanKind, spanMods = spans[index + 2], spans[index + 3]
-		---@cast spanFrom integer
-		---@cast spanTo integer
-		---@cast spanKind string
-		---@cast spanMods integer
-		while overlayAt <= overlayTotal and overlay[(overlayAt - 1) * 4 + 2] < spanFrom do
+		local spanFrom = spans[index] --[[@as integer]]
+		local spanTo = spans[index + 1] --[[@as integer]]
+		local spanKind = spans[index + 2] --[[@as string]]
+		local spanMods = spans[index + 3] --[[@as integer]]
+		while overlayAt <= overlayTotal do
+			local overlayTo = overlay[(overlayAt - 1) * 4 + 2] --[[@as integer]]
+			if not (overlayTo < spanFrom) then break end
 			overlayAt += 1
 		end
 		local cursor = spanFrom
 		local at = overlayAt
 		while at <= overlayTotal do
 			local base = (at - 1) * 4
-			local from, to = overlay[base + 1], overlay[base + 2]
+			local from = overlay[base + 1] --[[@as integer]]
+			local to = overlay[base + 2] --[[@as integer]]
 			if from > spanTo then break end
 			if to >= cursor then
 				addPiece(cursor, math.min(from - 1, spanTo), spanKind, spanMods)
@@ -286,7 +300,7 @@ function tokensSpans.overlaySpans(spans, asked, limit)
 	end
 
 	-- Interleave the cut-out scanner spans and the overlay spans. Both are already in order, so a
-	-- merge is enough; the sort the old per-byte path needed is gone.
+	-- merge is enough.
 	local out = {}
 	local outCount = 0
 	local pieceTotal, pieceAt, overlayIndex = pieceCount / 4, 1, 1
@@ -307,10 +321,12 @@ function tokensSpans.overlaySpans(spans, asked, limit)
 			useOverlay = false
 		else
 			local pieceBase, overlayBase = (pieceAt - 1) * 4, (overlayIndex - 1) * 4
-			local pieceFrom, overlayFrom = pieces[pieceBase + 1], overlay[overlayBase + 1]
+			local pieceFrom = pieces[pieceBase + 1] --[[@as integer]]
+			local overlayFrom = overlay[overlayBase + 1] --[[@as integer]]
 			useOverlay = overlayFrom < pieceFrom
 			if overlayFrom == pieceFrom then
-				useOverlay = overlay[overlayBase + 2] > pieces[pieceBase + 2]
+				useOverlay = overlay[overlayBase + 2] --[[@as integer]]
+					> pieces[pieceBase + 2] --[[@as integer]]
 			end
 		end
 		if useOverlay then

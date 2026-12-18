@@ -8,6 +8,7 @@ local KIND, FLAG = ast.KIND, ast.FLAG
 
 ---@param self lye.Printer
 ---@param id integer
+---@return nil
 function Printer:writeParameters(id)
 	local tree = self.tree
 	local written = false
@@ -69,6 +70,7 @@ end
 ---@param returned integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeArrow(id, returned, indent)
 	local tree = self.tree
 	local parameters = tree:parameterCount(id)
@@ -93,6 +95,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeFunction(id, indent)
 	local tree = self.tree
 	local count = tree:bodyCount(id)

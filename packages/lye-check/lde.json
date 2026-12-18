@@ -1,0 +1,40 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye-check",
+	"version": "0.1.0",
+	"description": "Fused body checker for lye: per-instruction typing, narrowing, loops and diagnostics",
+	"dependencies": {
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
+		"lye-types": {
+			"path": "../lye-types"
+		},
+		"lye-lower": {
+			"path": "../lye-lower"
+		},
+		"lye-signature": {
+			"path": "../lye-signature"
+		},
+		"lye-skeleton": {
+			"path": "../lye-skeleton"
+		},
+		"lye-parser": {
+			"path": "../lye-parser"
+		},
+		"threading": {
+			"path": "../../../threading"
+		}
+	},
+	"devDependencies": {
+		"lde-test": {
+			"path": "../../../lde/packages/lde-test"
+		},
+		"lye-resolve": {
+			"path": "../lye-resolve"
+		},
+		"lye-prelude": {
+			"path": "../lye-prelude"
+		}
+	}
+}

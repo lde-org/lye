@@ -11,8 +11,8 @@
 	and `self.stops[token]`. The parser asks a token several questions, and a struct reference
 	per question is an allocation in the interpreter.
 
-	Helpers are captured once, and the block parser is a local: the grammar is interpreted by
-	LuaJIT, where a metatable lookup per call is a hash probe on the hot path.
+	Helpers are captured once and the block parser is a local: the grammar runs under the JIT,
+	where a call the recorder can inline costs nothing and a metatable lookup per call does not.
 ]]
 
 local tokens = require("lye-parser.tokens")
@@ -32,6 +32,7 @@ local expect, lastStop = tokens.expect, tokens.lastStop
 local isName, parseName, report, peekAt = tokens.isName, tokens.parseName, tokens.report,
 	tokens.peekAt
 local declare, declareAt = build.declare, build.declareAt
+local activateDeclaration = build.activateDeclaration
 local adopt, pushScope, popScope = build.adopt, build.pushScope, build.popScope
 
 --- From the expression grammar, which loads before this module.
@@ -150,11 +151,12 @@ function statements.parseRepeat(self)
 	local bodyStart = self.starts[self.index]
 	local scope = pushScope(self, self.starts[self.index])
 	local body = parseBlock(self)
-	popScope(self, self.starts[self.index] - 1)
 	local bodyStop = self.starts[self.index] - 1
-	-- The condition is parsed after the body, so the scope it guards takes it afterwards.
+	-- The condition is parsed after the body, so the scope it guards takes it afterwards: the
+	-- scope closes once the condition is read, so a local of the body still resolves there.
 	expect(self, "until")
 	local conditionIdx = parseExpression(self)
+	popScope(self, bodyStop)
 	tree:setScopeCondition(scope, conditionIdx)
 	local index = emit(self, AST["repeat"], start, lastStop(self))
 	tree:setCondition(index, conditionIdx)
@@ -175,6 +177,8 @@ function statements.parseFor(self)
 
 	-- The control variables belong to the loop rather than to the body, so they carry their own
 	-- kind: a numeric `for` counts, and a generic one takes what its expressions yield.
+	-- The names are visible in the body, not in the expressions that produce the values: `for i
+	-- = i, n` reads the outer `i`. So they are activated after the control list is parsed.
 	local names, controlDecls = {}, {}
 	local name, token = parseName(self)
 	if name and token then
@@ -204,6 +208,9 @@ function statements.parseFor(self)
 
 	-- Pass the scope's own start: `parseDoBlock` would otherwise default to the current
 	-- token, which by then is `do` at best and `end` if the body was empty.
+	for at = 1, #controlDecls do
+		activateDeclaration(self, controlDecls[at])
+	end
 	local doStart = self.starts[self.index]
 	local body, bodyStart, bodyStop = parseDoBlock(self, doStart)
 	popScope(self, lastStop(self))
@@ -288,7 +295,7 @@ function statements.parseStatement(self)
 			self.index += 1
 			self.index += 1
 			local index = emit(self, AST.gotoStmt, self.starts[token], lastStop(self))
-			tree:setName(index, name)
+			tree:setName(index, name --[[@as string ]])
 			return true, index
 		end
 		return true, parseExpressionStatement(self)
@@ -308,7 +315,7 @@ function statements.parseStatement(self)
 	end
 
 	if kind == T.label then
-		local text = self.texts[token]
+		local text = self.texts[token] --[[@as string ]]
 		self.index += 1
 		local name = text:match("^::%s*([_%a][_%w]*)")
 		local offset = name and text:find(name, 1, true)
@@ -330,13 +337,15 @@ function parseBlock(self)
 	local tree = self.tree
 	local body = {}
 	local kinds, texts = self.kinds, self.texts
+	local marks = self.marks
 	while true do
 		-- Comments carry no syntax, but they do carry annotations, so they stay in the
-		-- stream for other readers. Skipping them first is also what makes a comment before
-		-- `end` not look like trailing code.
-		local index = self.index
-		while kinds[index] == T.comment do index += 1 end
-		self.index = index
+		-- stream for other readers. `marks` names the token after them in one read: this loop
+		-- is the parse's outermost, and a nested loop in it would end the trace that covers a
+		-- whole statement. Skipping them here is also what keeps a comment before `end` from
+		-- looking like trailing code.
+		local index = marks[self.index]
+		if index ~= self.index then self.index = index end
 		-- The tokens that close a block, spelled out here: this is the question a statement
 		-- loop asks once per iteration, and a helper call per statement is a third of its cost.
 		local kind = kinds[index]
@@ -353,7 +362,7 @@ function parseBlock(self)
 		local started, statementIdx = statements.parseStatement(self)
 		if not started then
 			if kinds[self.index] == T.eof then return body end
-			report(self, self.index, string.format("unexpected '%s'", texts[self.index]))
+			report(self, self.index, "unexpected `" .. (texts[self.index] or "?") .. "`")
 			advance(self)
 		elseif statementIdx then
 			tree:setFlag(statementIdx, FLAG.STATEMENT)
@@ -361,6 +370,11 @@ function parseBlock(self)
 		end
 		-- No progress means the recovery would loop forever.
 		if self.index == before then advance(self) end
+		-- At a top-level statement boundary the rest of the text may be the text the previous
+		-- parse already described; carrying its rows avoids parsing the suffix again.
+		if self.depth == 0 and self.resumeState ~= nil and self:trySpliceSuffix() then
+			return body
+		end
 	end
 end
 

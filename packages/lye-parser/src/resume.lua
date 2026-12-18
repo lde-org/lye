@@ -6,10 +6,12 @@
 ]]
 
 local Parser = require("lye-parser.parser")
+local ast = require("lye-parser.ast")
 local lexer = require("lye-lexer")
 
 local T = lexer.KIND
 local MAX_DIAGNOSTICS = Parser.MAX_DIAGNOSTICS
+local QUALIFIER = ast.QUALIFIER
 
 --- What a resumed parse is handed. The tree is the previous parse, which stays valid: the new
 --- parse copies the rows it keeps instead of writing into them.
@@ -30,6 +32,8 @@ local MAX_DIAGNOSTICS = Parser.MAX_DIAGNOSTICS
 ---@field tokens lye.lexer.Tokens
 ---@field tree lye.Tree the previous parse
 ---@field declarationCount integer how many declarations lie wholly before the cut
+---@field nameIds integer[] the chunk-scope names visible at the cut, in declaration order
+---@field decls integer[] the declaration each name in `nameIds` resolves to, at the same index
 ---@field scopeCount integer how many scopes lie wholly before the cut
 ---@field diagnostics lye.parser.Problem[] the parser's problems wholly before the resume point
 
@@ -42,15 +46,33 @@ local resume = {}
 ---@param tokens lye.lexer.Tokens
 ---@return boolean
 function resume.marksDefinition(source, tokens)
-	-- A plain search first: nearly every file has no marker, and the scan below is per token.
-	if not source:find("@meta", 1, true) then return false end
-	local kinds, texts = tokens.kinds, tokens.texts
-	for at = 1, tokens.count do
-		if kinds[at] == T.comment and texts[at]:match("^%-%-%-?%s*@meta%f[%A]") then
-			return true
+	-- A plain search first: nearly every file has no marker. A hit is then resolved to the token
+	-- that holds it and only that comment's text is read — the marker a file of five thousand
+	-- lines writes once does not need every token's text matched against a pattern.
+	local starts, kinds, texts = tokens.starts, tokens.kinds, tokens.texts
+	local from = 1
+	while true do
+		local offset = source:find("@meta", from, true)
+		if not offset then return false end
+		local low, high, found = 1, tokens.count, nil
+		while low <= high do
+			local middle = math.floor((low + high) / 2)
+			if starts[middle] <= offset then
+				found = middle
+				low = middle + 1
+			else
+				high = middle - 1
+			end
 		end
+		if found then
+			local foundText = texts[found ] --[[@as string ]]
+			if kinds[found] == T.comment and offset <= tokens.stops[found]
+				and foundText:match("^%-%-%-?%s*@meta%f[%A]") then
+				return true
+			end
+		end
+		from = offset + 5
 	end
-	return false
 end
 
 --- Where a parse could carry on from if `offset` changed, or nil when nothing is gained.
@@ -119,8 +141,11 @@ function resume.resumeAt(parsed, offset)
 	end
 
 	local nodeCount = tree:nodeCount()
+	local columns = tree.columns
+	local stopColumn = ast.COLUMN.stop
+	local stride = ast.STRIDE
 	local keep = 0
-	while keep < nodeCount and tree:stop(keep + 1) < firstStart do keep += 1 end
+	while keep < nodeCount and columns[(keep + 1) * stride + stopColumn] < firstStart do keep += 1 end
 	if keep == 0 then return nil end
 
 	-- The pools are appended in source order, so the sizes at the cut are what the kept text
@@ -173,13 +198,27 @@ function resume.resumeAt(parsed, offset)
 
 	-- The lists a parse builds run to the end of the file, so keeping them whole would count the
 	-- suffix twice. What lies wholly before the cut is text that did not move, so it is kept.
+	-- The chunk-scope bindings at the cut are snapshotted from the same walk: only depth-0 locals
+	-- survive there now that global declarations are not activated, and the resume restores these
+	-- arrays instead of rescanning every kept declaration. Rows are in source order, so a later
+	-- declaration of the same name is restored after the one it shadows.
 	local declarationCount = 0
+	local nameIds, decls = {}, {}
+	local declarationRows = tree.declarations
 	for index = 1, tree:declarationCount() do
-		if tree:declarationAt(index):start() < firstStart then declarationCount = index end
+		local row = declarationRows[index]
+		if row.start < firstStart then
+			declarationCount = index
+			if row.depth == 0 and row.qualifier == QUALIFIER.localName then
+				nameIds[#nameIds + 1] = row.name
+				decls[#decls + 1] = index
+			end
+		end
 	end
+	local scopes = tree.scopes
 	local scopeCount = 0
 	for index = 1, tree:scopeCount() do
-		if tree:scopeStartAt(index) < firstStart then scopeCount = index end
+		if scopes[index].start < firstStart then scopeCount = index end
 	end
 
 	return {
@@ -191,6 +230,7 @@ function resume.resumeAt(parsed, offset)
 		stringCount = mark.strings,
 		tokens = parsed.tokens, tree = parsed,
 		declarationCount = declarationCount, scopeCount = scopeCount,
+		nameIds = nameIds, decls = decls,
 		diagnostics = carried,
 	}
 end

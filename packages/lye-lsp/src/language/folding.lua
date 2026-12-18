@@ -25,10 +25,11 @@ local function linesOf(env, from, to)
 		local endLine = select(1, env.toPosition(to))
 		if startLine and endLine then return startLine, endLine end
 	end
-	local index = env.index or position.buildLineIndex(env.text)
+	local text = assert(env.text)
+	local index = env.index or position.buildLineIndex(text)
 	local encoding = env.encoding or position.UTF16
-	local startLine = select(1, position.toPosition(env.text, index, from, encoding))
-	local endLine = select(1, position.toPosition(env.text, index, to, encoding))
+	local startLine = select(1, position.toPosition(text, index, from, encoding))
+	local endLine = select(1, position.toPosition(text, index, to, encoding))
 	return startLine, endLine
 end
 
@@ -97,6 +98,7 @@ end
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.FoldingRange[]
 function folding.onFoldingRange(server, params)
 	local uri = params.textDocument?.uri
 	---@type lye.framework.Document?
@@ -160,6 +162,7 @@ end
 --- Selection ranges: the chain of expressions and blocks containing a position, innermost first.
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.SelectionRange[]
 function folding.onSelectionRange(server, params)
 	local uri = params.textDocument?.uri
 	---@type lye.framework.Document?

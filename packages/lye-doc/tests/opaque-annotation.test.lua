@@ -1,0 +1,16 @@
+require("lye-lexer.testing.setup")
+local test = require("lde-test")
+local doc = require("lye-doc")
+test.it("reads an opaque annotation and keeps it in the class namespace", function()
+	local source = "---@opaque NodeId integer\nlocal value = 1\n"
+	local file = doc.parse(source)
+	local annotation = assert(doc.first(file, "opaque"))
+	test.equal(annotation.name, "NodeId")
+	test.equal(annotation.type, "integer")
+	test.equal(annotation.typeText, "integer")
+	local namespace = doc.classes.read(file)
+	local alias = namespace.aliases.NodeId
+	test.truthy(alias ~= nil, "the opaque name is indexed")
+	test.equal(alias.opaque, true)
+	test.equal(alias.body, "integer")
+end)

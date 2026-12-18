@@ -1,6 +1,7 @@
 ---@meta package
 
 ---Loads the given module, returns any value returned by the given module(`true` when `nil`).
+---@module-load modname
 function require(modname: string): unknown end
 
 ---
@@ -16,6 +17,7 @@ function require(modname: string): unknown end
 ---The loaders `require` walks, in order: the preload table, the Lua loader, the C loader.
 ---@field loaders   (fun(name: string): any)[]
 ---@field config    string the compile-time package configuration
+---@type packagelib
 package = {}
 
 ---A string describing some compile-time configurations for packages.

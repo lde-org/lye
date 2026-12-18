@@ -11,15 +11,13 @@ local fs = require("fs")
 local env = require("env")
 local json = require("lye-json")
 local plugin = require("lye-plugin")
-local pluginSource = require("lye-plugin.source")
-local Parser = require("lye-parser")
 local ast = require("lye-parser.ast")
-local AST_KIND = ast.KIND
-local analyzerNames = require("lye-analyzer.names")
-local platform = require("lye-analyzer.platform")
+local AST_KIND, AST_STR = ast.KIND, ast.STR
+local platform = require("lye-doc.platform")
 local config = require("lye-lsp.config")
 local features = require("lye-lsp.features")
 local shared = require("lye-lsp.check.shared")
+local requiresModule = require("lye-lsp.requires")
 
 local plugins = {}
 
@@ -41,6 +39,7 @@ local seenBinary = {}
 --- Begin a run: the memoized answers of the previous one are no longer the filesystem's.
 --- Called by `check.files` and `check.file`; a caller that resolves modules directly — a worker
 --- process, which is one run from start to exit — starts one on its first question instead.
+---@return nil
 function plugins.beginRun()
 	requirePathsByDir = {}
 	candidateByKey = {}
@@ -93,53 +92,6 @@ end
 
 --- The name an lde package writes in its `lde.json`, when the package is one.
 local packageNameCache = {} ---@type table<string, string|false>
----@param owner string?
----@return string?
-function plugins.packageNameOf(owner)
-	if not owner then return nil end
-	local held = packageNameCache[owner]
-	if held ~= nil then return held or nil end
-	local written = shared.readSource(owner .. "/lde.json")
-	local name
-	if type(written) == "string" then
-		local ok, config = pcall(json.decode, written)
-		if ok and type(config) == "table" then
-			local fields = config
-			if type(fields.name) == "string" then name = fields.name end
-		end
-	end
-	packageNameCache[owner] = name or false
-	return name
-end
-
---- Whether a `require` names a C library lde installed beside the Lua modules: a `.so`, `.dll`
---- or `.dylib` under the package's `target/`. Those have no source to read, but the module exists.
----@param owner string
----@param name string
----@return boolean
-local function binaryModuleAt(owner, name)
-	-- A dependency a feature flag disabled has no modules, C libraries included.
-	if features.disabledDependency(owner, name, shared.absolute(env.cwd())) then return false end
-	local base = shared.absolute(owner)
-	local tail = name:gsub("%.", "/")
-	for _, suffix in ipairs({ ".so", ".dll", ".dylib" }) do
-		if fs.exists(base .. "/target/" .. tail .. suffix) then return true end
-	end
-	return false
-end
-
----@param owner string
----@param name string
----@return boolean
-function plugins.binaryModulePath(owner, name)
-	ensureRun()
-	local key = owner .. "\0" .. name
-	if seenBinary[key] then return binaryByKey[key] end
-	local found = binaryModuleAt(owner, name)
-	seenBinary[key] = true
-	binaryByKey[key] = found
-	return found
-end
 
 --- The file a module name resolves to inside a package's `target/`, without reading it: lde
 --- links every module a package can reach under that directory, so one rule answers a dependency
@@ -167,9 +119,8 @@ end
 function moduleAt(owner, name)
 	local found = plugins.modulePathCandidate(owner, name)
 	if not found then return nil end
-	local workspaceRoot = shared.absolute(env.cwd())
-	if features.disabledDependency(owner, name, workspaceRoot) then return nil end
-	if features.isInactiveFile(found, workspaceRoot) then return nil end
+	if features.disabledDependency(owner, name) then return nil end
+	if features.isInactiveFile(found) then return nil end
 	return found
 end
 
@@ -222,7 +173,6 @@ function candidateAt(owner, name)
 			dir .. "/" .. tail .. "/init.lua",
 		}
 		for _, candidate in ipairs(candidates) do
-			---@cast candidate string
 			if fs.exists(candidate) then return candidate end
 		end
 	end
@@ -232,14 +182,16 @@ end
 --- it on.
 ---@param owner string? the requiring package
 ---@param name string
+---@param workspaceRoot string?
+---@param guard lye.platform.Guard?
 ---@return string? message
-function plugins.unavailableMessage(owner, name)
-	local reason = features.unavailableMessage(owner, name, shared.absolute(env.cwd()))
+function plugins.unavailableMessage(owner, name, workspaceRoot, guard)
+	local reason = features.unavailableMessage(owner, name, workspaceRoot, guard)
 	if reason then return reason end
 	if not owner then return nil end
 	local found = plugins.modulePathCandidate(owner, name)
 	if not found then return nil end
-	local flags = features.inactiveFileFlags(found, shared.absolute(env.cwd()))
+	local flags = features.inactiveFileFlags(found, workspaceRoot, guard)
 	if not flags then return nil end
 	return features.message(name, flags)
 end
@@ -249,7 +201,42 @@ end
 ---@param path string
 ---@return boolean
 function plugins.isInactiveFile(path)
-	return features.isInactiveFile(path, shared.absolute(env.cwd()))
+	return features.isInactiveFile(path)
+end
+
+--- The `require` calls a feature flag makes unavailable, with the span the signature layer uses
+--- for an unresolved module. A call caught by `pcall` or in a branch this target cannot run is
+--- not a finding.
+---@param tree lye.Tree
+---@param path string
+---@param isInactive (fun(offset: integer): boolean?)?
+---@param guardAt (fun(offset: integer): lye.platform.Guard?)?
+---@return { start: integer, stop: integer, message: string }[]
+function plugins.featureModuleFindings(tree, path, isInactive, guardAt)
+	local owner = shared.packageOf(path)
+	if not owner then return {} end
+	local out = {}
+	for at = 1, tree:kindCount(AST_KIND.call) do
+		local node = tree:kindAt(AST_KIND.call, at)
+		if tree:calleeId(node) == AST_STR.require and tree:argCount(node) >= 1 then
+			local argument = tree:argAt(node, 1)
+			local name = tree:value(argument)
+			local offset = tree:start(node)
+			if tree:kind(argument) == AST_KIND.string and type(name) == "string"
+				and (isInactive == nil or not isInactive(offset))
+				and not requiresModule.isGuarded(tree, node) then
+				local message = plugins.unavailableMessage(owner, name)
+				if message ~= nil and guardAt ~= nil then
+					local guard = guardAt(offset)
+					if guard ~= nil then message = plugins.unavailableMessage(owner, name, nil, guard) end
+				end
+				if message ~= nil then
+					out[#out + 1] = { start = offset, stop = offset, message = message }
+				end
+			end
+		end
+	end
+	return out
 end
 
 --- The plugins each package asked for, by its root — or by the run's own directory when a file
@@ -264,6 +251,7 @@ local pluginsByPackage = {} ---@type table<string, lye.plugin.Spec[]>
 --- into its `target/`: the same place a `require` finds. A plugin that cannot be loaded goes to the
 --- run's error stream, because that is a fault of the run rather than of the file being checked.
 ---@param path string
+---@return lye.plugin.Spec[]
 function plugins.pluginsFor(path)
 	local owner = shared.packageOf(path)
 	local key = owner or ""
@@ -287,8 +275,19 @@ function plugins.pluginsFor(path)
 			end
 		end
 	end
-	if owner then read(shared.absolute(owner)) end
-	read(shared.absolute(env.cwd()))
+	if owner then
+		local at = shared.absolute(owner)
+		while at ~= nil and at ~= "" and at ~= "/" do
+			read(at)
+			at = at:match("^(.*)/[^/]+$")
+		end
+	else
+		local at = shared.directoryOf(path)
+		while at ~= nil and at ~= "" and at ~= "/" do
+			read(at)
+			at = at:match("^(.*)/[^/]+$")
+		end
+	end
 
 	---@param name string
 	local function moduleAt(name) return plugins.modulePath(owner or env.cwd(), name) end
@@ -304,88 +303,17 @@ end
 --- workspace's, in the order the diagnostic policy is read in. The file's own project answers even
 --- when the run was started elsewhere, which is what a batch of several trees needs.
 ---@param path string
----@param workspaceRoot string? the root the workspace's `lye.json` is read from; the run's directory
----	when the caller has none of its own
+---@param workspaceRoot string? the root the workspace's `lye.json` is read from, or the run's directory when absent
 ---@return lye.Target?
 function plugins.targetOf(path, workspaceRoot)
 	local dir = shared.packageOf(path) or shared.moduleRoot(path)
-	local settings = config.forPath(dir, workspaceRoot or shared.absolute(env.cwd()))
+	local settings = workspaceRoot ~= nil and config.forPath(dir, workspaceRoot)
+		or (dir ~= nil and config.forFile(dir) or nil)
 	return settings and settings.target or nil
 end
 
---- What the feature flags open for a file's package: part of the key a pre-pass and an analysis
---- are kept under, because an answer read with a dependency enabled is a different answer.
----@param path string
----@return string
-function plugins.featureKey(path)
-	return features.digest(shared.packageOf(path), shared.absolute(env.cwd()))
-end
 
---- The key an analysis is kept under: what lye reads of the file, the plugins that read it, and
---- the platform its comparisons are read against. The ffi plugin is what gives a cdef block its
---- types, so a workspace that turned it off must not read the answer from when it was on; two
---- targets leave different branches active, so they are different answers too.
----@param path string
----@param written string
----@param workspaceRoot string? the root the feature flags are read against; the run's directory
----	when a caller has none of its own. A store names its root so a record does not depend on
----	where the process that wrote it was started.
-function plugins.analysisKey(path, written, workspaceRoot)
-	local owner = shared.packageOf(path)
-	local root = workspaceRoot or shared.absolute(env.cwd())
-	return shared.textKey(written .. "\0" .. plugin.digest(plugins.pluginsFor(path))
-		.. "\0" .. platform.digest(plugins.targetOf(path, root))
-		.. "\0" .. features.digest(owner, root))
-end
 
---- The types a file's plugins declare, for the batch's shared namespace. A type a plugin
---- contributes is a type of the workspace, exactly like a `---@class` the file wrote: `VkBuffer`
---- in one file is the `VkBuffer` another file's header declared. The file's own analysis reads
---- the same contribution; this is what makes it visible to every other file in the run.
----@param path string
----@param written string
----@param annotations lye.doc.File
----@param tokens lye.lexer.Tokens? the text's tokens, when the pre-pass already read them
----@return lye.doc.File[]
-function plugins.pluginDeclarations(path, written, annotations, tokens)
-	local specs = plugins.pluginsFor(path) --[[@as lye.plugin.Spec[] ]]
-	local hasTypes = false
-	for _, spec in ipairs(specs) do
-		if spec.types then hasTypes = true break end
-	end
-	if not hasTypes then return {} end
-	-- The tree is built only when a plugin reads it: the ffi plugin asks for it only in a file that
-	-- mentions `ffi`, and parsing every file of the batch up front was most of a warm run's time.
-	-- The tokens are handed over when the caller has them, so a plugin can rule a file out without
-	-- the tree at all.
-	---@type lye.Tree|false|nil
-	local tree
-	local context = {
-		uri = "file://" .. shared.absolute(path),
-		source = written,
-		text = written,
-		annotations = annotations,
-		tokens = tokens,
-	}
-	---@param node lye.Node
-	function context.callName(node)
-		local held = context.parsed
-		if not held then return nil end
-		return analyzerNames.callName(held, node:index())
-	end
-	setmetatable(context, {
-		__index = function(_, key)
-			if key ~= "parsed" then return nil end
-			if tree == nil then
-				local ok, held = pcall(function() return Parser.new(written):parse() end)
-				tree = ok and held or false
-			end
-			return tree or nil
-		end,
-	})
-	---@cast context lye.plugin.TypeContext
-	return plugin.declarations(specs, context, function() end)
-end
 
 --- What lye reads of a file: the text itself, lowered when the package it belongs to asked for a
 --- plugin that knows its language. The map is what carries a finding back to the file it was found
@@ -425,78 +353,13 @@ function plugins.lowered(path, source)
 	return map.text, map
 end
 
---- Remember a lowering a previous run's entry rebuilt, so a check of the same text does not run
---- the plugin again for one unchanged file.
----@param path string
----@param source string
----@param digest string
----@param written string
----@param map lye.plugin.Map
-function plugins.rememberLowering(path, source, digest, written, map)
-	loweredBySource[loweringKey(path, source, digest)] = { text = written, map = map }
-end
 
---- The stages a lowering went through, as the edits each one wrote, or nil when no stage changed
---- the text. A map holds methods and is not written to the cache; the edits are what make it, and
---- `pluginSource.lower` over them makes the same map again.
----@param map lye.plugin.Map
-function plugins.loweringStages(map)
-	---@type lye.plugin.Map[]
-	local stages = (map --[[@as lye.plugin.Chain ]]).maps or { map }
-	local isLowered = false
-	for _, stage in ipairs(stages) do
-		if #stage.edits > 0 then isLowered = true end
-	end
-	if not isLowered then return nil end
-	local edits = {}
-	for index, stage in ipairs(stages) do edits[index] = stage.edits end
-	return edits
-end
 
---- The text a lowering reads and the map that carries a finding back, from the stages an earlier
---- run wrote. Nil when they do not rebuild exactly what they claim, which makes the entry a miss
---- rather than a wrong answer.
----@param source string
----@param stages lye.plugin.Edit[][]?
----@return string? written
----@return lye.plugin.Map? map
-function plugins.rebuildLowering(source, stages)
-	if not stages then return source, shared.IDENTITY end
-	local maps, text = {}, source
-	for _, edits in ipairs(stages) do
-		local isOk, loweredText = pcall(pluginSource.lower, text, edits)
-		if not isOk or type(loweredText) ~= "table" then return nil end
-		---@cast loweredText lye.plugin.Map
-		maps[#maps + 1] = loweredText
-		text = loweredText.text
-	end
-	if #maps == 0 then return source, shared.IDENTITY end
-	return text, pluginSource.chain(maps)
-end
 
 --- The text of a module the definitions ship, when `name` is one. A definition file that returns
 --- a value is a module `require` may name: `ffi`, `jit`, `string.buffer`, and the test harness.
 ---@type table<string, string|false>
 local builtinModules = {}
----@param name string
-function plugins.builtinModule(name)
-	local held = builtinModules[name]
-	if held ~= nil then return held or nil end
-	local sources = require("lye-defs")
-	local source = sources[name]
-	if type(source) ~= "string" then
-		builtinModules[name] = false
-		return nil
-	end
-	local parsed = Parser.new(source):parse()
-	for at = 1, parsed:topLevelCount() do
-		local child = parsed:topLevelAt(at)
-		if parsed:kind(child) == AST_KIND.returnStmt then
-			builtinModules[name] = source
-			return source
-		end
-	end
-	builtinModules[name] = false
-end
+
 
 return plugins

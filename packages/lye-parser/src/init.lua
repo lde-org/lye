@@ -35,23 +35,4 @@ for name, helper in pairs(declarations) do Parser[name] = helper end
 Parser.resumeAt = resume.resumeAt
 Parser.marksDefinition = resume.marksDefinition
 
---- The grammar is mutually recursive: a trace rooted in one of its loops enters the next
---- construct's loop and aborts with "inner loop in root trace" or runs past the recorder's
---- limit, and LuaJIT then spends the cold parse compiling traces it throws away. Measured on
---- the packages' own sources, leaving recording on made a cold parse about four times slower
---- than interpreting the recursive functions while the leaf helpers — node emission, token
---- access, slices, scopes, the scanner — still compile. The list is every function on the
---- recursion cycle; the helpers deliberately stay off it.
-local jit = require("jit")
-local RECURSIVE = {
-	"parsePrefix", "parseArguments", "parseTable", "parseFunctionBody", "skipInlineType",
-	"skipGenerics", "parsePrimary", "parseUnary", "parseBinary", "parseIf", "parseDoBlock",
-	"parseWhile", "parseRepeat", "parseFor", "parseFunctionName", "parseFunctionStatement",
-	"parseLocal", "parseConst", "parseReturn", "parseExpressionStatement", "parseStatement",
-	"parseBlock", "parseExpression",
-}
-for index = 1, #RECURSIVE do
-	jit.off(Parser[RECURSIVE[index]], true)
-end
-
 return Parser

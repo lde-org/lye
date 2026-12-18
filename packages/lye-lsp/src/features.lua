@@ -13,7 +13,6 @@
 local fs = require("fs")
 local json = require("lye-json")
 local config = require("lye-lsp.config")
-local platform = require("lye-analyzer.platform")
 
 local features = {}
 
@@ -26,6 +25,13 @@ local OS_FLAGS = {
 	OSX = "macos",
 	BSD = "bsd",
 	Android = "android",
+}
+
+--- LuaJIT processor names `jit.arch` compares against. A guard on one pins the architecture the
+--- same way an OS comparison pins the operating system.
+local ARCH_VALUES = {
+	"x86", "x64", "arm", "arm64", "arm64be", "ppc", "ppc64", "ppc64le",
+	"mips", "mipsel", "mips64", "mips64el",
 }
 
 ---@class lye.Features.Manifest
@@ -46,6 +52,24 @@ local OS_FLAGS = {
 
 local manifestByDir = {} ---@type table<string, { text: string, value: lye.Features.Manifest|false }>
 
+--- The state a package was resolved to, by package root and then by the workspace root its
+--- `lye.json` was read under. An entry stands while the manifest it was read from and the
+--- configuration generation are the same; a watched event empties the table.
+---@class lye.Features.Cached
+---@field manifest lye.Features.Manifest
+---@field generation integer
+---@field state lye.Features.State
+---@type table<string, table<string, lye.Features.Cached>>
+local stateByDir = {}
+
+--- Drop every manifest and state read. A changed, created or deleted `lde.json`/`lye.json` is
+--- the caller's evidence that a package's flags may now be different.
+---@return nil
+function features.clear()
+	manifestByDir = {}
+	stateByDir = {}
+end
+
 --- The flags the target always has, by lde's rule: Windows alone, the BSDs and macOS with `unix`,
 --- and Android either its own flag or, for a package that only knows `linux`, the Linux one.
 ---@param osName string?
@@ -63,8 +87,71 @@ function features.platformFlags(osName, declared)
 	end
 	return { "android", "unix" }
 end
+--- The platform flags in effect at a guarded offset. When the configured target fits the guard
+--- the target's own flags answer, as on an unguarded line. When it does not (the other arm, or
+--- the code after an early exit for that arm), the guard names the platform instead: a flag
+--- counts when every processor/OS combination the guard allows turns it on.
+---@param guard lye.platform.Guard?
+---@param target lye.Target
+---@param declared table<string, unknown>?
+---@return string[]
+local function platformFlagsAt(guard, target, declared)
+	if guard == nil then return features.platformFlags(target.os, declared) end
+	local platform = require("lye-doc.platform")
+	local arches = {}
+	if target.arch ~= nil then arches[#arches + 1] = target.arch end
+	for _, name in ipairs(ARCH_VALUES) do
+		local present = false
+		for index = 1, #arches do
+			if arches[index] == name then present = true break end
+		end
+		if not present then arches[#arches + 1] = name end
+	end
+	local oses = { "Windows", "Linux", "OSX", "BSD", "Android" }
+	if target.os ~= nil then
+		local present = false
+		for index = 1, #oses do
+			if oses[index] == target.os then present = true break end
+		end
+		if not present then oses[#oses + 1] = target.os end
+	end
+	local allowed = {}
+	for _, osName in ipairs(oses) do
+		for _, archName in ipairs(arches) do
+			if platform.guardAllows(guard, { os = osName, arch = archName }) then
+				allowed[osName] = true
+				break
+			end
+		end
+	end
+	if allowed[target.os] then return features.platformFlags(target.os, declared) end
+	local found = false
+	for _ in pairs(allowed) do found = true break end
+	if not found then return features.platformFlags(target.os, declared) end
+	local intersection
+	for osName in pairs(allowed) do
+		local list = features.platformFlags(osName, declared)
+		if intersection == nil then
+			intersection = {}
+			for _, flag in ipairs(list) do intersection[flag] = true end
+		else
+			for flag in pairs(intersection) do
+				local keep = false
+				for _, candidate in ipairs(list) do
+					if candidate == flag then keep = true break end
+				end
+				if not keep then intersection[flag] = nil end
+			end
+		end
+	end
+	local out = {}
+	for flag in pairs(intersection or {}) do out[#out + 1] = flag end
+	table.sort(out)
+	return out
+end
 
 ---@param list unknown
+---@return string[]?
 local function stringList(list)
 	if type(list) ~= "table" then return nil end
 	local out = {}
@@ -80,7 +167,10 @@ end
 ---@return lye.Features.Manifest?
 local function manifestOf(dir)
 	local text = fs.read(dir .. "/lde.json")
-	if type(text) ~= "string" then return nil end
+	if type(text) ~= "string" then
+		manifestByDir[dir] = nil
+		return nil
+	end
 	local held = manifestByDir[dir]
 	if held and held.text == text then return held.value or nil end
 
@@ -93,7 +183,6 @@ local function manifestOf(dir)
 		manifest = { name = name, defaults = {}, claims = {}, deps = {}, flagNames = {}, declaredFlags = {}, declares = declared ~= nil }
 		if declared then
 			manifest.defaults = stringList(declared.default) or {}
-			---@cast declared table<string, unknown>
 			for flag, entries in pairs(declared) do
 				if flag ~= "default" then
 					manifest.flagNames[#manifest.flagNames + 1] = flag
@@ -102,9 +191,10 @@ local function manifestOf(dir)
 					if list then
 						local prefix = name and (name .. ".") or nil
 						for _, entry in ipairs(list) do
-							if prefix and entry:sub(1, #prefix) == prefix and #entry > #prefix then
+							local rangePrefix = prefix
+							if rangePrefix ~= nil and entry:sub(1, #rangePrefix) == rangePrefix and #entry > #rangePrefix then
 								-- Only reachable with the prefix present, so the offset is in range.
-								local modulePath = entry:sub(#prefix + 1):gsub("%.", "/")
+								local modulePath = entry:sub(#rangePrefix + 1):gsub("%.", "/")
 								local claimed = manifest.claims[modulePath]
 								if not claimed then
 									claimed = {}
@@ -133,18 +223,39 @@ end
 --- the `features` its `lye.json` asks for — a list of flags, or `all` for every flag it declares.
 ---@param dir string a package root, the directory holding its `lde.json`
 ---@param workspaceRoot string? the workspace whose `lye.json` is read after the package's
+---@param guard lye.platform.Guard? platform assumptions at the query site
 ---@return lye.Features.State?
-function features.of(dir, workspaceRoot)
+function features.of(dir, workspaceRoot, guard)
+	local byRoot = stateByDir[dir]
+	if not byRoot then
+		byRoot = {}
+		stateByDir[dir] = byRoot
+	end
 	local manifest = manifestOf(dir)
-	if not manifest then return nil end
-	local settings = config.forPath(dir, workspaceRoot)
-	local target = platform.target(settings and settings.target)
+	if not manifest then
+		byRoot[workspaceRoot or ""] = nil
+		return nil
+	end
+	-- Without an explicit workspace root, the file's own tree answers: the nearest `lye.json`
+	-- above the package, never the run's directory.
+	local settings = workspaceRoot ~= nil and config.forPath(dir, workspaceRoot) or config.forFile(dir)
+	local generation = config.generation
+	local target = require("lye-doc.platform").target(settings and settings.target)
+	local platformFlags = platformFlagsAt(guard, target, manifest.declaredFlags)
+	local platformKey = {}
+	for index = 1, #platformFlags do platformKey[index] = platformFlags[index] end
+	table.sort(platformKey)
+	local key = (workspaceRoot or "") .. "\0" .. table.concat(platformKey, ",")
+	local held = byRoot[key]
+	if held ~= nil and held.manifest == manifest and held.generation == generation then
+		return held.state
+	end
 	local requested = settings and settings.features or nil
 
 	local flags = {} ---@type table<string, true>
 	---@param flag string
 	local function on(flag) flags[flag] = true end
-	for _, flag in ipairs(features.platformFlags(target.os, manifest.declaredFlags)) do on(flag) end
+	for _, flag in ipairs(platformFlags) do on(flag) end
 	for _, flag in ipairs(manifest.defaults) do on(flag) end
 	if requested == "all" then
 		for _, flag in ipairs(manifest.flagNames) do on(flag) end
@@ -163,13 +274,15 @@ function features.of(dir, workspaceRoot)
 		if not isOn then disabledDeps[alias] = enabling end
 	end
 
-	return {
+	local state = {
 		dir = dir,
 		name = manifest.name,
 		flags = flags,
 		claims = manifest.claims,
 		disabledDeps = disabledDeps,
 	}
+	byRoot[key] = { manifest = manifest, generation = generation, state = state }
+	return state
 end
 
 --- The module path a file would be `require`d by below a package's module dir, without the
@@ -233,11 +346,12 @@ end
 --- part of the program for this target, and nothing is reported from it.
 ---@param path string
 ---@param workspaceRoot string?
+---@param guard lye.platform.Guard?
 ---@return string[]? flags
-function features.inactiveFileFlags(path, workspaceRoot)
+function features.inactiveFileFlags(path, workspaceRoot, guard)
 	local dir, modulePath = moduleLocation(path)
 	if not dir or not modulePath then return nil end
-	local state = features.of(dir, workspaceRoot)
+	local state = features.of(dir, workspaceRoot, guard)
 	if not state then return nil end
 	local claimed = state.claims[modulePath]
 	if not claimed then return nil end
@@ -249,9 +363,10 @@ end
 
 ---@param path string
 ---@param workspaceRoot string?
+---@param guard lye.platform.Guard?
 ---@return boolean
-function features.isInactiveFile(path, workspaceRoot)
-	return features.inactiveFileFlags(path, workspaceRoot) ~= nil
+function features.isInactiveFile(path, workspaceRoot, guard)
+	return features.inactiveFileFlags(path, workspaceRoot, guard) ~= nil
 end
 
 --- The flags that would enable a dependency alias the package disabled, when `name` is one of
@@ -259,10 +374,11 @@ end
 ---@param dir string? the requiring package's root
 ---@param name string the name written in `require`
 ---@param workspaceRoot string?
+---@param guard lye.platform.Guard?
 ---@return string[]? flags
-function features.disabledDependency(dir, name, workspaceRoot)
+function features.disabledDependency(dir, name, workspaceRoot, guard)
 	if not dir then return nil end
-	local state = features.of(dir, workspaceRoot)
+	local state = features.of(dir, workspaceRoot, guard)
 	if not state then return nil end
 	local alias = name:match("^([^.]+)")
 	return alias and state.disabledDeps[alias] or nil
@@ -274,10 +390,11 @@ end
 ---@param dir string?
 ---@param name string
 ---@param workspaceRoot string?
+---@param guard lye.platform.Guard?
 ---@return string[]? flags
-function features.inactiveModuleNameFlags(dir, name, workspaceRoot)
+function features.inactiveModuleNameFlags(dir, name, workspaceRoot, guard)
 	if not dir then return nil end
-	local state = features.of(dir, workspaceRoot)
+	local state = features.of(dir, workspaceRoot, guard)
 	if not state then return nil end
 	local spellings = { name }
 	if state.name and name:sub(1, #state.name + 1) == state.name .. "." then
@@ -303,13 +420,12 @@ function features.message(name, flags)
 	local sorted = {}
 	for _, flag in ipairs(flags) do sorted[#sorted + 1] = flag end
 	table.sort(sorted)
-	if #sorted == 1 then
-		return string.format('module "%s" is only available with feature "%s"', name, sorted[1])
-	end
 	local quoted = {}
-	for _, flag in ipairs(sorted) do quoted[#quoted + 1] = '"' .. flag .. '"' end
-	return string.format('module "%s" is only available with features %s',
-		name, table.concat(quoted, ", "))
+	for index = 1, #sorted do quoted[index] = "`" .. sorted[index] .. "`" end
+	if #sorted == 1 then
+		return string.format("module `%s` requires feature %s", name, quoted[1])
+	end
+	return string.format("module `%s` requires features %s", name, table.concat(quoted, ", "))
 end
 
 --- Why `require(name)` is not found in this package, when a feature flag is the reason. Nil when
@@ -317,10 +433,11 @@ end
 ---@param dir string? the requiring package's root
 ---@param name string
 ---@param workspaceRoot string?
+---@param guard lye.platform.Guard?
 ---@return string? message
-function features.unavailableMessage(dir, name, workspaceRoot)
-	local flags = features.disabledDependency(dir, name, workspaceRoot)
-		or features.inactiveModuleNameFlags(dir, name, workspaceRoot)
+function features.unavailableMessage(dir, name, workspaceRoot, guard)
+	local flags = features.disabledDependency(dir, name, workspaceRoot, guard)
+		or features.inactiveModuleNameFlags(dir, name, workspaceRoot, guard)
 	if not flags then return nil end
 	return features.message(name, flags)
 end

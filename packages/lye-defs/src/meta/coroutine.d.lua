@@ -2,6 +2,7 @@
 
 ---
 ---@class coroutinelib
+---@type coroutinelib
 coroutine = {}
 
 ---Creates a new coroutine, with body `f`. `f` must be a function. Returns this new coroutine, an object with type `"thread"`.
@@ -30,6 +31,7 @@ function coroutine.status(co: thread) end
 
 ---Creates a new coroutine, with body `f`; `f` must be a function. Returns a function that resumes the coroutine each time it is called.
 ---@nodiscard
+---@forward f
 function coroutine.wrap(f: function): function end
 
 ---Suspends the execution of the calling coroutine.

@@ -3,12 +3,11 @@
 ]]
 
 local json = require("lye-json")
+local analyzer = require("lye-engine")
 local position = require("lye-framework.position")
 local ast = require("lye-parser.ast")
 local AST_KIND, AST_STR = ast.KIND, ast.STR
 local KIND = require("lye-lexer").KIND
-local types = require("lye-doc.type")
-local TYPE_KIND = types.KIND
 local sourceMap = require("lye-lsp.language.source_map")
 local views = require("lye-lsp.language.views")
 local packages = require("lye-lsp.language.packages")
@@ -21,6 +20,7 @@ local editing = {}
 
 ---@param server lye.Server
 ---@param params lye.lsp.Params
+---@return lye.lsp.CodeLens[]
 function editing.onCodeLens(server, params)
 	local uri = params.textDocument?.uri
 	---@type lye.framework.Document?
@@ -31,7 +31,7 @@ function editing.onCodeLens(server, params)
 
 	local out = json.array()
 	local tree = names.parser
-	for _, variable in ipairs(names.variables) do
+	for _, variable in ipairs(analyzer.variables(names)) do
 		local declaration = variable.declaration
 		local value = declaration:valueIndex()
 		local isFunction = declaration:isFunction()
@@ -69,13 +69,7 @@ function editing.onDocumentLink(server, params)
 	---@type lye.framework.Document?
 	local document = uri and server.server.documents:get(uri)
 	if not uri or not document then return json.array() end
-	local nameTable = server.names
-	local names = nameTable and nameTable[uri]
-	if not names then
-		views.analyze(server, uri)
-		local refreshed = server.names
-		names = refreshed and refreshed[uri]
-	end
+	local names = views.featureNames(server, uri)
 	if not names then return json.array() end
 	local out = json.array()
 	local tree = names.parser
@@ -107,15 +101,9 @@ end
 ---@param params lye.lsp.Params
 ---@return { ranges: lye.lsp.Range[], wordPattern: string }?
 function editing.onLinkedEditingRange(server, params)
-	local target = symbols.symbolAt(server, params)
-	if not target then return nil end
-	local ranges = json.array()
-	---@cast ranges lye.lsp.Range[]
-	for _, reference in ipairs(symbols.referencesTo(server, target, true)) do
-		if reference.uri == target.uri then ranges[#ranges + 1] = reference.range end
-	end
-	if #ranges == 0 then return nil end
-	return { ranges = ranges, wordPattern = "[A-Za-z_][A-Za-z0-9_%.]*" }
+	-- Lua has no linked-editing construct. Identifier occurrences are renamed only by an explicit
+	-- `textDocument/rename`; answering here made clients rename every occurrence while typing.
+	return nil
 end
 
 ---@param server lye.Server
@@ -136,39 +124,6 @@ function editing.onMoniker(server, params)
 	}
 end
 
---- The class a symbol names, for the type hierarchy. A field resolves to the class that owns it;
---- a type name resolves to its declaration.
----@param server lye.Server
----@param name string
----@param uri string
----@return lye.Type?
-function editing.classType(server, name, uri)
-	local declarations = server.declarations
-	if not declarations then return nil end
-	local view = declarations:view(uri)
-	local held = view[name]
-	if types.isType(held) and held:is(TYPE_KIND.class) then
-		-- The open-document layer declares only what that file writes. A parent written in
-		-- another file is in the workspace layer, and the hierarchy asks for it.
-		if held:parentCount() == 0 then
-			for _, known in pairs(declarations.knownByRoot) do
-				local other = types.asType(known[name])
-				if other then
-					if other:is(TYPE_KIND.class) and other:parentCount() > 0 then
-						return other
-					end
-				end
-			end
-		end
-		return held
-	end
-	for _, known in pairs(declarations.knownByRoot) do
-		local other = types.asType(known[name])
-		if other then
-			if other:is(TYPE_KIND.class) then return other end
-		end
-	end
-end
 
 ---@param server lye.Server
 ---@param name string
@@ -191,7 +146,7 @@ function editing.onPrepareTypeHierarchy(server, params)
 	local target = symbols.symbolAt(server, params)
 	if not target then return nil end
 	local name = target.kind == "type" and target.name or target.owner or target.name
-	if not editing.classType(server, name, target.uri) then return nil end
+	if analyzer.classByName(target.uri, name) == 0 then return nil end
 	local item = editing.classItem(server, name, target.uri)
 	return item and { item } or nil
 end
@@ -205,13 +160,13 @@ function editing.onTypeHierarchySupertypes(server, params)
 	local name = data and data.name
 	local uri = item and item.uri
 	if not name or not uri then return json.array() end
-	local held = editing.classType(server, name, uri)
-	if not held then return json.array() end
-	local out = json.array() --[[@as lye.lsp.HierarchyItem[] ]]
-	for index = 1, held:parentCount() do
-		local parent = held:parentAt(index)
-		local parentName = parent:name()
-		local item = parentName and editing.classItem(server, parentName, uri)
+	local engine = analyzer
+	local id = engine.classByName(uri, name)
+	if id == 0 then return json.array() end
+	local out = json.array()
+	for index = 1, engine.parentCount(id) do
+		local parentName = engine.display(engine.parentAt(id, index))
+		local item = editing.classItem(server, parentName, uri)
 		if item then out[#out + 1] = item end
 	end
 	return out
@@ -226,24 +181,10 @@ function editing.onTypeHierarchySubtypes(server, params)
 	local name = data and data.name
 	local uri = item and item.uri
 	if not name or not uri then return json.array() end
-	local declarations = server.declarations
-	if not declarations then return json.array() end
-	local out, seen = json.array() --[[@as lye.lsp.HierarchyItem[] ]], {}
-	for _, known in pairs(declarations.knownByRoot) do
-		for otherName, held in pairs(known) do
-			local classType = types.asType(held)
-			if classType and classType:is(TYPE_KIND.class) and not seen[otherName] then
-				for index = 1, classType:parentCount() do
-					local parent = classType:parentAt(index)
-					if parent:name() == name then
-						seen[otherName] = true
-						local item = editing.classItem(server, otherName, uri)
-						if item then out[#out + 1] = item end
-						break
-					end
-				end
-			end
-		end
+	local out = json.array()
+	for _, otherName in ipairs(analyzer.subclassNames(uri, name)) do
+		local item = editing.classItem(server, otherName, uri)
+		if item then out[#out + 1] = item end
 	end
 	return out
 end
@@ -264,17 +205,18 @@ function editing.onDocumentColor(server, params)
 	local text, index = views.textOf(server, uri)
 	if not view or not text or not index then return json.array() end
 	local encoding = server.server.encoding
-	local out = json.array() --[[@as lye.lsp.ColorInformation[] ]]
+	local out = json.array()
 	for at = 1, parsed.tokens.count do
 		local token = parsed.tokens.arena[at]
 		if token.kind == KIND.number then
 			local written = parsed.tokens.texts[at]
-			local digits = written:match("^0[xX](%x+)$")
+			local digits = written and written:match("^0[xX](%x+)$") or nil
 			if digits and (#digits == 6 or #digits == 8) then
+				local hex = assert(digits)
 				---@param from integer
 				---@param to integer
 				local function channel(from, to)
-					return tonumber(digits:sub(from, to), 16) / 255
+					return (tonumber(hex:sub(from, to), 16) or 0) / 255
 				end
 				local alpha = #digits == 8 and channel(1, 2) or 1
 				local shift = #digits == 8 and 2 or 0
@@ -310,59 +252,12 @@ end
 ---@param params lye.lsp.Params
 ---@return unknown
 function editing.onExecuteCommand(server, params)
-	if params.command == "lye.showReferences" and params.arguments and params.arguments[3] then
-		---@cast params.arguments unknown[]
-		local held = params.arguments[3]
-		---@cast held unknown[]
-		return held
+	local arguments = params.arguments
+	if params.command == "lye.showReferences" and arguments and arguments[3] then
+		return arguments[3]
 	end
 	return nil
 end
 
---- Every code lens of a file, read from an analysis: the functions that are referenced. This is
---- what the record writer runs; a live handler answers from its own analysis.
----@param env lye.ExtractEnv
----@return lye.lsp.CodeLens[]
-function editing.computeLenses(env)
-	local names = env.names
-	if not names or not env.text then return {} end
-	local uri = env.uri
-	local out = {}
-	local tree = names.parser
-	---@param start integer
-	---@param stop integer
-	---@return lye.lsp.Range
-	local function rangeOf(start, stop)
-		if env.toRange then return env.toRange(start, stop) end
-		local index = env.index or require("lye-framework.position").buildLineIndex(env.text)
-		return positions.plainRange(env.text, index, start, stop, env.encoding)
-	end
-	for _, variable in ipairs(names.variables) do
-		local declaration = variable.declaration
-		local value = declaration:valueIndex()
-		local isFunction = declaration:isFunction()
-			or (value ~= nil and tree:kind(value) == AST_KIND["function"])
-		local places = #variable.references
-		if isFunction and places > 0 then
-			local range = rangeOf(declaration:start(), declaration:stop())
-			local locations = json.array()
-			for _, at in ipairs(variable.references) do
-				locations[#locations + 1] = {
-					uri = uri,
-					range = rangeOf(at, at + #variable.name - 1),
-				}
-			end
-			out[#out + 1] = {
-				range = range,
-				command = {
-					title = places == 1 and "1 reference" or (places .. " references"),
-					command = "lye.showReferences",
-					arguments = { uri, range.start, locations },
-				},
-			}
-		end
-	end
-	return out
-end
 
 return editing

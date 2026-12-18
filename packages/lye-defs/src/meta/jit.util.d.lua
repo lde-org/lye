@@ -61,15 +61,18 @@ function util.tracek(tr: integer, idx: integer) end
 ---@alias jit.snap integer[]
 
 ---@overload fun(tr: integer, sn: integer, getpos: boolean): jit.snap, integer
-function util.tracesnap(tr: integer, sn: integer): jit.snap? end
+---@return jit.snap?
+---@return integer?
+function util.tracesnap(tr: integer, sn: integer, getpos?: boolean) end
 
 ---@return string? mcode
 ---@return integer? addr
 ---@return integer? loop
 function util.tracemc(tr: integer) end
 
----@overload fun(exitno: integer): integer
-function util.traceexitstub(tr: integer, exitno: integer): integer? end
+---@overload fun(exitno: integer): integer?
+---@overload fun(tr: integer, exitno: integer): integer?
+function util.traceexitstub(a: integer, b?: integer): integer? end
 
 function util.ircalladdr(idx: integer): integer? end
 

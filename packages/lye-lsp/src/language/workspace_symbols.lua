@@ -2,78 +2,119 @@
 	Workspace symbol lookup.
 ]]
 
-local timing = require("lye-lsp.timing")
+local timing = require("lye-lsp.trace")
 local position = require("lye-framework.position")
 local json = require("lye-json")
 local Parser = require("lye-parser")
 local positions = require("lye-lsp.language.positions")
+local engineSelect = require("lye-engine")
+local fs = require("fs")
 
 
 local workspace_symbols = {}
 
----@param server lye.Server
-function workspace_symbols.workspaceSymbols(server)
-	if server.workspace then return server.workspace end
-	local started = timing.now()
+--- The line index of a source, kept per call rather than rebuilt: a workspace symbol request is
+--- rare enough that caching it would be more bookkeeping than it saves.
+---@param source string
+---@return lye.framework.LineIndex
+local function nameIndex(source)
+	return position.buildLineIndex(source)
+end
 
-	local out = json.array() --[[@as lye.lsp.WorkspaceSymbol[] ]]
+--- The symbols one file declares: its named functions and its file-level locals. A local a
+--- function literal gave a name to is that function, already listed, so it is not listed twice.
+---@param server lye.Server
+---@param uri string
+---@param source string the text the offsets were read from
+---@param index lye.framework.LineIndex
+---@param built lye.skeleton.Skeleton
+---@param out lye.lsp.WorkspaceSymbol[]
+---@return nil
+local function skeletonSymbols(server, uri, source, index, built, out)
+	local columns = require("lye-skeleton.columns")
+	local named = {}
+	for at = 1, #built.functions do
+		local record = built.functions[at]
+		if record.name ~= nil then
+			named[at] = true
+			out[#out + 1] = {
+				name = record.name,
+				kind = 12,
+				location = {
+					uri = uri,
+					range = positions.toRange(server, source, index, record.start, record.stop),
+				},
+			}
+		end
+	end
+	for at = 1, columns.fileLocalCount(built) do
+		local owner = columns.fileLocalFunction(built, at)
+		if owner == nil or not named[owner] then
+			local name = columns.fileLocalName(built, at)
+			local start = columns.fileLocalStart(built, at)
+			if name ~= nil and name ~= "" then
+				out[#out + 1] = {
+					name = name,
+					kind = 13,
+					location = {
+						uri = uri,
+						range = positions.toRange(server, source, index, start, start + #name - 1),
+					},
+				}
+			end
+		end
+	end
+end
+
+--- Every symbol of the workspace from the engine's skeletons: a file a live workspace holds is
+--- read from the skeleton it already has, and one it does not hold is built for its names and
+--- dropped. No file is analysed or checked for a symbol request.
+---@param server lye.Server
+---@param out lye.lsp.WorkspaceSymbol[]
+---@return integer files
+local function skeletonSymbolsOfWorkspace(server, out)
+	local expand = require("lye-lsp.check.expand")
+	local shared = require("lye-lsp.check.shared")
+	local skeleton = require("lye-skeleton")
 	local roots = server.server.rootPaths or { server.server.rootPath }
-	local seenFiles = {}
+	local seen = {}
 	local files = 0
-	---@param root string?
-	local function scan(root)
-		if not root then return end
-		local pipe = io.popen(string.format(
-		"find %q -type f -name '*.lua' -not -path '*/target/*' -not -path '*/.*/*' | head -2000", root))
-		if not pipe then return end
-		for file in pipe:lines() do
-			---@cast file string
-			if not seenFiles[file] then
-				seenFiles[file] = true
-				local handle = io.open(file, "rb")
-				-- A directory named like a file opens and then reads as nil, which is not a document.
-				local source = handle and handle:read("*a")
-				if handle then handle:close() end
-				if type(source) == "string" then
-					---@cast source string
-					files += 1
-					-- A symbol is a name the file declares, so the tree is all that is needed: analysing
-					-- every file of a project to list them typed and checked a workspace nobody asked
-					-- about, and one request over 126 files took the process from 17 MiB to 44.
-					local result = Parser.new(source):parse()
-					local index = nameIndex(source)
-					local uri = "file://" .. file
-					for at = 1, result:declarationCount() do
-						local declaration = result:declarationAt(at)
-						local qualifier = declaration:qualifier()
-						local name = declaration:name()
-						if qualifier ~= "param" and qualifier ~= "label"
-							and name and not name:find("[%.:]") then
-							local range = positions.toRange(server, source, index,
-								declaration:start(), declaration:stop())
-							out[#out + 1] = {
-								name = name,
-								kind = declaration:isFunction() and 12 or 13,
-								location = { uri = uri, range = range },
-							}
+	for _, root in ipairs(roots) do
+		if root then
+			for _, path in ipairs(expand.discover(root)) do
+				if path:match("%.lua$") then
+					local file = shared.absolute(path)
+					if not seen[file] then
+						seen[file] = true
+						local source = fs.read(file)
+						if type(source) == "string" then
+							files += 1
+							local built = engineSelect.heldSkeleton(file, source)
+							if built == nil then
+								built = skeleton.build(source, Parser.new(source):parse())
+							end
+							skeletonSymbols(server, "file://" .. file, source, nameIndex(source),
+								built, out)
 						end
 					end
 				end
 			end
 		end
-		pipe:close()
 	end
-	for _, root in ipairs(roots) do scan(root) end
+	return files
+end
+
+---@param server lye.Server
+---@return lye.lsp.WorkspaceSymbol[]
+function workspace_symbols.workspaceSymbols(server)
+	if server.workspace then return server.workspace end
+	local started = timing.now()
+
+	local out = json.array()
+	local files = skeletonSymbolsOfWorkspace(server, out)
 	server.workspace = out
 	timing.mark("workspace-symbols", started, string.format("files=%d symbols=%d", files, #out))
 	return out
-end
-
---- The line index of a source, kept per call rather than rebuilt: a workspace symbol request is
---- rare enough that caching it would be more bookkeeping than it saves.
----@param source string
-function nameIndex(source)
-	return position.buildLineIndex(source)
 end
 
 ---@param server lye.Server

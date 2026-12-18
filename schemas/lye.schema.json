@@ -5,6 +5,13 @@
 	"description": "The lye.json a workspace or package reads: plugins, module search paths, and diagnostic policy.",
 	"type": "object",
 	"properties": {
+		"exclude": {
+			"description": "Glob patterns, relative to this lye.json, for files a check walks past. They remain available to require and type resolution.",
+			"type": "array",
+			"items": {
+				"type": "string"
+			}
+		},
 		"$schema": {
 			"type": "string",
 			"description": "The schema this file follows."
@@ -100,6 +107,10 @@
 				}
 			},
 			"additionalProperties": false
+		},
+		"autoSync": {
+			"description": "Run `lde sync` automatically when a project's dependency target is missing or stale. Defaults to true.",
+			"type": "boolean"
 		}
 	},
 	"additionalProperties": false

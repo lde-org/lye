@@ -1,0 +1,1 @@
+{ "requirePaths": ["./local/?.lua"] }

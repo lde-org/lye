@@ -6,28 +6,30 @@
 	step the answer a resumed path gives is compared with the answer a fresh one gives:
 
 	  parser     tokens, nodes, declarations, scopes, the table maps and the parse diagnostics
-	  analyzer   diagnostics, the module's export type serialized to bytes, and the tree it parsed
 	  lsp        semantic tokens, hover and definition, sampled through the real server
 
-	The parser and analyzer comparisons drive `Parser.resumeAt` and the analyzer's `resume` argument
-	directly. The LSP comparison starts one cold session per sampled step and one warm session that
-	applies the same edits through `didChange`, then asks both the same questions; the server
-	derives the resumed span from the text itself, so a whole-text change exercises it as well as a
-	ranged one. Set `LSP=0` to skip it, and `LYE_INCREMENTAL=0` to skip the analyzer's warm path and
-	check the cold one alone.
+	The parser comparison drives `Parser.resumeAt` directly. The LSP comparison starts one cold
+	session per sampled step, and one warm session per sampled step that replays the edits through
+	`didChange` up to it, then asks both the same questions; the server derives the resumed span
+	from the text itself, so a whole-text change exercises it as well as a ranged one. Set `LSP=0`
+	to skip it.
 
 		lde run -C packages/lye-lsp ../../tools/incremental.lua
 		STEPS=8 SEED=7 lde run -C packages/lye-lsp ../../tools/incremental.lua
-		LYE_INCREMENTAL=0 lde run -C packages/lye-lsp ../../tools/incremental.lua   # cold path only
 		LSP=0 lde run -C packages/lye-lsp ../../tools/incremental.lua
 
-	A mismatch is written under `target/incremental-failures/` as the source after the edit, the
-	edit that produced it, both answers and the first lines they differ on. Any mismatch exits 1.
+	A mismatch is written under `/tmp/lye-incremental-failures/` (or the directory named by
+	`LYE_INCREMENTAL_FAILURES`) as the source after the edit, the edit that produced it, both
+	answers and the first lines they differ on. It is never written inside the repository: a
+	checked-out copy of a source there would be scanned by a later `lye check`. Any mismatch exits 1.
 
 	The corpus is the sources of every package, the tools, the assembled definitions, the 2331-line
 	benchmark fixture and a set of malformed snippets, so a clean run says the same thing about a
 	syntax error as about `language.lua`.
 ]]
+-- Rule 11: raise the trace and mcode limits before loading anything that compiles Lua.
+require("lye-lexer.jit")
+
 
 --- One edit the oracle applies, and what the comparison keeps about it.
 ---@class lye.IncrementalEdit
@@ -71,8 +73,6 @@ local lexer = require("lye-lexer")
 local parser = require("lye-parser")
 local ast = require("lye-parser.ast")
 local AST_KIND, AST_FLAG = ast.KIND, ast.FLAG
-local analyzer = require("lye-analyzer")
-local serial = require("lye-doc.serial")
 
 local SCRIPT = assert(debug.getinfo(1, "S").source:sub(2))
 local TOOLS = assert(SCRIPT:match("^(.*)/[^/]+$"))
@@ -88,10 +88,20 @@ if ROOT:sub(1, 1) ~= "/" then
 		pipe:close()
 	end
 end
-local FAILURES = ROOT .. "/target/incremental-failures"
+local FAILURES = os.getenv("LYE_INCREMENTAL_FAILURES") or "/tmp/lye-incremental-failures"
 local LSP_PACKAGE = ROOT .. "/packages/lye-lsp"
 local LSP_FIXTURE = LSP_PACKAGE .. "/tests/fixtures/server.lua"
-local INPUT = "/tmp/lye-incremental-session.bin"
+-- Paths the LSP sessions write while the run is in flight. A pid segment keeps two runs on the
+-- same machine from writing each other's frames and cache: a shared file makes one session read
+-- half a frame written by the other, which looks like a crash in the server, not a harness bug.
+local ffi = require("ffi")
+pcall(ffi.cdef, "int getpid(void);")
+local PID = tostring(os.time())
+do
+	local ok, value = pcall(function() return ffi.C.getpid() end)
+	if ok and value then PID = tostring(tonumber(value)) end
+end
+local INPUT = "/tmp/lye-incremental-session-" .. PID .. ".bin"
 
 local SEED = tonumber(os.getenv("SEED")) or 20261024
 local STEPS = tonumber(os.getenv("STEPS")) or 6
@@ -100,7 +110,6 @@ local LSP = os.getenv("LSP") ~= "0"
 local LSP_FILES = tonumber(os.getenv("LSP_FILES")) or 2
 local LSP_STEPS = tonumber(os.getenv("LSP_STEPS")) or 2
 local VERBOSE = os.getenv("VERBOSE") == "1"
-local INCREMENTAL = os.getenv("LYE_INCREMENTAL") ~= "0"
 
 --- xorshift32, so a run of this file with the same seed edits the same bytes in the same order.
 local state = SEED % 0xffffffff
@@ -119,6 +128,7 @@ local function pick(count)
 end
 
 ---@param path string
+---@return string?
 local function read(path)
 	local handle = io.open(path, "rb")
 	if not handle then return nil end
@@ -151,6 +161,7 @@ local function sources(dir, pattern)
 	return found
 end
 
+---@type { name: string, text: string }[]
 local MALFORMED = {
 	{ name = "empty", text = "" },
 	{ name = "unterminated-string", text = "local s = \"abc\nreturn s\n" },
@@ -163,7 +174,9 @@ local MALFORMED = {
 }
 
 --- The corpus, each entry carrying its text so an edit can be replayed without the disk.
+---@return lye.IncrementalEntry[]
 local function corpus()
+	---@type lye.IncrementalEntry[]
 	local entries = {}
 	---@param name string
 	---@param text string
@@ -198,8 +211,9 @@ local function corpus()
 	end
 
 	if FILE_LIMIT > 0 and #entries > FILE_LIMIT then
+		---@type lye.IncrementalEntry[]
 		local held = {}
-		for index = 1, FILE_LIMIT do held[index] = entries[index] end
+		for index = 1, FILE_LIMIT do held[index] = assert(entries[index]) end
 		return held
 	end
 	return entries
@@ -378,6 +392,9 @@ local function dumpParse(parsed)
 		for _, tableId in ipairs(tables) do held[#held + 1] = tostring(tableId) .. ":" .. table.concat(entries(tableId), ",") end
 		return table.concat(held, " ")
 	end
+	---@param count integer
+	---@param nameAt fun(at: integer): string
+	---@return string[]
 	local function sortedEntries(count, nameAt)
 		local values = {}
 		for at = 1, count do values[#values + 1] = nameAt(at) end
@@ -387,16 +404,22 @@ local function dumpParse(parsed)
 	out[#out + 1] = "fields=" .. keyed(function(tableId)
 		local count = parsed:mapCount(tableId)
 		if count < 0 then return {} end
-		return sortedEntries(count, function(at)
+		---@param at integer
+		---@return string
+		local function fieldAt(at)
 			return assert(parsed:mapName(tableId, at)) .. "=" .. tostring(parsed:mapKind(tableId, at))
-		end)
+		end
+		return sortedEntries(count, fieldAt)
 	end)
 	out[#out + 1] = "fieldValues=" .. keyed(function(tableId)
 		local count = parsed:mapCount(tableId)
 		if count < 0 then return {} end
-		return sortedEntries(count, function(at)
+		---@param at integer
+		---@return string
+		local function valueAt(at)
 			return assert(parsed:mapName(tableId, at)) .. "=" .. tostring(parsed:mapValue(tableId, at))
-		end)
+		end
+		return sortedEntries(count, valueAt)
 	end)
 	out[#out + 1] = "indexes=" .. keyed(function(tableId)
 		local count = parsed:elementCount(tableId)
@@ -416,29 +439,6 @@ local function dumpParse(parsed)
 	table.sort(diagnostics)
 	out[#out + 1] = "diagnostics=" .. table.concat(diagnostics, "\n")
 	return table.concat(out, "\n")
-end
-
---- Diagnostics are compared without their order: the same finding in the same place is the same
---- finding whether a resumed pass met it before or after another.
----@param diagnostics lye.analyzer.Diagnostic[]
-local function dumpDiagnostics(diagnostics)
-	local out = {}
-	for _, entry in ipairs(diagnostics or {}) do
-		out[#out + 1] = string.format("%d|%d|%d|%s", entry.start or -1, entry.stop or -1,
-			entry.severity or 1, entry.message or "")
-	end
-	table.sort(out)
-	return table.concat(out, "\n")
-end
-
---- A type as bytes: what a module cache would persist, so a warm result has to produce the same.
----@param value unknown
-local function dumpType(value)
-	if value == nil then return "nil" end
-	local ok, bytes = pcall(serial.write, value)
-	if not ok then return "error: " .. tostring(bytes) end
-	if type(bytes) ~= "string" then return "nil" end
-	return bytes
 end
 
 --- The first lines two dumps differ on, which is what a failure file is for.
@@ -527,6 +527,11 @@ end
 ---@param parsed lye.Tree
 ---@param text string
 ---@param action integer 1 insert, 2 delete, 3 replace
+---@param category string
+---@param parsed lye.Tree
+---@param text string
+---@param action integer
+---@return lye.IncrementalEdit?
 local function choose(category, parsed, text, action)
 	---@param start integer
 	---@param delete integer
@@ -559,7 +564,7 @@ local function choose(category, parsed, text, action)
 			if tag then candidates[#candidates + 1] = { token = token, tag = tag } end
 		end
 		if #candidates == 0 then return nil end
-		local held = candidates[pick(#candidates)]
+		local held = assert(candidates[pick(#candidates)])
 		-- `---@tag`: four bytes of `---@`, then the tag itself.
 		local at = held.token.start + 4
 		if action == 1 then return edit(at + #held.tag, 0, " ") end
@@ -581,6 +586,7 @@ local function choose(category, parsed, text, action)
 			local id = parsed:kindAt(AST_KIND["function"], at)
 			functions[#functions + 1] = { start = parsed:start(id), stop = parsed:stop(id) }
 		end
+		---@type integer[]
 		local candidates = {}
 		for id = 1, parsed:nodeCount() do
 			local kind = parsed:kind(id)
@@ -595,7 +601,7 @@ local function choose(category, parsed, text, action)
 			end
 		end
 		if #candidates == 0 then return nil end
-		local start = candidates[pick(#candidates)]
+		local start = assert(candidates[pick(#candidates)])
 		if action == 1 then return edit(start, 0, "-- probe\n\t") end
 		if action == 2 then return edit(start, math.min(2, #text - start + 1), "") end
 		return edit(start, math.min(4, #text - start + 1), "-- r")
@@ -697,7 +703,9 @@ local function session(frames, cache)
 		local length = tonumber(output:sub(at, stop - 4):match("[Cc]ontent%-[Ll]ength:%s*(%d+)"))
 		if not length then break end
 		local ok, message = pcall(json.decode, output:sub(stop + 1, stop + length))
-		if ok and type(message) == "table" and message.id ~= nil then
+		-- Only answers are keyed by id: the server asks its own requests too (a token refresh), and
+		-- its id space is independent of the client's, so one must not shadow the other.
+		if ok and type(message) == "table" and message.id ~= nil and message.method == nil then
 			byId[tostring(message.id)] = message
 		end
 		at = stop + 1 + length
@@ -712,6 +720,8 @@ local canonical
 local function canonicalTable(value)
 	local keys = {}
 	for key in pairs(value) do keys[#keys + 1] = key end
+	---@param left unknown
+	---@param right unknown
 	table.sort(keys, function(left, right) return tostring(left) < tostring(right) end)
 	local out = { "{" }
 	for _, key in ipairs(keys) do
@@ -731,98 +741,192 @@ end
 
 --- What the editor asks for at one point in a text. The ids come from the step, so the cold and
 --- the warm session ask the same questions with the same numbers and the answers line up.
+---
+--- The colour is asked twice: immediately, which the server may answer from the syntax pass, and
+--- again after a diagnostic pull, which is not a passive request, so the second token answer is the
+--- refined one. Both are compared, so the syntax pass and the refinement it is patched into are
+--- held to the cold answer alike.
 ---@param uri string
 ---@param text string
 ---@param step integer
----@return lye.IncrementalRequest[]
+---@return table<string, unknown>[] messages
+---@return lye.IncrementalRequest[] compared
 local function asks(uri, text, step)
 	local base = step * 100
-	local list = {
-		{
-			jsonrpc = "2.0", id = base + 1, method = "textDocument/semanticTokens/full",
-			params = { textDocument = { uri = uri } },
-		},
-	}
+	---@param id integer
+	---@param method string
+	---@param extra table<string, unknown>?
+	---@return lye.IncrementalRequest
+	local function ask(id, method, extra)
+		local params = { textDocument = { uri = uri } }
+		if extra ~= nil then
+			for key, value in pairs(extra) do params[key] = value end
+		end
+		return { jsonrpc = "2.0", id = id, method = method, params = params }
+	end
+	---@type table<string, unknown>[]
+	local messages = { ask(base + 1, "textDocument/semanticTokens/full") }
 	local value = 1
+	-- The first hover/definition answers are compared as they come: they are the answers a reader
+	-- gets before the body pass has run, and they must agree with the cold session's.
 	for _, position in ipairs(probePositions(text, 5)) do
 		value += 1
-		list[#list + 1] = {
-			jsonrpc = "2.0", id = base + value, method = "textDocument/hover",
-			params = { textDocument = { uri = uri }, position = position },
-		}
+		messages[#messages + 1] = ask(base + value, "textDocument/hover", { position = position })
 		value += 1
-		list[#list + 1] = {
-			jsonrpc = "2.0", id = base + value, method = "textDocument/definition",
-			params = { textDocument = { uri = uri }, position = position },
-		}
+		messages[#messages + 1] = ask(base + value, "textDocument/definition", { position = position })
 	end
-	return list
+	-- A diagnostic pull is not passive: the engine checks the document before it answers, so the
+	-- second token answer is the refined one. Its findings are compared; its report identity is
+	-- not, because it carries the document version, which differs between a cold open and a
+	-- session that replayed the edits. A mismatch is a real difference: the two cases a change
+	-- used to keep (a class field the new text no longer declares, and an `unused-local` finding
+	-- the new text no longer earns) are compared like every other answer, and the steps that used
+	-- to hit them are the ones this check samples.
+	messages[#messages + 1] = ask(base + 90, "textDocument/diagnostic")
+	messages[#messages + 1] = ask(base + 91, "textDocument/semanticTokens/full")
+	---@type lye.IncrementalRequest[]
+	local compared = {}
+	for _, message in ipairs(messages) do
+		---@cast message lye.IncrementalRequest
+		if message.id ~= nil then compared[#compared + 1] = message end
+	end
+	return messages, compared
+end
+
+--- What an answer is compared by. A diagnostic report's resultId and kind carry the document
+--- version, which differs between a cold open and a session that replayed the edits; the findings
+--- themselves are what the two sessions must agree on. A diagnostic list is a set: the order two
+--- sessions append the same findings in is not part of the answer, so it is sorted away.
+---@param answer lye.IncrementalAnswer?
+---@param method string
+---@return unknown
+local function comparedValue(answer, method)
+	local result = answer ~= nil and answer.result or nil
+	if method == "textDocument/diagnostic" and type(result) == "table" then
+		local items = result.items
+		if type(items) ~= "table" then return nil end
+		local sorted = {}
+		for index, item in ipairs(items) do sorted[index] = canonical(item) end
+		table.sort(sorted)
+		return table.concat(sorted, "\n")
+	end
+	return result
 end
 
 local lspChecks, lspMismatches, lspSkipped = 0, 0, nil
+local sourcesMoved = false
 
---- One cold session per sampled step and one warm session for the sequence; the answers have to
---- agree. A mismatch is reported through the same failure directory as the other paths.
+--- The sources an LSP session executes: each package's `target/` links name its `src/`, and the
+--- definitions and the tool are read from the same tree. A file that moved between the cold and
+--- warm session is a different server, and a difference between their answers is not an answer.
+---@return string
+local function serverSources()
+	local parts = {}
+	-- Only the files a session executes: a package's `src/` and the fixture server. Scanned
+	-- through their sources rather than `target/`, whose links a build may replace without
+	-- changing a line the server runs.
+	for _, dir in ipairs({ ROOT .. "/packages" }) do
+		for path in fs.scan(dir, "**/*.lua", { absolute = true }) do
+			if path:find("/src/", 1, true) ~= nil or path:find("/tests/fixtures/server.lua", 1, true) ~= nil then
+				local stat = fs.stat(path)
+				if stat ~= nil then
+					parts[#parts + 1] = path .. ":" .. tostring(stat.size) .. ":" .. tostring(stat.modifyTime)
+				end
+			end
+		end
+	end
+	table.sort(parts)
+	table.sort(parts)
+	return table.concat(parts, "\n")
+end
+
+--- One cold session per sampled step and one warm session per sampled step that replays the edits
+--- leading to it; the answers have to agree. A mismatch is reported through the same failure
+--- directory as the other paths.
+---
+--- The warm session stops at the sampled step instead of applying every edit first: a request is
+--- answered for the version its editor held when it wrote the request, and a token request written
+--- before later edits is correctly answered `ContentModified` rather than with tokens. A single
+--- session that had already received the rest of the sequence would have no comparable answer for
+--- the steps it passed, so the replay session is the one that keeps the comparison.
 ---@param entry lye.IncrementalEntry
 ---@param steps lye.IncrementalStep[]
 ---@param sampled integer[]
 ---@param cache string
-local function lspCase(entry, steps, sampled, cache)
-	local base = { jsonrpc = "2.0", id = 1, method = "initialize", params = { capabilities = {} } }
+---@param sourcesAtStart string
+local function lspCase(entry, steps, sampled, cache, sourcesAtStart)
+	local base = { jsonrpc = "2.0", id = 1, method = "initialize", params = { capabilities = {
+		workspace = { semanticTokens = { refreshSupport = true } },
+	} } }
 	local exit = { jsonrpc = "2.0", method = "exit" }
 
-	for _, step in ipairs(sampled) do
-		local questions = asks(entry.uri, steps[step].text, step)
-		local frames = { frame(base), frame({
+	---@param uri string
+	---@param text string
+	---@param version integer
+	---@return string
+	local function didOpen(uri, text, version)
+		return frame({
 			jsonrpc = "2.0", method = "textDocument/didOpen",
-			params = { textDocument = { uri = entry.uri, languageId = "lua", version = 1, text = steps[step].text } },
-		}) }
-		for _, request in ipairs(questions) do frames[#frames + 1] = frame(request) end
-		frames[#frames + 1] = frame(exit)
-		steps[step].cold = session(frames, cache)
-		steps[step].ids = questions
+			params = { textDocument = { uri = uri, languageId = "lua", version = version, text = text } },
+		})
 	end
 
-	local frames = { frame(base), frame({
-		jsonrpc = "2.0", method = "textDocument/didOpen",
-		params = { textDocument = { uri = entry.uri, languageId = "lua", version = 1, text = entry.text } },
-	}) }
-	local wanted = {}
-	for _, step in ipairs(sampled) do wanted[step] = true end
-	for index, step in ipairs(steps) do
-		frames[#frames + 1] = frame({
+	---@param step lye.IncrementalStep
+	---@param index integer
+	---@return string
+	local function didChange(step, index)
+		return frame({
 			jsonrpc = "2.0", method = "textDocument/didChange",
 			params = {
 				textDocument = { uri = entry.uri, version = index + 1 },
 				contentChanges = { { text = step.text } },
 			},
 		})
-		if wanted[index] then
-			for _, request in ipairs(asks(entry.uri, step.text, index)) do
-				frames[#frames + 1] = frame(request)
-			end
-		end
 	end
-	frames[#frames + 1] = frame(exit)
-	local warm = session(frames, cache)
 
 	for _, step in ipairs(sampled) do
-		local cold = steps[step].cold or {}
+		local current = assert(steps[step])
+		local messages, compared = asks(entry.uri, current.text, step)
+		local frames = { frame(base), didOpen(entry.uri, current.text, 1) }
+		for _, message in ipairs(messages) do frames[#frames + 1] = frame(message) end
+		frames[#frames + 1] = frame(exit)
+		current.cold = session(frames, cache)
+		current.ids = compared
+	end
+
+	for _, step in ipairs(sampled) do
+		local current = assert(steps[step])
+		---@type string[]
+		local frames = { frame(base), didOpen(entry.uri, entry.text, 1) }
+		for index = 1, step do frames[#frames + 1] = didChange(assert(steps[index]), index) end
+		local messages = asks(entry.uri, current.text, step)
+		for _, message in ipairs(messages) do frames[#frames + 1] = frame(message) end
 		---@type lye.IncrementalRequest[]
-		local ids = steps[step].ids or {}
+		local ids = current.ids or {}
+		frames[#frames + 1] = frame(exit)
+		local warm = session(frames, cache)
+
+		local cold = current.cold or {}
 		for _, request in ipairs(ids) do
 			local key = tostring(request.id)
-			local expected = canonical(cold[key] and cold[key].result)
-			local actual = canonical(warm[key] and warm[key].result)
+			local expected = canonical(comparedValue(cold[key], request.method))
+			local actual = canonical(comparedValue(warm[key], request.method))
 			lspChecks += 1
 			if expected ~= actual then
+				if serverSources() ~= sourcesAtStart then
+					print(string.format(
+						"incremental: the server sources changed during the run; %s step %d compared two different builds, not two timings",
+						entry.name, step))
+					sourcesMoved = true
+				else
 				lspMismatches += 1
 				local history = {}
-				for index = 1, step do history[#history + 1] = steps[index].edit end
+				for index = 1, step do history[#history + 1] = assert(steps[index]).edit end
 				fail("lsp", entry, step, {
 					category = "lsp", start = 0, from = 0, delete = 0, text = "", resume = nil,
-					source = steps[step].text, history = history,
+					source = current.text, history = history,
 				}, expected, actual)
+				end
 			end
 		end
 	end
@@ -852,8 +956,9 @@ local function lsp(entries, sequences)
 		return
 	end
 
-	local cache = "/tmp/lye-V-incremental-lsp"
+	local cache = "/tmp/lye-V-incremental-lsp-" .. PID
 	os.execute("rm -rf " .. string.format("%q", cache))
+	local sourcesAtStart = serverSources()
 	for _, entry in ipairs(chosen) do
 		local steps = sequences[entry.name]
 		if steps then
@@ -864,32 +969,27 @@ local function lsp(entries, sequences)
 			end
 			if #sampled == 0 then sampled[1] = 1 end
 			if VERBOSE then print("lsp sampled: " .. entry.name .. " steps " .. table.concat(sampled, ",")) end
-			lspCase(entry, steps, sampled, cache)
+			lspCase(entry, steps, sampled, cache, sourcesAtStart)
 		end
 	end
 end
 
-local PRELUDE = analyzer.prelude(require("lye-defs"))
 local entries = corpus()
 ---@type table<string, lye.IncrementalStep[]>
 local sequences = {}
-local checks, resumedParser, resumedAnalyzer = 0, 0, 0
-local analyzerSkipped = nil
-if not INCREMENTAL then analyzerSkipped = "LYE_INCREMENTAL=0" end
+local checks, resumedParser = 0, 0
 
 os.execute("rm -rf " .. string.format("%q", FAILURES))
 os.execute("mkdir -p " .. string.format("%q", FAILURES))
 
 local startedAt = os.clock()
-for fileIndex, entry in ipairs(entries) do
+for fileIndex, rawEntry in ipairs(entries) do
+	local entry = assert(rawEntry) --[[@as lye.IncrementalEntry ]]
 	local text = entry.text
 	---@type lye.IncrementalStep[]
 	local steps = {}
 	---@type lye.IncrementalEdit[]
 	local history = {}
-	-- The result the text held before the next edit, which is what A3.3 reads as `previous`.
-	---@type lye.analyzer.Result?
-	local previousAnalysis
 
 	for step = 1, STEPS do
 		local action = (step - 1) % 3 + 1
@@ -923,36 +1023,6 @@ for fileIndex, entry in ipairs(entries) do
 		edit.resume = resume and ("from=" .. resume.from) or "nil"
 		local cold = parser.new(edited):parse()
 
-		-- The analyzer, when its incremental path is on: the same diagnostics and the same module
-		-- export bytes, from a warm run and a cold one. The options are the frozen shape of §2.2:
-		-- `incremental = false` names the cold path explicitly, and the warm run is handed the
-		-- predecessor result and the byte the edit starts at, so item reuse is compared too once
-		-- it exists. A run of code that does not read them yet ignores them.
-		if INCREMENTAL then
-			local beforeAnalysis = previousAnalysis or analyzer.analyze(text, PRELUDE)
-			local coldAnalysis = analyzer.analyze(edited, PRELUDE, nil, nil, nil, nil, nil, nil, nil, nil,
-				{ uri = entry.uri, incremental = false })
-			previousAnalysis = coldAnalysis
-			if resume then
-				resumedAnalyzer += 1
-				local warmAnalysis = analyzer.analyze(edited, PRELUDE, nil, nil, resume, nil, nil, nil,
-					nil, nil, { uri = entry.uri, previous = beforeAnalysis, from = edit.from })
-				local coldDiagnostics = dumpDiagnostics(coldAnalysis.diagnostics)
-				local warmDiagnostics = dumpDiagnostics(warmAnalysis.diagnostics)
-				if coldDiagnostics ~= warmDiagnostics then
-					fail("diagnostics", entry, step, edit, coldDiagnostics, warmDiagnostics)
-				end
-				local coldType = dumpType(coldAnalysis.module)
-				local warmType = dumpType(warmAnalysis.module)
-				if coldType ~= warmType then
-					fail("module", entry, step, edit, coldType, warmType)
-				end
-				local coldTree = dumpParse(coldAnalysis.parser)
-				local warmTree = dumpParse(warmAnalysis.parser)
-				if coldTree ~= warmTree then fail("analyzer-parser", entry, step, edit, coldTree, warmTree) end
-			end
-		end
-
 		-- The parser: keep what is before the edit and compare with a fresh parse of the result.
 		if resume then
 			local pristine = parser.new(text):parse()
@@ -978,18 +1048,21 @@ lsp(entries, sequences)
 
 local elapsed = os.clock() - startedAt
 print(string.format(
-	"incremental: %d files, %d steps, %d parser resumes, %d analyzer resumes, %d LSP checks, %.2fs",
-	#entries, checks, resumedParser, resumedAnalyzer, lspChecks, elapsed))
+	"incremental: %d files, %d steps, %d parser resumes, %d LSP checks, %.2fs",
+	#entries, checks, resumedParser, lspChecks, elapsed))
 print("categories: " .. table.concat((function()
 	local held = {}
 	for _, name in ipairs(categories) do held[#held + 1] = name .. "=" .. tostring(used[name] or 0) end
 	return held
 end)(), " "))
-if analyzerSkipped then print("analyzer warm: skipped (" .. analyzerSkipped .. ")") end
 if lspSkipped then print("lsp warm: skipped (" .. lspSkipped .. ")") end
 print(string.format("mismatches: %d", failures))
+if sourcesMoved then
+	print("incremental: the server sources changed during the LSP sample; run it on a quiet tree")
+	os.exit(1)
+end
 if failures > 0 then
-	print("failures saved under " .. FAILURES:sub(#ROOT + 2))
+	print("failures saved under " .. FAILURES)
 	os.exit(1)
 end
 os.exit(0)

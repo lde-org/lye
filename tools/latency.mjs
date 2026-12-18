@@ -7,8 +7,7 @@
 //
 // Two checkouts are what this is for: `git worktree add /tmp/lye-before <ref>` and the same command
 // against each answers whether a change cost anything on the path an editor takes — an open, a
-// keystroke, a hover, the semantic tokens. `tools/bench.lua` answers the same question about the
-// analyzer alone, which is cheap enough to measure inside one process.
+// keystroke, a hover, the semantic tokens.
 //
 // The file opened is the language server's own largest source file unless FILE names another, and
 // the phases are:
@@ -24,7 +23,7 @@
 // Each round is a fresh server, so a round includes the JIT warming up; the best round is reported
 // for that reason. A second line carries the server's own marks — initialize, the workspace scans,
 // each analysis, the token build and the plugin walk — so a phase that is the editor waiting can be
-// told from a phase that is the server working. LYE_TIMING=1 is set for the child; COLD=1 empties
+// told from a phase that is the server working. LYE_TRACE=timing is set for the child; COLD=1 empties
 // the cache before every round and FILE=path opens another document, which is the usual way to
 // separate a first run from a typical one.
 import { spawn } from "node:child_process";
@@ -58,7 +57,7 @@ async function once() {
 	if (cold) rmSync(cache, { recursive: true, force: true });
 	const child = spawn("lde", ["run", "-C", `${tree}/packages/lye-lsp`, "tests/fixtures/server.lua"], {
 		cwd: tree,
-		env: { ...process.env, LYE_CACHE_DIR: cache, LYE_TIMING: process.env.LYE_TIMING ?? "1" },
+		env: { ...process.env, LYE_CACHE_DIR: cache, LYE_TRACE: process.env.LYE_TRACE ?? "timing" },
 		stdio: ["pipe", "pipe", "pipe"],
 	});
 

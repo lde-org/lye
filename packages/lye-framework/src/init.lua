@@ -25,6 +25,11 @@ server.METHOD = {
 	publishDiagnostics = "textDocument/publishDiagnostics",
 	diagnostic = "textDocument/diagnostic",
 	workspaceDiagnostic = "workspace/diagnostic",
+	workspaceDiagnosticRefresh = "workspace/diagnostic/refresh",
+	semanticTokensRefresh = "workspace/semanticTokens/refresh",
+	progress = "$/progress",
+	workDoneProgressCreate = "window/workDoneProgress/create",
+	showMessage = "window/showMessage",
 	logMessage = "window/logMessage",
 	hover = "textDocument/hover",
 	definition = "textDocument/definition",
@@ -81,14 +86,44 @@ server.LOG = {
 	log = 4,
 }
 
+--- The requests whose answer the user is waiting on. A burst written by one edit is reordered so
+--- these run before the token, inlay-hint and diagnostic pulls the same edit made: colour can
+--- wait, the hover under the cursor cannot.
+local INTERACTIVE = {
+	[server.METHOD.hover] = true,
+	[server.METHOD.completion] = true,
+	[server.METHOD.signatureHelp] = true,
+	[server.METHOD.definition] = true,
+}
+
+--- The requests whose answer describes the document version the client held when it wrote them.
+--- A change written later in the same burst means the answer would describe text the client no
+--- longer has, and the protocol names that answer `ContentModified`.
+local SNAPSHOT = {
+	[server.METHOD.semanticTokens] = true,
+	[server.METHOD.semanticTokensDelta] = true,
+	[server.METHOD.semanticTokensRange] = true,
+	[server.METHOD.inlayHint] = true,
+	[server.METHOD.diagnostic] = true,
+}
+
+--- The requests that start or end a session. They keep their place in a burst: nothing written
+--- after `shutdown` may run before it, and nothing may run before `initialize`.
+local BARRIER = {
+	[server.METHOD.initialize] = true,
+	[server.METHOD.shutdown] = true,
+}
+
 ---@class lye.framework.TextDocument
 ---@field uri string
----@field text string
+---@field text string?
 ---@field version integer?
 
 --- What a client says it can do, as far as this server reads it.
 ---@class lye.framework.ClientCapabilities
 ---@field general { positionEncodings: string[]? }?
+---@field window { workDoneProgress: boolean? }?
+---@field workspace { semanticTokens: { refreshSupport: boolean? }?, diagnostics: { refreshSupport: boolean? }?, didChangeWatchedFiles: { dynamicRegistration: boolean? }? }?
 
 --- The parameters a notification or request carries. The protocol gives each method its own
 --- shape, and a handler is registered by method name rather than by type, so the bag is read here
@@ -126,8 +161,8 @@ end
 ---@field rootPaths string[]? every folder the client opened, in the order it sent them
 ---@field clientCapabilities lye.framework.ClientCapabilities the `capabilities` the client sent with `initialize`
 ---@field handlers table<string, fun(self: lye.framework.Server, params: unknown, id: unknown): unknown>
----@field answered table<integer|string, boolean> the requests a handler answered itself
----@field pending table<integer|string, boolean> the outbound requests whose responses are still ignored
+---@field answered table<integer|string|lye.json.null, boolean> the requests a handler answered itself
+---@field pending table<integer|string|lye.json.null, boolean> the outbound requests whose responses are still ignored
 ---@field options { name: string?, version: string? }
 local Server = {}
 Server.__index = Server
@@ -152,13 +187,6 @@ function Server:on(method, handler)
 end
 
 ---@param self lye.framework.Server
----@param method string
----@return fun(self: lye.framework.Server, params: unknown, id: unknown): unknown?
-function Server:handlerFor(method)
-	return self.handlers[method]
-end
-
----@param self lye.framework.Server
 ---@param key string
 ---@param value unknown
 function Server:capability(key, value)
@@ -174,7 +202,7 @@ end
 ---@param id integer|string|lye.json.null|nil
 ---@param result unknown
 function Server:respond(id, result)
-	self.answered[id] = true
+	if id ~= nil then self.answered[id] = true end
 	self.connection:respond(id, result)
 end
 
@@ -233,7 +261,6 @@ local function rememberRoot(self, params)
 	end
 	local folders = params.workspaceFolders
 	if type(folders) == "table" then
-		---@cast folders { uri: string }[]
 		for _, folder in ipairs(folders) do add(folder.uri) end
 	end
 	add(params.rootUri)
@@ -361,13 +388,158 @@ function Server:handle(message)
 		end
 		-- The record is only needed while this request is in flight: leaving it behind would grow
 		-- a table entry for every hover and completion of a session.
-		self.answered[message.id] = nil
+		if message.id ~= nil then self.answered[message.id] = nil end
 	else
 		-- A raised notification error is discarded by the transport, since there is no id
 		-- to answer with. Log it, or a broken handler fails in complete silence.
 		local isOk, err = pcall(handler, self, message.params, nil)
 		if not isOk then self:log(tostring(err)) end
 	end
+end
+
+--- The key a request id is compared by. The JSON form is part of it: a client may use numbers or
+--- strings, and a cancel for `1` must not name a request whose id is `"1"`.
+---@param id unknown
+local function idKey(id)
+	local kind = type(id)
+	if kind == "number" then return "n" .. id end
+	if kind == "string" then return "s" .. id end
+	return kind .. tostring(id)
+end
+
+--- The version each open document holds at the point a message of the burst was written, and the
+--- version it holds after the whole burst. `documents` holds the versions before the burst, so
+--- the scan replays the changes in it: a request is about the text the client held when it wrote
+--- the request, not about the text the burst ends at.
+---@param batch lye.rpc.Message[]
+---@param documents lye.framework.DocumentStore
+---@return table<lye.rpc.Message, integer?> arrival
+---@return table<string, integer?> latest
+local function versionsAt(batch, documents)
+	---@type table<lye.rpc.Message, integer?>
+	local arrival = {}
+	---@type table<string, integer?>
+	local latest = {}
+	---@type table<string, boolean>
+	local seen = {}
+	---@param uri string
+	local function versionOf(uri)
+		if not seen[uri] then
+			seen[uri] = true
+			local document = documents:get(uri)
+			latest[uri] = document and document.version
+		end
+		return latest[uri]
+	end
+	for _, message in ipairs(batch) do
+		local params = message.params
+		local textDocument = type(params) == "table" and params.textDocument or nil
+		local uri = type(textDocument) == "table" and textDocument.uri or nil
+		if type(uri) == "string" then
+			local method = message.method
+			if method == server.METHOD.didOpen or method == server.METHOD.didChange then
+				local document = textDocument --[[@as { version: integer? }]]
+				latest[uri], seen[uri] = document.version, true
+			elseif method == server.METHOD.didClose then
+				latest[uri], seen[uri] = nil, true
+			end
+			if isRequest(message) then arrival[message] = versionOf(uri) end
+		end
+	end
+	return arrival, latest
+end
+
+--- The interactive requests first; requests of the same rank keep the order they were written in.
+--- `table.sort` is not stable, so arrival is part of the comparison.
+---@param run lye.rpc.Message[]
+local function sortByPriority(run)
+	if #run < 2 then return end
+	local arrival = {}
+	for index, message in ipairs(run) do arrival[message] = index end
+	table.sort(run, function(left, right)
+		local leftRank = INTERACTIVE[left.method] and 0 or 1
+		local rightRank = INTERACTIVE[right.method] and 0 or 1
+		if leftRank ~= rightRank then return leftRank < rightRank end
+		return arrival[left] < arrival[right]
+	end)
+end
+
+--- Order one burst of messages, and report the requests in it that must not run at all.
+---
+--- The read loop reads everything the client has already written before it handles the first
+--- message, because a request blocks the loop for as long as its answer takes. Here the burst is
+--- ordered so the answers the user waits on come first; a request the client cancelled in the
+--- same burst, or one whose document changed after it was written, is reported instead of run.
+--- Nothing is answered here: the caller writes the errors only after this returned, so a failure
+--- in the scan cannot leave an id answered twice.
+---@param self lye.framework.Server
+---@param batch lye.rpc.Message[]
+---@return lye.rpc.Message[] order
+---@return lye.rpc.Dropped[] dropped
+function Server:schedule(batch)
+	local arrival, latest = versionsAt(batch, self.documents)
+	local cancelled = {}
+	for _, message in ipairs(batch) do
+		if message.method == server.METHOD.cancelRequest then
+			local params = message.params
+			local id = type(params) == "table" and params.id or nil
+			if id ~= nil then cancelled[idKey(id)] = true end
+		end
+	end
+
+	local rejected = {}
+	local dropped = {}
+	---@param message lye.rpc.Message
+	---@param code integer
+	---@param text string
+	local function drop(message, code, text)
+		rejected[#rejected + 1] = { id = message.id, code = code, text = text }
+		dropped[message] = true
+	end
+	for _, message in ipairs(batch) do
+		if isRequest(message) then
+			if cancelled[idKey(message.id)] then
+				drop(message, rpc.ERROR.requestCancelled, "request cancelled")
+			else
+				local params = message.params
+				local textDocument = type(params) == "table" and params.textDocument or nil
+				local uri = type(textDocument) == "table" and textDocument.uri or nil
+				local written = arrival[message]
+				local held = latest[uri]
+				if SNAPSHOT[message.method] and written ~= nil and held ~= nil and written < held then
+					drop(message, rpc.ERROR.contentModified, "content modified")
+				end
+			end
+		end
+	end
+
+	local order = {}
+	local index, count = 1, #batch
+	while index <= count do
+		local message = batch[index]
+		if message.method == server.METHOD.cancelRequest then
+			-- Answered by the scan above; there is no handler for it and no response either way.
+			index += 1
+		elseif isRequest(message) then
+			local run = {}
+			while index <= count do
+				local held = batch[index]
+				if held.method == server.METHOD.cancelRequest or not isRequest(held) then break end
+				-- A request that starts or ends the session keeps its place: nothing after it is
+				-- reordered ahead of it, and nothing before it is reordered behind it.
+				if #run > 0 and BARRIER[held.method] then break end
+				if not dropped[held] then run[#run + 1] = held end
+				index += 1
+				if BARRIER[held.method] then break end
+			end
+			sortByPriority(run)
+			for _, request in ipairs(run) do order[#order + 1] = request end
+		else
+			order[#order + 1] = message
+			index += 1
+		end
+	end
+	return order, rejected
 end
 
 --- Install a handler only when the language package has not registered one. A default is
@@ -396,6 +568,7 @@ end
 function Server:run()
 	self:installDefaults()
 	self.connection:setHandler(function(_, message) self:handle(message) end)
+	self.connection:setScheduler(function(batch) return self:schedule(batch) end)
 	self.connection:listen()
 end
 

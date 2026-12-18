@@ -9,15 +9,16 @@
 	interpreter allocates a reference, which a parser that reads a token five times cannot pay.
 
 	The parser's helpers are captured once, so a call is a local call rather than a lookup
-	through the instance's metatable. The grammar is interpreted by LuaJIT on purpose: its
-	mutual recursion makes traces run to the recorder's limits, so the recursive functions are
-	`jit.off` in `lye-parser` and only the leaf helpers compile.
+	through the instance's metatable. The grammar is left to the JIT: with the trace limits the
+	rewrite's rule 11 raises, its traces cover most of a file's statements, and the hot writes
+	are made straight to the columns so a trace stays small.
 
 	The prefix/suffix grammar is in `lye-parser.prefix` and function bodies are in
 	`lye-parser.functions`; both are handed this module's expression entry point once.
 ]]
 
 local Parser = require("lye-parser.parser")
+local number = require("lye-lexer.number")
 local tokens = require("lye-parser.tokens")
 local build = require("lye-parser.build")
 local ast = require("lye-parser.ast")
@@ -25,10 +26,12 @@ local lexer = require("lye-lexer")
 local textOf = require("lye-parser.text")
 local prefix = require("lye-parser.prefix")
 local functions = require("lye-parser.functions")
+local bit = require("bit")
 
 local T = lexer.KIND
 local AST = ast.KIND
 local FLAG = ast.FLAG
+local STRIDE, COLUMN = ast.STRIDE, ast.COLUMN
 
 --- Resolved once: the operator tables never change after the parser module loads, and reading
 --- `Parser.BINARY_LEVEL` per operand is two table lookups where one will do.
@@ -54,6 +57,8 @@ local skipComments, expect, lastStop = tokens.skipComments, tokens.expect, token
 local parseName = tokens.parseName
 local pushScope, popScope = build.pushScope, build.popScope
 local declare, declareAt = build.declare, build.declareAt
+local activateDeclaration = build.activateDeclaration
+local pushFunction, popFunction = build.pushFunction, build.popFunction
 
 ---@param self lye.parser.Parser
 ---@param allowTernaryColon boolean?
@@ -77,7 +82,8 @@ local function parsePrimary(self, allowTernaryColon)
 		if text == "nil" or text == "true" or text == "false" then
 			self.index += 1
 			local index = emit(self, AST.literal, self.starts[token], self.stops[token])
-			tree:setText(index, text)
+			local columns = tree.columns
+			columns[index * STRIDE + COLUMN.a] = tree.stringIds[text --[[@as string ]]] or tree:intern(text --[[@as string ]])
 			-- The literal itself is the kind: nil and true are different types.
 			self.lastKind = text
 			return index
@@ -92,6 +98,7 @@ local function parsePrimary(self, allowTernaryColon)
 		local takesNothing = text == "||"
 		self.index += 1
 		pushScope(self, start)
+		pushFunction(self)
 		local params = {}
 		local kinds = self.kinds
 		if not takesNothing then
@@ -101,7 +108,9 @@ local function parsePrimary(self, allowTernaryColon)
 				if check(self, "|") or kinds[self.index] == T.eof then break end
 				local nameText, nameToken = parseName(self)
 				if nameText and nameToken then
-					params[#params + 1] = declare(self, nameText, "param", nameToken)
+					local param = declare(self, nameText, "param", nameToken)
+					activateDeclaration(self, param)
+					params[#params + 1] = param
 				end
 				if not accept(self, ",") then break end
 			end
@@ -118,6 +127,7 @@ local function parsePrimary(self, allowTernaryColon)
 		tree:setFlag(index, FLAG.ARROW)
 		tree:setBody(index, bodyIdx)
 		tree:setParameters(index, params)
+		popFunction(self, index)
 		self.lastKind = "function"
 		return index
 	end
@@ -126,16 +136,28 @@ local function parsePrimary(self, allowTernaryColon)
 
 	if kind == T.number or kind == T.string then
 		self.index += 1
+		if text == nil then error("parser: number or string token has no text") end
 		-- A literal is the value it spells, which is what lets `local n = 2149` be 2149 rather
 		-- than the whole of `number`, and `5 + 6912` be worked out where it is written.
 		if kind == T.string then
+			local value = textOf(text)
 			local index = emit(self, AST.string, self.starts[token], self.stops[token])
-			tree:setStringValue(index, textOf(text))
+			local columns = tree.columns
+			columns[index * STRIDE + COLUMN.a] = tree.stringIds[value] or tree:intern(value)
 			self.lastKind = "string"
 			return index
 		end
+		local value = number.parse(text)
 		local index = emit(self, AST.number, self.starts[token], self.stops[token])
-		tree:setNumber(index, text, tonumber(text))
+		local columns = tree.columns
+		columns[index * STRIDE + COLUMN.a] = tree.stringIds[text] or tree:intern(text)
+		local flagsAt = index * STRIDE + COLUMN.flags
+		if value then
+			tree.values[index] = value
+			columns[flagsAt] = bit.bor(columns[flagsAt], FLAG.HAS_VALUE)
+		else
+			columns[flagsAt] = bit.bor(columns[flagsAt], FLAG.HAS_TEXT)
+		end
 		self.lastKind = "number"
 		return index
 	end
@@ -143,7 +165,8 @@ local function parsePrimary(self, allowTernaryColon)
 	if text == "..." then
 		self.index += 1
 		local index = emit(self, AST.literal, self.starts[token], self.stops[token])
-		tree:setText(index, text)
+		local columns = tree.columns
+		columns[index * STRIDE + COLUMN.a] = tree.stringIds[text] or tree:intern(text)
 		self.lastKind = text
 		return index
 	end
@@ -173,9 +196,13 @@ local function parseUnary(self, allowTernaryColon)
 		-- A comment may precede the operand, which is read without skipping.
 		if self.kinds[self.index] == T.comment then skipComments(self) end
 		local operandIdx = parseUnary(self, allowTernaryColon)
-		local index = emit(self, AST.unary, startOffset, tree:stop(operandIdx), operandIdx)
-		tree:setOp(index, symbol)
-		tree:setOperand(index, operandIdx)
+		local columns = self.columns
+		local stopOffset = columns[operandIdx * STRIDE + COLUMN.stop]
+		local index = emit(self, AST.unary, startOffset, stopOffset, operandIdx)
+		columns = self.columns
+		local base = index * STRIDE
+		columns[base + COLUMN.a] = tree.stringIds[symbol] or tree:intern(symbol)
+		columns[base + COLUMN.b] = operandIdx
 		return index
 	end
 
@@ -196,7 +223,19 @@ local function parseUnary(self, allowTernaryColon)
 		if tree:kind(idx) == AST.prefix then written = tree:callee(idx) end
 		if written then
 			pushScope(self, startOffset)
+			pushFunction(self)
 			params[1] = declareAt(self, written, "param", tree:start(idx), tree:stop(idx))
+			activateDeclaration(self, params[1])
+			-- The name was read as an expression before the arrow was seen, so its node was
+			-- resolved as a reference. It is the parameter's declaration, not a use of anything
+			-- outside: the binding points at the declaration and the flag keeps reference counts
+			-- from reading it as a use.
+			tree.binding[idx] = params[1]
+			tree:setFlag(idx, FLAG.DECLARATION)
+			-- The node is not part of the function it becomes either: the parameter lives in the
+			-- function's declaration list, so a tree walk reaches it by that list. Flagging it
+			-- discarded lets a consumer skip it with one read.
+			tree:setFlag(idx, FLAG.DISCARDED)
 		end
 		local bodyIdx = parseBinary(self, 1, allowTernaryColon)
 		if written then popScope(self, tree:stop(bodyIdx)) end
@@ -208,6 +247,7 @@ local function parseUnary(self, allowTernaryColon)
 		tree:setFlag(idx, FLAG.BARE_ARROW)
 		tree:setBody(idx, bodyIdx)
 		tree:setParameters(idx, params)
+		if written then popFunction(self, idx) end
 		-- Set last, since parsing the body overwrites it.
 		self.lastKind = "function"
 	end
@@ -228,9 +268,11 @@ function parseBinary(self, minPrecedence, allowTernaryColon)
 	-- An expression never begins at a comment, which can appear before one.
 	if self.kinds[self.index] == T.comment then skipComments(self) end
 	local leftIdx = parseUnary(self, allowTernaryColon)
-	local startOffset = tree:start(leftIdx)
+	local columns = self.columns
+	local startOffset = columns[leftIdx * STRIDE + COLUMN.start]
 	local texts = self.texts
 	local kinds = self.kinds
+	local stringIds = tree.stringIds
 
 	while true do
 		local token = self.index
@@ -239,7 +281,7 @@ function parseBinary(self, minPrecedence, allowTernaryColon)
 			skipComments(self)
 			token = self.index
 		end
-		local text = texts[token]
+		local text = texts[token] --[[@as string ]]
 
 		if text == "?" then
 			if minPrecedence > 1 then break end
@@ -249,25 +291,35 @@ function parseBinary(self, minPrecedence, allowTernaryColon)
 			local thenIdx = parseExpression(self, false)
 			expect(self, ":")
 			local elseIdx = parseExpression(self, allowTernaryColon)
-			local ternary = emit(self, AST.ternary, startOffset, lastStop(self),
-				leftIdx, thenIdx, elseIdx)
-			tree:setLeft(ternary, leftIdx)
-			tree:setRight(ternary, thenIdx)
-			tree:setAlternative(ternary, elseIdx)
+			-- The ternary's stop is its last token, a trailing comment stepped over.
+			local stopToken = self.index - 1
+			while kinds[stopToken] == T.comment do stopToken -= 1 end
+			local ternary = emit(self, AST.ternary, startOffset,
+				stopToken > 0 and self.stops[stopToken] or 0, leftIdx, thenIdx, elseIdx)
+			-- The kind is known here, so the three child slots are written directly rather than
+			-- through `setLeft`/`setRight`, which branch on it.
+			columns = self.columns
+			local base = ternary * STRIDE
+			columns[base + COLUMN.a] = leftIdx
+			columns[base + COLUMN.b] = thenIdx
+			columns[base + COLUMN.c] = elseIdx
 			leftIdx = ternary
 			self.lastKind = "ternary"
 		else
-			local level = BINARY_LEVEL[text]
+			local level = BINARY_LEVEL[text --[[@as string ]]] --[[@as integer? ]]
 			if not level or level < minPrecedence then break end
 
 			self.index += 1
 			local isRight = text == "^" or text == "??"
 			local rightIdx = parseBinary(self, isRight and level or (level + 1), allowTernaryColon)
-			local stopOffset = tree:stop(rightIdx)
+			columns = self.columns
+			local stopOffset = columns[rightIdx * STRIDE + COLUMN.stop]
 			local binary = emit(self, AST.binary, startOffset, stopOffset, leftIdx, rightIdx)
-			tree:setOp(binary, text)
-			tree:setLeft(binary, leftIdx)
-			tree:setRight(binary, rightIdx)
+			columns, stringIds = self.columns, tree.stringIds
+			local base = binary * STRIDE
+			columns[base + COLUMN.a] = stringIds[text] or tree:intern(text)
+			columns[base + COLUMN.b] = leftIdx
+			columns[base + COLUMN.c] = rightIdx
 			leftIdx = binary
 			self.lastKind = "binary"
 		end

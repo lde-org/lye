@@ -6,14 +6,19 @@ discards them. Types are kept as written and interpreted only where a check is m
 ]]
 
 local lexer = require("lye-lexer")
-local types = require("lye-doc.type")
+local docText = require("lye-doc.text")
 
 local doc = {}
 
 ---@alias lye.doc.Tag
----| "type"|"param"|"return"|"class"|"field"|"alias"|"cast"|"as"|"generic"
----| "overload"|"deprecated"|"meta"|"diagnostic"|"async"|"nodiscard"|"operator"|"unknown"
+---| "type"|"param"|"return"|"class"|"interface"|"field"|"alias"|"opaque"|"cast"|"as"|"generic"
+---| "overload"|"deprecated"|"meta"|"diagnostic"|"async"|"nodiscard"|"operator"|"guard"|"unknown"
 ---| "enum"|"package"|"private"|"protected"|"public"|"version"|"see"
+---| "forward"|"module-load"|"nonnil"
+
+---@class lye.doc.Span
+---@field start integer
+---@field stop integer
 
 ---@class lye.doc.Annotation
 ---@field tag lye.doc.Tag
@@ -25,12 +30,18 @@ local doc = {}
 ---@field extras table<string, string>? trailing `key value` pairs, as in `---@param x string # note`
 ---@field comment string?
 ---@field visibility lye.doc.Visibility? what a member annotation says about who may read it
+---@field ["const"] boolean? a field that cannot be assigned after construction
+---@field noescape boolean? the parameter's callee invokes it before returning
+---@field guard boolean? whether a `---@guard` parameter must be truthy for its registrar callback
+---@field interface boolean? `---@interface`: a class-shaped declaration fitted structurally
+---@field total boolean? an index signature whose every key is present
 ---@field start integer byte offset of the comment
 ---@field stop integer
 ---@field nameStart integer? byte offset of the name, so an editor can mark it as one
 ---@field nameStop integer?
 ---@field typeStart integer? byte offset of the type, for the same reason
 ---@field typeStop integer?
+---@field typeSpans lye.doc.Span[]? every written type, when a comma list or generic list names more than one
 
 ---@class lye.doc.File
 ---@field annotations lye.doc.Annotation[]
@@ -39,11 +50,12 @@ local doc = {}
 -- Tags this reader understands, and whether they name an identifier.
 local TAGS = {
 	["type"] = true, ["param"] = true, ["return"] = true, ["class"] = true,
-	["field"] = true, ["alias"] = true, ["cast"] = true, ["as"] = true, ["generic"] = true,
+	["interface"] = true, ["field"] = true, ["alias"] = true, ["opaque"] = true, ["cast"] = true, ["as"] = true, ["generic"] = true,
 	["overload"] = true, ["deprecated"] = true, ["meta"] = true, ["diagnostic"] = true,
-	["async"] = true, ["nodiscard"] = true, ["operator"] = true,
+	["async"] = true, ["nodiscard"] = true, ["operator"] = true, ["guard"] = true,
 	["enum"] = false, ["package"] = false, ["private"] = false, ["protected"] = false,
 	["public"] = false, ["nodiscard"] = true, ["version"] = false, ["see"] = false,
+	["forward"] = false, ["module-load"] = true, ["nonnil"] = true,
 }
 
 local byte = string.byte
@@ -97,7 +109,7 @@ local CONTINUES = {
 --- an operator or an opener — keeps the type going; a closing bracket ends an expression, so a
 --- space after `)` or `]` begins prose.
 local BINDS = {
-	["|"] = true, [","] = true, ["."] = true, ["?"] = true, ["*"] = true, [":"] = true,
+	["|"] = true, [","] = true, ["."] = true, ["*"] = true, [":"] = true,
 	["("] = true, ["["] = true, ["{"] = true, ["<"] = true, ["&"] = true,
 }
 
@@ -175,7 +187,10 @@ local function cutType(text)
 			local right = text:sub(stop)
 			local expression = left:match("%s%.%.$") ~= nil or left:match("%s[%+%-%*/%%%^]$") ~= nil
 			or right:match("^%.%.%s") ~= nil or right:match("^[%+%-%*/%%%^]%s") ~= nil
-			if conditional or afterKeyof or arrowHere or arrowNext or expression
+			-- A leading `?` is the optional name marker (`field x? T`), not the optional type
+			-- suffix (`field x T?`), so only that marker binds the word after the space.
+			local optionalLead = at == 2 and text:sub(1, 1) == "?"
+			if conditional or afterKeyof or arrowHere or arrowNext or expression or optionalLead
 			or BINDS[text:sub(at - 1, at - 1)] or CONTINUES[text:sub(stop, stop)] then
 				at = stop
 			else
@@ -188,6 +203,17 @@ local function cutType(text)
 	-- The loop reached the end without a top-level space: everything was the type.
 	if at > length then return text end
 	return trim(text:sub(1, at - 1))
+end
+
+--- One `---|` member of an alias union: the default marker `>` and the prose after the member are
+--- documentation. The lines are joined into one type text, so a comment left in the text would end
+--- the type at the first member and drop every member written after it.
+---@param member string
+---@return string
+local function continuationType(member)
+	local first = member:sub(1, 1)
+	if first == ">" or first == "+" then member = trim(member:sub(2)) end
+	return cutType(member)
 end
 
 --- Where a tag begins on a line: `---@param`, and `--- @param` too. The space is what a writer
@@ -206,26 +232,17 @@ local function findTag(line, from)
 	return line:find(doc.TAG_PATTERN, dashes)
 end
 
---- Whether the bytes before a tag at `at` are one of the two prefixes a tag may follow: whitespace
---- alone, or whitespace and two or three disposable dashes and more whitespace. Read as bytes so
---- the check allocates nothing; a `sub` and two `match` calls per tag was a pre-pass hotspot.
+--- Whether the bytes before a tag at `at` are whitespace alone. A comment token keeps its own
+--- `--` opener, so `--   ---@class Foo` has the prefix `--   ` before the tag: the two dashes a
+--- plain comment opened with are not disposable. Read as bytes; a `sub` and two `match` calls per
+--- tag was a pre-pass hotspot. The one multi-line form that has a prefix is a line inside a block
+--- comment, which starts at the newline and may be indented — whitespace, and only whitespace.
 ---@param line string
 ---@param at integer
 local function isTagPrefix(line, at)
 	local index = 1
 	while index < at and isSpace(byte(line, index)) do index += 1 end
-	if index == at then return true end
-	local dashes = 0
-	while index < at and byte(line, index) == 45 do
-		dashes += 1
-		index += 1
-	end
-	if dashes ~= 2 and dashes ~= 3 then return false end
-	while index < at do
-		if not isSpace(byte(line, index)) then return false end
-		index += 1
-	end
-	return true
+	return index == at
 end
 
 --- The span a piece of an annotation occupies in the line it was written on. The pieces are
@@ -275,9 +292,17 @@ local function parse(comment, start, stop)
 	-- expression. Both spellings are read here so the spans a caller computes stay the ones the
 	-- text has: the closing brackets are the piece's own and are dropped with the opener.
 	local body
-	if byte(comment, 1) == 45 and byte(comment, 2) == 45 and byte(comment, 3) == 91 and byte(comment, 4) == 91 then
-		body = comment:match("^%-%-%[%[%s*(.-)%s*%]%]%s*$")
-	else
+	if byte(comment, 1) == 45 and byte(comment, 2) == 45 and byte(comment, 3) == 91 then
+		local level = comment:match("^%-%-%[(=*)%[")
+		if level ~= nil then
+			local token = "]" .. level .. "]"
+			if comment:sub(-#token) == token then
+				body = comment:sub(5 + #level, #comment - #token)
+				body = body:gsub("^%s+", ""):gsub("%s+$", "")
+			end
+		end
+	end
+	if body == nil then
 		-- Two dashes, an optional third, then the whitespace a writer leaves before the tag.
 		local index = 3
 		if byte(comment, index) == 45 then index += 1 end
@@ -286,7 +311,7 @@ local function parse(comment, start, stop)
 	end
 	if not body or body == "" then return nil end
 
-	local tag = body:match("^@([%w_]+)")
+	local tag = body:match("^@([%w_%-]+)")
 	-- `TAGS` records whether a tag takes a name, so `false` means "known, and it does not" —
 	-- testing the value for truth rather than for presence made every such tag unknown.
 	if not tag or TAGS[tag] == nil then
@@ -295,22 +320,44 @@ local function parse(comment, start, stop)
 	-- `TAGS` answered for this name, so it is one of the tags the language has: a string that
 	-- reached the table is a tag, which is what the annotation promises and a bare string is not.
 	---@cast tag lye.doc.Tag
+	-- An interface is a class-shaped declaration with structural fitting; the rest of the reader,
+	-- the skeleton and the type layer treat it as a class with one extra flag.
+	local isInterface = tag == "interface"
+	local writtenTag = tag
+	---@type lye.doc.Tag
+	local annotationTag = tag
+	if isInterface then
+		tag = "class"
+		annotationTag = "class"
+	end
 
-	local rest, commentText = splitBody(trim(body:sub(#tag + 2)))
+	local rest, commentText = splitBody(trim(body:sub(#writtenTag + 2)))
 	-- A tag cannot be part of a type, so a second annotation sharing the line is where this one
 	-- ends even if the line was not split before it got here.
 	local nextTag = findTag(rest)
 	if nextTag then rest = trim(rest:sub(1, nextTag - 1)) end
+	---@type lye.doc.Annotation
 	local annotation = {
-		tag = tag,
+		tag = annotationTag,
 		text = rest,
 		comment = commentText,
 		start = start,
 		stop = stop,
 		extras = {},
 	}
+	if isInterface then annotation.interface = true end
+	---@type lye.doc.ValuePart[]?
+	local valueParts = nil
 
 	if tag == "param" then
+		-- `---@param noescape callback fun(): T` says the callee invokes the callback before it
+		-- returns. The modifier sits before the parameter name, as `private` does on a field:
+		-- `---@param noescape number` is still a parameter named `noescape`.
+		local marked = rest:match("^noescape%s+(.+)$")
+		if marked and marked:match("^[%w_%.%-]+%??%s+") then
+			annotation.noescape = true
+			rest = marked
+		end
 		-- `---@param x string` and `---@param x? string`, where `?` marks it optional. `%?`
 		-- is not a character class on this LuaJIT, so the marker is matched literally.
 		local name, marker, remaining = rest:match("^([%w_%.%-]+)(%??)(.*)$")
@@ -328,14 +375,19 @@ local function parse(comment, start, stop)
 			annotation.type = signature and ("(" .. written .. ")?") or (written .. "?")
 		end
 	elseif tag == "field" then
-		-- `---@field private name type` writes the visibility first, which is the spelling the
-		-- codebase uses. It belongs to the field rather than to its type: reading it as the name
-		-- left the real field named `private` with the type `name`.
-		for _, visibility in ipairs({ "private", "protected", "public" }) do
-			local after = rest:match("^" .. visibility .. "%s+(.*)$")
-			if type(after) == "string" then
-				annotation.visibility = visibility
+		-- `---@field private const name type` writes modifiers first, as the codebase uses the
+		-- spelling. They belong to the field rather than to its type: reading one as the name
+		-- left the real field named `private` or `const` with the rest as its type.
+		while true do
+			local word, after = rest:match("^([%w_]+)%s+(.*)$")
+			if word == nil then break end
+			if word == "const" then
+				annotation.const = true
 				rest = after
+			elseif word == "private" or word == "protected" or word == "public" then
+				annotation.visibility = word
+				rest = after
+			else
 				break
 			end
 		end
@@ -345,17 +397,22 @@ local function parse(comment, start, stop)
 		local name, remaining = rest:match("^([%w_%.%-]+)(.*)$")
 		if not name then
 			local bracket, body = rest:match("^(%[[^%]]*%])(.*)$")
-			name, remaining = bracket, body
+			name = bracket
+			if body then
+				local bang, after = body:match("^%s*(!?)%s*(.*)$")
+				if bang == "!" then annotation.total = true end
+				remaining = after
+			end
 		end
 		annotation.name = name
 		local written = trim((remaining or ""):gsub("^=", ""))
 		annotation.type = cutType(written)
 		annotation.typeText = annotation.type
-	elseif tag == "alias" or tag == "generic" or tag == "class" then
+	elseif tag == "alias" or tag == "generic" or tag == "class" or tag == "opaque" then
 		local name, remaining = rest:match("^([%w_%.%-]+)(.*)$")
 		annotation.name = name
 		local written = trim((remaining or ""):gsub("^=", ""))
-		if tag == "class" or tag == "alias" then
+		if tag == "class" or tag == "alias" or tag == "opaque" then
 			-- A class or an alias writes its parameters first — `A<T: number> T[]`. An alias's
 			-- body is the type it stands for; a class's body is a parent after `:`, and a sentence
 			-- that follows the parameters is documentation rather than a type of its own.
@@ -376,18 +433,39 @@ local function parse(comment, start, stop)
 		annotation.typeText = annotation.type
 	elseif tag == "return" then
 		-- `---@return v is T` names a parameter and the type it proves rather than a type of its
-		-- own: its words are the annotation, not prose, so it is kept whole.
-		if rest:match("^[%w_]+%s+is%s+") then
+		-- own: its words are the annotation, not prose, so it is kept whole. The tag form
+		-- `type(v) == "table"` is the same predicate: a quoted tag name is narrowed by the
+		-- runtime tag the string names.
+		local asserted = rest:match("^asserts%s+")
+		local condition = asserted and rest:match("^asserts%s+(.+)$") or rest
+		local tagName, tagOp, tagLiteral = condition:match("^type%s*%(%s*([%w_%.]+)%s*%)%s*([=~]=)%s*\"([^\"]*)\"%s*$")
+		if tagName == nil then
+			tagName, tagOp, tagLiteral = condition:match("^type%s*%(%s*([%w_%.]+)%s*%)%s*([=~]=)%s*'([^']*)'%s*$")
+		end
+		if tagName then
+			annotation.type = (asserted and "asserts " or "") .. tagName .. " is " .. (tagOp == "~=" and "-" or "") .. "\"" .. tagLiteral .. "\""
+		elseif rest:match("^asserts%s+[%w_]+%s+is%s+") or rest:match("^[%w_]+%s+is%s+") then
 			annotation.type = rest
 		else
 			-- `---@return A a, B b` names several values on one line, each with a name of its own.
 			-- They are split here, where the text is still whole, so the signature can give every
 			-- name after the first the type written for it.
-			local values = types.splitValues(rest)
+			valueParts = docText.splitValueParts(rest)
+			local values = {}
+			for index, part in ipairs(valueParts) do values[index] = part.value end
 			annotation.values = #values > 1 and values or nil
 			annotation.type = values[1] or cutType(rest)
 		end
 		annotation.typeText = annotation.type
+	elseif tag == "guard" then
+		-- `---@guard condition false` declares that a callback argument to the callable this
+		-- function returns runs only when the named parameter is that truth value. The name is
+		-- already parsed; the word after it is kept as the required value rather than a type.
+		local name, value = rest:match("^([%w_%.%-]+)%s+(%a+)%s*$")
+		if name and (value == "true" or value == "false") then
+			annotation.name = name
+			annotation.guard = value == "true"
+		end
 	elseif tag == "type" or tag == "as" or tag == "overload" then
 		annotation.type = cutType(rest)
 		annotation.typeText = annotation.type
@@ -396,6 +474,10 @@ local function parse(comment, start, stop)
 		-- body is kept whole.
 		annotation.type = rest
 		annotation.typeText = rest
+	elseif tag == "forward" then
+		annotation.name = rest:match("^([%w_%.]+)")
+	elseif tag == "module-load" or tag == "nonnil" then
+		annotation.name = rest:match("^([%w_%.]+)")
 	elseif tag == "meta" or tag == "diagnostic" then
 		-- `---@meta name value` names a global and its kind. A diagnostic directive is
 		-- `---@diagnostic disable-next-line: unused-local`: the action is the name, and the codes
@@ -420,7 +502,8 @@ local function parse(comment, start, stop)
 	local header = 2
 	if byte(comment, 3) == 45 then header = 3 end
 	while isSpace(byte(comment, header + 1)) do header += 1 end
-	local searchFrom = header + #tag + 2
+	local searchFrom = header + #writtenTag + 2
+	local restAt = rest ~= "" and comment:find(rest, searchFrom, true) or nil
 	if annotation.name then
 		local at, to = spanOf(comment, annotation.name, searchFrom)
 		if at then
@@ -432,11 +515,78 @@ local function parse(comment, start, stop)
 		local at, to = spanOf(comment, annotation.typeText, searchFrom)
 		if at then annotation.typeStart, annotation.typeStop = start + at - 1, start + to - 1 end
 	end
+	if restAt then
+		if tag == "generic" then
+			annotation.typeSpans = {
+				{ start = start + restAt - 1, stop = start + restAt + #rest - 2 },
+			}
+		elseif valueParts then
+			local spans = {}
+			for index, part in ipairs(valueParts) do
+				spans[index] = {
+					start = start + restAt + part.from - 2,
+					stop = start + restAt + part.to - 2,
+				}
+			end
+			annotation.typeSpans = spans
+		end
+	end
 	return annotation
 end
 
 --- Whether the byte at `at` in a line sits inside a backtick code span, in which case a tag
 --- written there is a quotation rather than an annotation.
+--- The level of a long-bracket opener at `from`, and the byte after its opening `[`.
+---@param line string
+---@param from integer first byte of the `--`
+---@return integer? level
+---@return integer? bodyStart
+local function longBracketOpen(line, from)
+	if line:sub(from, from + 1) ~= "--" then return nil end
+	local level = line:match("^%[(=*)%[", from + 2)
+	if level == nil then return nil end
+	return #level, from + 4 + #level
+end
+
+--- The close of a bracketed annotation. The delimiter's level is the opener's: `]]` for
+--- `--[[`, `]=]` for `--[=[`. A type may itself end in `]`/`[]`, so at level 0 the `]]` is the
+--- close only when the brackets before it balance; quoted text holds anything, including a
+--- bracket pair; and one forward scan answers it.
+---@param line string
+---@param from integer first byte of the `--`
+---@return integer?
+local function bracketedClose(line, from)
+	local level, at = longBracketOpen(line, from)
+	if level == nil then return nil end
+	local token = "]" .. string.rep("=", level) .. "]"
+	local tokenLength = level + 2
+	local depth, quote = 0, 0
+	while at <= #line do
+		local byte = line:byte(at)
+		if quote ~= 0 then
+			if byte == 92 then at = at + 2
+			else
+				if byte == quote then quote = 0 end
+				at = at + 1
+			end
+		elseif byte == 34 or byte == 39 or byte == 96 then
+			quote = byte
+			at = at + 1
+		else
+			if (level > 0 or depth == 0)
+				and line:sub(at, at + tokenLength - 1) == token then
+				return at
+			end
+			if level == 0 then
+				if byte == 91 then depth = depth + 1
+				elseif byte == 93 then depth = depth - 1 end
+			end
+			at = at + 1
+		end
+	end
+	return nil
+end
+
 ---@param line string
 ---@param at integer
 local function quotedAt(line, at)
@@ -456,6 +606,8 @@ end
 ---@return lye.doc.File
 function doc.parse(source, tokens)
 	assert(type(source) == "string", "doc.parse expects a string")
+	-- Every annotation tag carries `@`; a file with none can skip the comment walk entirely.
+	if not source:find("@", 1, true) then return { annotations = {}, isDefinition = false } end
 
 	---@type lye.doc.Annotation[]
 	local annotations = {}
@@ -475,7 +627,7 @@ function doc.parse(source, tokens)
 	-- number and operator on the way to the ones this reads.
 	tokens = tokens or lexer.comments(source)
 	local kinds, starts, texts = tokens.kinds, tokens.starts, tokens.texts
-	for at = 1, tokens.count do
+	for at = 1, #texts do
 		if kinds[at] == lexer.KIND.comment then
 			-- A block comment holds many lines; a short comment holds one. The offset
 			-- advances by the real line length either way.
@@ -484,7 +636,7 @@ function doc.parse(source, tokens)
 			-- Whether this comment *is* a bracketed annotation, which is what the inline form is:
 			-- `--[[@as Vec]]` written in the middle of an expression. The same text inside a `---`
 			-- line is prose about the spelling, and is read as prose.
-			local bracketedToken = rest:match("^%-%-%[%[%s*@") ~= nil
+			local bracketedToken = rest:match("^%-%-%[=*%[%s*@") ~= nil
 			while true do
 				local newline = rest:find("\n", 1, true)
 				local line = newline and rest:sub(1, newline - 1) or rest
@@ -505,14 +657,13 @@ function doc.parse(source, tokens)
 				while at do
 					local nextAt = findTag(line, at + 4)
 					-- A description may quote a tag — ``the first `---@return` type`` — and what is
-					-- inside a code span is prose about the spelling, not a tag of its own. Reading
-					-- it as one put it in the line's run of annotations, and a class owns nothing
-					-- past a `@return`: every field written below the sentence was dropped.
+					-- inside a code span is prose about the spelling, not a tag of its own; a class
+					-- owns nothing past a `@return`, so reading it as one drops later fields.
 					while nextAt and quotedAt(line, nextAt) do
 						nextAt = findTag(line, nextAt + 4)
 					end
-					-- A single tag that is the whole line is the line itself; copying it here was a
-				-- substring per annotation for no difference in what the reader sees.
+					-- A single tag that is the whole line is the line itself; copying it would cost
+					-- a substring per annotation for no difference in what the reader sees.
 				local piece = at == 1 and nextAt == nil and line or line:sub(at, nextAt and nextAt - 1 or #line)
 					---@type lye.doc.Annotation?
 					local found = parse(piece, index + at - 1, index + at - 1 + #piece - 1)
@@ -528,15 +679,18 @@ function doc.parse(source, tokens)
 				-- explains the spelling, and reading that as a cast attached the type to whatever
 				-- expression happened to sit above the sentence.
 				if bracketedToken then
-					local bracketed = line:find("%-%-%[%[%s*@")
+					local bracketed = line:find("%-%-%[=*%[%s*@")
 					while bracketed do
-						local close = line:find("]]", bracketed, true)
+						local level = longBracketOpen(line, bracketed)
+						if not level then break end
+						local close = bracketedClose(line, bracketed)
 						if not close then break end
+						local closeEnd = close + level + 1
 						---@type lye.doc.Annotation?
-						local found = parse(line:sub(bracketed, close + 1),
-						index + bracketed - 1, index + close)
+						local found = parse(line:sub(bracketed, closeEnd),
+							index + bracketed - 1, index + closeEnd - 1)
 						if found then annotations[#annotations + 1] = found end
-						bracketed = line:find("%-%-%[%[%s*@", close)
+						bracketed = line:find("%-%-%[=*%[%s*@", closeEnd + 1)
 					end
 				end
 				if typeContinuation then
@@ -554,13 +708,16 @@ function doc.parse(source, tokens)
 					end
 				end
 				if last then
-					continued = last.tag == "alias" and last or nil
+					continued = (last.tag == "alias" or last.tag == "opaque") and last or nil
 					if last.type and openDepth(last.type) > 0 then typeContinuation = last end
 				elseif continued then
 					local member = line:gsub("^%s*%-%-%-?", ""):match("^%s*|%s*(.-)%s*$")
 					if member then
-						local written = continued.type and (continued.type .. "|" .. member) or member
-						continued.type, continued.typeText = written, written
+						member = continuationType(member)
+						if member ~= "" then
+							local written = continued.type and (continued.type .. "|" .. member) or member
+							continued.type, continued.typeText = written, written
+						end
 					else
 						continued = nil
 					end
@@ -577,7 +734,9 @@ function doc.parse(source, tokens)
 	-- order, so it is already ordered for every text; the sort is kept for a shape that is not.
 	local isOrdered = true
 	for index = 2, #annotations do
-		if annotations[index].start < annotations[index - 1].start then
+		local current = assert(annotations[index])
+		local previous = assert(annotations[index - 1])
+		if current.start < previous.start then
 			isOrdered = false
 			break
 		end
@@ -591,13 +750,101 @@ function doc.parse(source, tokens)
 	-- not have. The name a `---@meta` line may carry — the global the file describes — is kept.
 	local isDefinition = false
 	for _, annotation in ipairs(annotations) do
-		if annotation.tag == "meta" then
+		local tag = annotation.tag
+		if tag == "meta" then
 			isDefinition = true
 			break
 		end
 	end
 
 	return { annotations = annotations, isDefinition = isDefinition }
+end
+
+local DECLARATION_TAGS = {
+	class = true, interface = true, alias = true, opaque = true, enum = true,
+}
+
+--- Whether a piece starts a declaration annotation, checked before paying for the full
+--- annotation parser. Discovery asks every file for only the names it declares, so parsing
+--- params, returns and fields there would allocate annotations nobody reads.
+---@param piece string
+---@return boolean
+local function startsDeclaration(piece)
+	local tag = piece:match("^%-%-%-?[ \t]*@([%w_]+)")
+	if tag == nil then tag = piece:match("^%-%-%[=*%[[ \t]*@([%w_]+)") end
+	return tag ~= nil and DECLARATION_TAGS[tag] == true
+end
+
+--- The class, interface, alias, opaque and enum names a source declares, in source order. It
+--- walks the same comment tags as `doc.parse`, but parses only the declaration annotations.
+---@param source string
+---@return string[]
+function doc.typeNames(source)
+	local names = {}
+	local tokens = lexer.comments(source)
+	local kinds, texts = tokens.kinds, tokens.texts
+	for at = 1, #texts do
+		if kinds[at] == lexer.KIND.comment then
+			local rest = texts[at]
+			local bracketedToken = rest:match("^%-%-%[=*%[%s*@") ~= nil
+			while true do
+				local newline = rest:find("\n", 1, true)
+				local line = newline and rest:sub(1, newline - 1) or rest
+				local atTag = findTag(line)
+				if atTag and atTag > 1 and not isTagPrefix(line, atTag) then atTag = nil end
+				while atTag do
+					local nextAt = findTag(line, atTag + 4)
+					while nextAt and quotedAt(line, nextAt) do
+						nextAt = findTag(line, nextAt + 4)
+					end
+					local piece = atTag == 1 and nextAt == nil and line
+						or line:sub(atTag, nextAt and nextAt - 1 or #line)
+					if startsDeclaration(piece) then
+						local found = parse(piece, 0, 0)
+						if found then
+							if found.tag == "class" or found.tag == "interface"
+								or found.tag == "alias" or found.tag == "opaque" then
+								names[#names + 1] = found.name
+							elseif found.tag == "enum" then
+								local name = found.name
+									or (found.text or ""):match("^%s*([%w_%.:%-%*]+)")
+								if name ~= nil and name ~= "" then names[#names + 1] = name end
+							end
+						end
+					end
+					atTag = nextAt
+				end
+				if bracketedToken then
+					local bracketed = line:find("%-%-%[=*%[%s*@")
+					while bracketed do
+						local level = longBracketOpen(line, bracketed)
+						if not level then break end
+						local close = bracketedClose(line, bracketed)
+						if not close then break end
+						local closeEnd = close + level + 1
+						local piece = line:sub(bracketed, closeEnd)
+						if startsDeclaration(piece) then
+							local found = parse(piece, 0, 0)
+							if found then
+								if found.tag == "class" or found.tag == "interface"
+									or found.tag == "alias" or found.tag == "opaque" then
+									names[#names + 1] = found.name
+								elseif found.tag == "enum" then
+									local name = found.name
+										or (found.text or ""):match("^%s*([%w_%.:%-%*]+)")
+									if name ~= nil and name ~= "" then names[#names + 1] = name end
+								end
+							end
+						end
+						bracketed = line:find("%-%-%[=*%[%s*@", closeEnd + 1)
+					end
+				end
+				if not newline then break end
+				rest = rest:sub(newline + 1)
+			end
+		end
+	end
+	return names
 end
 
 --- The annotations that describe a declaration at `offset`: those whose comment ends above
@@ -627,5 +874,48 @@ function doc.first(file, tag)
 end
 
 doc.classes = require("lye-doc.class")
+
+--- The lines that declare a class or an alias: the comment above it, which is its documentation,
+--- its own line, and the field annotations written under it. The annotation above the comment is
+--- another type's business, so the walk stops there.
+---@param source string
+---@param annotations lye.doc.Annotation[]
+---@param at integer the index of the class or alias annotation
+---@return string
+function doc.declarationLines(source, annotations, at)
+	---@param text string
+	---@param offset integer
+	---@return integer
+	local function lineStart(text, offset)
+		local start = offset
+		while start > 1 and text:sub(start - 1, start - 1) ~= "\n" do start = start - 1 end
+		return start
+	end
+	---@param text string
+	---@param start integer
+	---@return string
+	local function lineAt(text, start)
+		local stop = text:find("\n", start, true) or (#text + 1)
+		return (text:sub(start, stop - 1):gsub("^%s+", ""))
+	end
+	local annotation = assert(annotations[at])
+	local declaration = lineStart(source, annotation.start)
+	local lines = {}
+	local above = declaration
+	while #lines < 8 and above > 1 do
+		local previous = lineStart(source, above - 1)
+		local text = lineAt(source, previous)
+		if not text:match("^%-%-") or text:match("^%-%-%-@") then break end
+		table.insert(lines, 1, text)
+		above = previous
+	end
+	lines[#lines + 1] = lineAt(source, declaration)
+	for following = at + 1, #annotations do
+		local next_ = annotations[following]
+		if next_.tag ~= "field" or not next_.name then break end
+		lines[#lines + 1] = lineAt(source, lineStart(source, next_.start))
+	end
+	return table.concat(lines, "\n")
+end
 
 return doc

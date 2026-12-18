@@ -9,6 +9,7 @@ local Printer = require("lye-lsp.format.printer")
 ---@param owner integer
 ---@param index integer
 ---@param indent integer
+---@return nil
 function Printer:writeField(owner, index, indent)
 	local tree = self.tree
 	local kind = tree:fieldKind(owner, index)
@@ -58,6 +59,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeTableInline(id, indent)
 	local tree = self.tree
 	local count = tree:fieldCount(id)
@@ -81,6 +83,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeTableBroken(id, indent)
 	local tree = self.tree
 	local count = tree:fieldCount(id)
@@ -100,6 +103,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeTable(id, indent)
 	if self:tableHasComments(id) then
 		self:writeTableWithComments(id, indent)
@@ -119,6 +123,7 @@ end
 ---@param id integer
 ---@param indent integer
 ---@param self lye.Printer
+---@return nil
 function Printer:writeTableWithComments(id, indent)
 	local tree = self.tree
 	local count = tree:fieldCount(id)

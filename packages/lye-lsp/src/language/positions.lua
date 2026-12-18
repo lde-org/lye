@@ -31,6 +31,7 @@ end
 ---@param index lye.framework.LineIndex
 ---@param start integer
 ---@param stop integer
+---@return lye.lsp.Range
 function positions.toRange(server, text, index, start, stop)
 	-- A document a plugin lowered is read and answered about in two texts: the offsets are the
 	-- lowered text's and the editor's positions are its own, so the range travels back before it is
@@ -72,7 +73,10 @@ function positions.offsetAt(server, uri, line, character)
 	)
 	local view = packages.view(server, uri)
 	if view and not view.map:isEmpty() then offset = view.map:toLowered(offset) end
-	return offset
+	-- A cursor one past the last character asks about the end of the text, not about an offset
+	-- the parser never saw.
+	local length = view and #view.text or #document.text
+	return math.min(offset, length)
 end
 
 ---@param server lye.Server
@@ -80,7 +84,7 @@ end
 ---@return string? uri
 ---@return string? text
 ---@return lye.framework.LineIndex? index
----@return lye.analyzer.Result? names
+---@return lye.engine.Result? names
 ---@return integer? offset
 function positions.resolvePosition(server, params)
 	local packages = require("lye-lsp.language.packages")
@@ -94,7 +98,7 @@ function positions.resolvePosition(server, params)
 	if not document then return nil end
 	local view = packages.view(server, uri)
 	local analyses = server.analysis
-	local result = (analyses and analyses[uri]) or views.analyze(server, uri)
+	local result = (analyses and analyses[uri]) or views.ensureForFeature(server, uri)
 	local nameTable = server.names
 	local names = nameTable and nameTable[uri]
 	if not result or not names or not view then return nil end

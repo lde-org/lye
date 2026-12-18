@@ -39,6 +39,7 @@ local FILES = {
 	"jit",
 	"jit.profile",
 	"jit.util",
+	"lde-build",
 	"math",
 	"os",
 	"package",

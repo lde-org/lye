@@ -2,6 +2,7 @@
 
 ---
 ---@class stringlib
+---@type stringlib
 string = {}
 
 ---Returns the internal numeric codes of the characters `s[i], s[i+1], ..., s[j]`.
@@ -38,14 +39,15 @@ function string.format(s: string|number, ...: any): string end
 ---    end
 ---```
 ---
----@return fun(): string, string
+---@return fun(): string ...
 ---@nodiscard
 function string.gmatch(s: string|number, pattern: string|number) end
 
 ---Returns a copy of s where all occurrences of `pattern` (or the first n occurrences if n is given) are replaced by repl (see §6.4.1).
 ---@return string
 ---@return integer count
-function string.gsub(s: string|number, pattern: string|number, repl: string|number|table<any, any>|fun(...: string|number): string|number|false|nil, n?: integer) end
+---@param noescape repl string|number|table<any, any>|fun(...: string): string|false|nil
+function string.gsub(s: string|number, pattern: string|number, repl, n?: integer) end
 
 ---Returns its length.
 ---@nodiscard

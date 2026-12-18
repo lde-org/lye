@@ -65,6 +65,11 @@ jobs:
           fi
           chmod +x "$RUNNER_TEMP/$ASSET"
 
+      - name: Smoke-test ${{ matrix.asset }}
+        if: matrix.mingw == false
+        shell: bash
+        run: '"$RUNNER_TEMP/${{ matrix.asset }}" --version'
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

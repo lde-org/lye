@@ -2,6 +2,7 @@
 
 ---
 ---@class tablelib
+---@type tablelib
 table = {}
 
 ---Given a list where all elements are strings or numbers, returns the string `list[i]..sep..list[i+1] ··· sep..list[j]`.
@@ -11,7 +12,7 @@ function table.concat(list: (string|number)[], sep?: string, i?: integer, j?: in
 
 ---Inserts element `value` at position `pos` in `list`.
 ---@overload fun<T>(list: T[], value: T)
-function table.insert<T>(list: T[], pos: integer, value: T) end
+function table.insert<T>(list: T[], pos: integer|T, value?: T) end
 
 
 ---Moves elements from table `a1` to table `a2`.
@@ -25,21 +26,25 @@ function table.move<T>(a1: T[], f: integer, e: integer, t: integer, a2?: T[]): T
 
 
 ---Removes from `list` the element at position `pos`, returning the value of the removed element.
+---@nonnil list
 function table.remove<T>(list: T[], pos?: integer): T? end
 
 ---Sorts list elements in a given order, *in-place*, from `list[1]` to `list[#list]`.
-function table.sort<T>(list: T[], comp?: fun(a: T, b: T):boolean) end
+---@param noescape comp fun(a: T, b: T): boolean
+function table.sort<T>(list: T[], comp?) end
 
 
 ---Executes the given f over all elements of table. For each element, f is called with the index and respective value as arguments. If f returns a non-nil value, then the loop is broken, and this value is returned as the final value of foreach.
 ---@return T?
 ---@deprecated
-function table.foreach<T>(list: table, callback: fun(key: any, value: any):T|nil) end
+---@param noescape callback fun(key: any, value: any): T|nil
+function table.foreach<T>(list: table, callback) end
 
 ---Executes the given f over the numerical indices of table. For each index, f is called with the index and respective value as arguments. Indices are visited in sequential order, from 1 to n, where n is the size of the table. If f returns a non-nil value, then the loop is broken and this value is returned as the result of foreachi.
 ---@return T?
 ---@deprecated
-function table.foreachi<T>(list: table, callback: fun(key: integer, value: any):T|nil) end
+---@param noescape callback fun(key: integer, value: any): T|nil
+function table.foreachi<T>(list: table, callback) end
 
 ---Returns the number of elements in the table. This function is equivalent to `#list`.
 ---@nodiscard

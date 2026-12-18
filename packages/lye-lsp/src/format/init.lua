@@ -49,6 +49,7 @@ local caches = setmetatable({}, { __mode = "k" })
 
 --- The string one indentation level is written with.
 ---@param settings table<string, string|number>?
+---@return string
 function format.unit(settings)
 	settings = settings or {}
 	if settings.indent_style == "space" then
@@ -172,8 +173,10 @@ local function diffLines(source, formatted)
 		local lastAfter = math.min(#after, right + WINDOW)
 		for written = left, lastBefore do
 			for wanted = right, lastAfter do
-				if (written > left or wanted > right)
-					and before[written].text == after[wanted].text then
+				local writtenLine = before[written]
+				local wantedLine = after[wanted]
+				if writtenLine and wantedLine and (written > left or wanted > right)
+					and writtenLine.text == wantedLine.text then
 					return written, wanted
 				end
 			end
@@ -185,16 +188,21 @@ local function diffLines(source, formatted)
 	---@param toBefore integer one past the last source line replaced
 	---@param toAfter integer one past the last target line used
 	local function replaceRange(toBefore, toAfter)
-		local from = before[left] and before[left].start or (#source + 1)
-		local to = toBefore > left and (before[toBefore - 1].stop - 1) or (from - 1)
+		local firstLine = before[left]
+		local from = firstLine and firstLine.start or (#source + 1)
+		local lastBeforeLine = toBefore > left and before[toBefore - 1] or nil
+		local to = lastBeforeLine and (lastBeforeLine.stop - 1) or (from - 1)
 		local parts = {}
-		for index = right, toAfter - 1 do parts[#parts + 1] = after[index].text end
+		for index = right, toAfter - 1 do
+			local line = after[index]
+			if line then parts[#parts + 1] = line.text end
+		end
 
 		-- One line for one line: the newline stayed, so an editor sees the content change on the
 		-- line it belongs to, not an edit that swallowed the line below it.
 		if toBefore == left + 1 and toAfter == right + 1 then
-			local written = before[left]
-			local wanted = after[right]
+			local written = assert(before[left])
+			local wanted = assert(after[right])
 			if written.text:sub(-1) == "\n" and wanted.text:sub(-1) == "\n" then
 				edits[#edits + 1] = {
 					from = written.start, to = written.stop - 2,
@@ -212,12 +220,12 @@ local function diffLines(source, formatted)
 		if written and wanted and written.text == wanted.text then
 			left += 1
 			right += 1
-		elseif written and wanted and before[left + 1] and before[left + 1].text == wanted.text then
+		elseif written and wanted and before[left + 1] and assert(before[left + 1]).text == wanted.text then
 			edits[#edits + 1] = {
 				from = written.start, to = written.stop - 1, text = "", line = left,
 			}
 			left += 1
-		elseif written and wanted and after[right + 1] and written.text == after[right + 1].text then
+		elseif written and wanted and after[right + 1] and written.text == assert(after[right + 1]).text then
 			edits[#edits + 1] = {
 				from = written.start, to = written.start - 1, text = wanted.text, line = left,
 			}
@@ -226,7 +234,7 @@ local function diffLines(source, formatted)
 			local nextBefore, nextAfter = anchor()
 			if nextBefore and nextAfter then
 				replaceRange(nextBefore, nextAfter)
-				left, right = nextBefore, nextAfter
+				left, right = assert(nextBefore), assert(nextAfter)
 			elseif #before - left == #after - right then
 				-- Nothing matches, but the two runs are the same length: each line is the same
 				-- line rewritten. That is what an editor expects to see for a file whose every

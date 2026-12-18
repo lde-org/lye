@@ -17,6 +17,9 @@
 		},
 		"lde-test": {
 			"path": "../../../lde/packages/lde-test"
+		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
 		}
 	}
 }

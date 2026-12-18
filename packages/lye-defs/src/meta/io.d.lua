@@ -8,6 +8,7 @@
 ---@field stdout file*
 ---standard error.
 ---@field stderr file*
+---@type iolib
 io = {}
 
 ---@alias openmode

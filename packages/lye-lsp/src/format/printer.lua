@@ -27,21 +27,21 @@ pcall(ffi.cdef, [[void *memchr(const void *s, int c, size_t n);]])
 ---@field indentByte integer
 ---@field separator string
 ---@field maxLineLength integer
----@field out ffi.cdata*
----@field data ffi.cdata*
+---@field out string.buffer
+---@field data ffi.array<ffi.uint8_t>
 ---@field capacity integer
 ---@field length integer
 ---@field measureDepth integer
 ---@field measureStack { length: integer, column: integer, had: boolean, noBreak: boolean }[]
 ---@field measureEnd integer
----@field sourcePtr ffi.cdata*
+---@field sourcePtr ffi.ptr<ffi.char>
 ---@field column integer
 ---@field hadNewline boolean
 ---@field noBreak boolean
 ---@field chainDepth integer
 ---@field hasComments boolean
----@field chainArrays table<integer, ffi.cdata*>
----@field topStatements ffi.cdata*
+---@field chainArrays table<integer, ffi.array<ffi.int32_t>>
+---@field topStatements ffi.array<ffi.int32_t>
 ---@field lines lye.Source
 ---@field ARRAY_LIST integer
 ---@field BODY_LIST integer
@@ -59,6 +59,7 @@ end
 ---@param tree lye.Tree
 ---@param settings table<string, string|number>?
 ---@param unit string one indentation level
+---@return lye.Printer
 function Printer.new(source, tree, settings, unit)
 	local self = setmetatable({}, Printer)
 	self.out = buffer.new(256)
@@ -80,6 +81,7 @@ end
 ---@param tree lye.Tree
 ---@param settings table<string, string|number>?
 ---@param unit string one indentation level
+---@return nil
 function Printer:reset(source, tree, settings, unit)
 	self.text = source
 	self.tree = tree
@@ -113,6 +115,7 @@ end
 
 --- Make room for `size` more bytes. The buffer grows by doubling and keeps what is written.
 ---@param size integer
+---@return nil
 function Printer:ensure(size)
 	local needed = self.length + size
 	if needed <= self.capacity then return end
@@ -134,6 +137,7 @@ function Printer:shortEnough(id)
 end
 
 ---@param level integer
+---@return nil
 function Printer:writeIndent(level)
 	local bytes = level * self.unitLen
 	if bytes <= 0 then return end
@@ -149,6 +153,7 @@ end
 
 --- Write text that holds no newline.
 ---@param text string
+---@return nil
 function Printer:emit(text)
 	local bytes = #text
 	local needed = self.length + bytes
@@ -167,6 +172,7 @@ end
 --- Write two pieces of text that hold no newline.
 ---@param first string
 ---@param second string
+---@return nil
 function Printer:emit2(first, second)
 	local a, b = #first, #second
 	local needed = self.length + a + b
@@ -192,6 +198,7 @@ end
 ---@param first string
 ---@param second string
 ---@param third string
+---@return nil
 function Printer:emit3(first, second, third)
 	local a, b, c = #first, #second, #third
 	local needed = self.length + a + b + c
@@ -221,6 +228,7 @@ end
 
 --- Write text that may hold newlines.
 ---@param text string
+---@return nil
 function Printer:emitText(text)
 	local bytes = #text
 	local needed = self.length + bytes
@@ -245,6 +253,7 @@ end
 --- Write a slice of the source without making a string for it.
 ---@param from integer
 ---@param to integer
+---@return nil
 function Printer:emitSource(from, to)
 	local bytes = to - from + 1
 	if bytes <= 0 then return end
@@ -279,6 +288,7 @@ function Printer:emitSource(from, to)
 	end
 end
 
+---@return nil
 function Printer:newline()
 	local at = self.length
 	if at + 1 > self.capacity then self:ensure(1) end
@@ -291,6 +301,7 @@ end
 --- Measure what is written next. The bytes are written into the output buffer directly; a
 --- rejected measurement moves the length back and the next layout overwrites them.
 ---@param self lye.Printer
+---@return nil
 function Printer:beginMeasure()
 	local depth = self.measureDepth + 1
 	self.measureDepth = depth
@@ -313,7 +324,7 @@ end
 ---@return boolean hadNewline
 function Printer:endMeasure()
 	local depth = self.measureDepth
-	local saved = self.measureStack[depth]
+	local saved = assert(self.measureStack[depth])
 	local length = self.length - saved.length
 	local column = self.column
 	local hadNewline = self.hadNewline
@@ -327,12 +338,13 @@ function Printer:endMeasure()
 end
 
 --- Keep what the last measurement wrote.
+---@return nil
 function Printer:acceptMeasure()
 	self.length = self.measureEnd
 end
 
 --- The statements of the chunk, in source order.
----@return ffi.cdata*
+---@return ffi.array<ffi.int32_t>
 ---@return integer
 function Printer:topLevel()
 	local tree = self.tree
@@ -354,6 +366,9 @@ function Printer:topLevel()
 end
 
 --- Write the comments that start before an offset.
+---@param self lye.Printer
+---@param insertFinalNewline boolean?
+---@return string
 function Printer:render(insertFinalNewline)
 	local _, count = self:topLevel()
 	self:writeBlock(0, Printer.ARRAY_LIST, 0, count, 1, #self.text, 0, true)

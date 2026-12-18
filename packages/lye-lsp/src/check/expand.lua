@@ -8,11 +8,92 @@
 
 local fs = require("fs")
 local json = require("lye-json")
-local plugin = require("lye-plugin")
 local shared = require("lye-lsp.check.shared")
-local plugins = require("lye-lsp.check.plugins")
+local lyeConfig = require("lye-lsp.config")
 
 local expand = {}
+
+--- Patterns passed by `--exclude`, before the configuration files' own lists.
+---@type string[]
+local commandExcludes = {}
+
+---@param patterns string[]
+---@return nil
+function expand.setExcludes(patterns)
+	commandExcludes = patterns or {}
+end
+
+--- The directories holding the `lye.json` that applies under `base`: the nearest ancestor
+--- configuration found by the shared rules, then any configurations nested below `base`.
+---@param base string
+---@return string[]
+local function configDirectories(base)
+	local dirs, seen = {}, {}
+	---@param dir string
+	local function add(dir)
+		if not seen[dir] then
+			seen[dir] = true
+			dirs[#dirs + 1] = dir
+		end
+	end
+	local ancestor = lyeConfig.directories(base)[1]
+	if ancestor then add(ancestor) end
+	for path in fs.scan(base, "**/lye.json", {
+		ignore = shared.ignored, absolute = false, followSymlinks = false,
+	}) do
+		local file = base .. "/" .. path
+		add(file:match("^(.*)/[^/]+$") or base)
+	end
+	return dirs
+end
+
+--- The exclusion patterns a `lye.json` declares, keyed by the directory they are relative to.
+---@param base string
+---@return { dir: string, patterns: string[] }[]
+local function excludesFor(base)
+	---@type { dir: string, patterns: string[] }[]
+	local found = {}
+	for _, dir in ipairs(configDirectories(base)) do
+		local file = dir .. "/lye.json"
+		local written = shared.readSource(file)
+		if type(written) == "string" then
+			local ok, decoded = pcall(json.decode, written)
+			if ok and type(decoded) == "table" and type(decoded.exclude) == "table" then
+				local patterns = {}
+				for _, pattern in ipairs(decoded.exclude) do
+					if type(pattern) == "string" and pattern ~= "" then patterns[#patterns + 1] = pattern end
+				end
+				if #patterns > 0 then
+					found[#found + 1] = { dir = dir, patterns = patterns }
+				end
+			end
+		end
+	end
+	return found
+end
+
+---@param path string the absolute file
+---@param base string
+---@param rules { dir: string, patterns: string[] }[]
+---@return boolean
+local function excluded(path, base, rules)
+	for _, rule in ipairs(rules) do
+		local prefix = rule.dir .. "/"
+		if path:sub(1, #prefix) == prefix then
+			local relative = path:sub(#prefix + 1)
+			for _, pattern in ipairs(rule.patterns) do
+				if relative:match(fs.globToPattern(pattern)) then return true end
+			end
+		end
+	end
+	local basePrefix = base .. "/"
+	for _, pattern in ipairs(commandExcludes) do
+		if path:sub(1, #basePrefix) == basePrefix then
+			if path:sub(#basePrefix + 1):match(fs.globToPattern(pattern)) then return true end
+		end
+	end
+	return false
+end
 
 --- Every file a check with no paths named checks: the Lua files under `root`, and the files of any
 --- other language a plugin of the workspace claims. `.moon` is Lua to a project that said so, and a
@@ -20,9 +101,11 @@ local expand = {}
 ---@param root string
 ---@return string[]
 function expand.discover(root)
+	---@type string[]
 	local found = {}
 	local base = shared.absolute(root)
 	if not fs.isdir(base) then return found end
+	local rules = excludesFor(base)
 	-- The walk hands back the paths under the root, relative to it: what is checked is written the
 	-- way the caller named it, so a run in a directory reports `./src/x.lua` and not the whole path.
 	local cleaned = root:gsub("/+$", "")
@@ -40,7 +123,12 @@ function expand.discover(root)
 		scan("**/*." .. extension)
 	end
 	table.sort(found)
-	return found
+	---@type string[]
+	local kept = {}
+	for _, path in ipairs(found) do
+		if not excluded(shared.absolute(path), base, rules) then kept[#kept + 1] = path end
+	end
+	return kept
 end
 
 --- The extensions the plugins of the packages under `root` say their languages are written in,
@@ -51,20 +139,19 @@ end
 function expand.extensions(root)
 	local found, seen = {}, {}
 	local base = shared.absolute(root)
-	for path in fs.scan(base, "**/lye.json", {
-		ignore = shared.ignored, absolute = false, followSymlinks = false,
-	}) do
-		local file = base .. "/" .. path
+	for _, dir in ipairs(configDirectories(base)) do
+		local file = dir .. "/lye.json"
 		local written = shared.readSource(file)
 		if type(written) == "string" then
-			local ok, config = pcall(json.decode, written)
-			if ok and type(config) == "table" and type(config.plugins) == "table" then
-				local dir = file:match("^(.*)/[^/]+$")
+			local ok, decoded = pcall(json.decode, written)
+			if ok and type(decoded) == "table" and type(decoded.plugins) == "table" then
 				-- The plugins that file names, loaded the way the package's own check loads them,
 				-- so that the extensions it walks for are the ones its files really have.
+				local plugin = require("lye-plugin")
+				local plugins = require("lye-lsp.check.plugins")
 				---@param name string
 				local function moduleAt(name) return plugins.modulePath(dir, name) end
-				local specs = plugin.load(config.plugins, dir, moduleAt, function() end)
+				local specs = plugin.load(decoded.plugins, dir, moduleAt, function() end)
 				for _, spec in ipairs(specs) do
 					for _, extension in ipairs(spec.extensions or {}) do
 						if not seen[extension] and extension ~= "lua" then
@@ -106,7 +193,10 @@ function expand.run(paths)
 		if isDirectory(path) then
 			for _, found in ipairs(expand.discover(path)) do add(found) end
 		else
-			add(path)
+			local full = shared.absolute(path)
+			local base = full:match("^(.*)/[^/]+$") or shared.absolute(".")
+			local rules = excludesFor(base)
+			if not excluded(full, base, rules) then add(path) end
 		end
 	end
 	return named

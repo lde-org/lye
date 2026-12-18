@@ -5,6 +5,7 @@
 
 ---@class lye.json.null
 local function nullToString() return "json.null" end
+---@type lye.json.null
 local NULL = setmetatable({}, { __tostring = nullToString })
 
 local json = {}
@@ -97,8 +98,8 @@ end
 ---@return string
 ---@return integer
 local function decodeEscapes(src, quote, seg, i)
+	---@type string[]
 	local buf = {}
-	---@cast buf string[]
 	local n = 0
 	while true do
 		local c = byte(src, i)
@@ -279,8 +280,9 @@ end
 ---@return unknown
 ---@return integer
 function decodeValue(src, i)
-	i = find(src, NON_WS, i)
-	if not i then fail(#src + 1, "unexpected end of input") end
+	local at = find(src, NON_WS, i)
+	if not at then fail(#src + 1, "unexpected end of input") end
+	i = at
 
 	local c = byte(src, i)
 	if c == 123 then return decodeObject(src, i) end
@@ -294,6 +296,7 @@ function decodeValue(src, i)
 end
 
 ---@param src string
+---@return unknown
 function json.decode(src)
 	assert(type(src) == "string", "json.decode expects a string")
 	local value, i = decodeValue(src, 1)
@@ -312,6 +315,7 @@ function json.tryDecode(src)
 end
 
 ---@param s string
+---@return string
 local function encodeString(s)
 	if not find(s, '[%c"\\\127]') then return '"' .. s .. '"' end
 	return '"' .. s:gsub('[%c"\\\127]', function(c)
@@ -344,9 +348,11 @@ local function isArray(t)
 	return n > 0 and t[n] ~= nil
 end
 
+---@type fun(value: unknown): string
 local encodeValue
 
 ---@param value table<unknown, unknown>
+---@return string
 local function encodeTable(value)
 	local parts, n = {}, 0
 	if isArray(value) then
@@ -359,12 +365,19 @@ local function encodeTable(value)
 
 	for k, v in pairs(value) do
 		n += 1
-		parts[n] = encodeString(type(k) == "string" ? k : tostring(k)) .. ":" .. encodeValue(v)
+		local key
+		if type(k) == "string" then
+			key = k
+		else
+			key = tostring(k)
+		end
+		parts[n] = encodeString(key) .. ":" .. encodeValue(v)
 	end
 	return "{" .. table.concat(parts, ",") .. "}"
 end
 
 ---@param value unknown
+---@return string
 function encodeValue(value)
 	local t = type(value)
 	if value == nil or value == NULL then return "null" end
@@ -377,6 +390,7 @@ function encodeValue(value)
 end
 
 ---@param value unknown
+---@return string
 function json.encode(value)
 	return encodeValue(value)
 end

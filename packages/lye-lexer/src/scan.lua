@@ -62,7 +62,7 @@ local function scanString(self, quote, start)
 			-- somewhere and never reaches this.
 			local resume = newline or (len + 1)
 			local stop = resume - 1
-			fail(self, start, stop, "unfinished string")
+			fail(self, start, stop, "unterminated string")
 			emit(self, KIND.string, start, stop, escapes)
 			return resume
 		end
@@ -84,7 +84,7 @@ local function scanString(self, quote, start)
 end
 
 --- Find the close of a long bracket opened at `start`, whose level is `level`.
----@param bytes ffi.cdata*
+---@param bytes ffi.ptr<ffi.uint8_t>
 ---@param from integer first byte after the opening bracket
 ---@param level integer number of `=` between the brackets
 ---@param len integer
@@ -110,9 +110,10 @@ end
 
 ---@param self lye.lexer.Lexer
 ---@param start integer offset of the opening `[`
+---@param unfinished string? problem text when no close exists; the LuaJIT wording differs
 ---@return integer? level the level when this opens a long bracket
 ---@return integer? stop the closing bracket when it has one
-local function scanLongBracket(self, start)
+local function scanLongBracket(self, start, unfinished)
 	local bytes, len = self.bytes, #self.source
 	if bytes[start] ~= 91 then return nil end
 	local at = start + 1
@@ -121,7 +122,7 @@ local function scanLongBracket(self, start)
 	local level = at - start - 1
 	local closeAt = findBracketClose(bytes, at + 1, level, len)
 	if not closeAt then
-		fail(self, start, len, "unfinished long bracket")
+		fail(self, start, len, unfinished or "unterminated long string or comment")
 		return level, len
 	end
 	return level, closeAt + level + 1
@@ -131,7 +132,9 @@ end
 ---@param start integer offset of the first `-`
 local function scanComment(self, start)
 	local bytes, len = self.bytes, #self.source
-	local _, stop = scanLongBracket(self, start + 2)
+	-- A `--[[` that never closes is an unfinished *comment*: that is what LuaJIT rejects, and
+	-- `--[[@as T]` with one `]` is exactly that, not a line comment.
+	local _, stop = scanLongBracket(self, start + 2, "unterminated long string or comment")
 	if stop then
 		emit(self, KIND.comment, start, stop, nil)
 		return stop + 1
@@ -285,7 +288,7 @@ local function scanLabel(self, start)
 	-- end of the name rather than from a fixed offset.
 	local closeAt = source:find("::", start + 2 + #name, true)
 	if not closeAt then
-		fail(self, start, #source, "unfinished label")
+		fail(self, start, #source, "unterminated label")
 		return nil
 	end
 

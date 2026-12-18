@@ -18,6 +18,9 @@
 		"lye-json": {
 			"path": "../lye-json"
 		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
 		"lye-rpc": {
 			"path": "../lye-rpc"
 		},
@@ -37,6 +40,6 @@
 			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "bf6eb53a13c89ffb",
+	"manifestHash": "88c6586029e1dcac",
 	"version": "1"
 }

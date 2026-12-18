@@ -12,15 +12,15 @@ local lexer = require("lye-lexer")
 
 ---@class lye.Source
 ---@field text string
----@field lineStarts ffi.cdata*
+---@field lineStarts ffi.array<ffi.int32_t>
 ---@field lineCount integer
----@field commentStarts ffi.cdata*
----@field commentStops ffi.cdata*
----@field commentTokens ffi.cdata*
+---@field commentStarts ffi.array<ffi.int32_t>
+---@field commentStops ffi.array<ffi.int32_t>
+---@field commentTokens ffi.array<ffi.int32_t>
 ---@field commentCount integer
 ---@field texts string[]
----@field protectedStarts ffi.cdata*
----@field protectedStops ffi.cdata*
+---@field protectedStarts ffi.array<ffi.int32_t>
+---@field protectedStops ffi.array<ffi.int32_t>
 ---@field protectedCount integer
 ---@field cachedLine integer?
 ---@field cachedStart integer?
@@ -32,6 +32,7 @@ Source.__index = Source
 
 ---@param text string
 ---@param tokens lye.lexer.Tokens
+---@return lye.Source
 function Source.new(text, tokens)
 	local self = setmetatable({}, Source)
 	self:reset(text, tokens)
@@ -43,6 +44,7 @@ end
 --- and allocation it does not need.
 ---@param text string
 ---@param tokens lye.lexer.Tokens
+---@return nil
 function Source:reset(text, tokens)
 	self.text = text
 	self.texts = tokens.texts
@@ -159,7 +161,21 @@ end
 ---@param index integer
 ---@return string
 function Source:commentText(index)
-	return self.texts[self.commentTokens[index]]
+	return assert(self.texts[self.commentTokens[index]])
+end
+
+--- Whether a line holds nothing but whitespace.
+---@param line integer
+---@return boolean
+function Source:isBlankLine(line)
+	if line < 1 or line > self.lineCount then return false end
+	local start = self.lineStarts[line]
+	local stop = self:lineEndOf(start)
+	for at = start, stop do
+		local byte = self.text:byte(at)
+		if byte ~= 32 and byte ~= 9 and byte ~= 13 then return false end
+	end
+	return true
 end
 
 --- The first comment that starts at or after an offset, or one past the last comment.

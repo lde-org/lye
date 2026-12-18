@@ -6,6 +6,8 @@
 	wrappers ordered from the name outwards, then folded onto the base type from the inside out.
 ]]
 
+local strictC = require("lye-cdef.strict")
+
 local cdef = {}
 
 ---@class lye.cdef.Token
@@ -18,7 +20,7 @@ local cdef = {}
 ---@field kind string one of `void`, `bool`, `int`, `float`, `struct`, `union`, `enum`, `function`, `pointer`, `array`, `typedef`
 ---@field name string? the tag or typedef name this type was declared under
 ---@field tag string? the tag word a struct or union was written with, `struct` or `union`
----@field fields { name: string, type: lye.cdef.Type, bits: integer? }[]? members, in order
+---@field fields { name: string, type: lye.cdef.Type, bits: integer?, start: integer?, stop: integer? }[]? members, in order
 ---@field target lye.cdef.Type? what a pointer points at, or an array holds
 ---@field length integer? an array's length, when it is a number
 ---@field returns lye.cdef.Type? a function's result
@@ -26,8 +28,11 @@ local cdef = {}
 ---@field variadic boolean? the function takes `...`
 ---@field underlying lye.cdef.Type? what a typedef or an enum stands for
 ---@field isConst boolean?
+---@field vla boolean?
 ---@field incomplete boolean? a tag with no body seen yet, which is what `struct Foo;` declares
 ---@field bitfield integer? a member's width in bits
+---@field start integer? 1-based start of the declared name in the parsed text
+---@field stop integer? inclusive end of the declared name in the parsed text
 
 --- One wrapper a declarator was read into: a pointer, an array, or a function. The chain is
 --- ordered from the name outwards, and folding it wraps the base type from the inside out.
@@ -41,13 +46,18 @@ local cdef = {}
 ---@field message string what went wrong, without the `cdef:` prefix
 ---@field start integer where it starts, in the text handed to `parse`
 ---@field stop integer where it ends, that token included
+---@field kind string? structured problem kind, such as `cdef-unknown-type`
+---@field name string? the unresolved type name when `kind` is `cdef-unknown-type`
 
 ---@class lye.cdef.Namespace
 ---@field types table<string, lye.cdef.Type> every name a declaration introduced
 ---@field tags table<string, lye.cdef.Type> struct, union and enum tags, keyed `struct Name`
 ---@field constants table<string, integer> the values an `enum` named
+---@field constantSpans table<string, { start: integer, stop: integer }> where each enum constant is written
 ---@field order string[] the names in declaration order, which is the order to write them in
 ---@field problems lye.cdef.Problem[] what could not be read, so a reader can be told where
+---@field error { message: string, start: integer, stop: integer }? the first error LuaJIT's own
+--- parser would raise, when the caller asked for the strict read
 ---@field text string the declaration text itself, which `spans` reads again for its tokens
 
 --- The C scalars the engine hands Lua as cdata rather than as a Lua number, by the name each is
@@ -88,6 +98,7 @@ local DECLARATION_WORD = {
 
 --- The builtin types, by the word they are written with. LuaJIT accepts the C99 and fixed-width
 --- spellings, and treats `signed` and `unsigned` as part of the type.
+---@type table<string, lye.cdef.Type>
 local BUILTIN = {
 	void = { kind = "void" },
 	["_Bool"] = { kind = "bool" }, bool = { kind = "bool" },
@@ -196,16 +207,20 @@ end
 ---@field problems lye.cdef.Problem[] what could not be read, so the caller can be told where
 ---@field failed boolean? the declaration being read was refused
 ---@field isTypedef boolean? the declaration being read introduces a name
+---@field lastNameStart integer? start token of the last identifier read
+---@field lastNameStop integer? inclusive end token of the last identifier read
 local Parser = {}
 Parser.__index = Parser
 
 ---@param self lye.cdef.Parser
+---@return lye.cdef.Token
 function Parser:peek()
-	return self.tokens[self.at]
+	return assert(self.tokens[self.at])
 end
 
 ---@param offset integer?
 ---@param self lye.cdef.Parser
+---@return string
 function Parser:word(offset)
 	return (self.tokens[self.at + (offset or 0)] or {}).text or ""
 end
@@ -225,11 +240,14 @@ end
 --- right, and the caller skips to the next `;` or `}` and carries on.
 ---@param message string
 ---@param token lye.cdef.Token?
+---@param kind string? structured problem kind, such as `cdef-unknown-type`
+---@param name string? the unresolved type name for an unknown-type problem
 ---@param self lye.cdef.Parser
-function Parser:problem(message, token)
+function Parser:problem(message, token, kind, name)
 	local at = token or self:peek()
 	self.problems[#self.problems + 1] = {
 		message = message, start = at.start or 1, stop = at.stop or at.start or 0,
+		kind = kind, name = name,
 	}
 	self.failed = true
 end
@@ -248,10 +266,12 @@ end
 function Parser:name()
 	local token = self:peek()
 	if token.kind ~= "name" then
-		self:problem(string.format("expected a name, found `%s`", token.text), token)
+		self:problem(string.format("expected identifier, found `%s`", token.text), token)
+		self.lastNameStart, self.lastNameStop = nil, nil
 		return nil
 	end
 	self.at += 1
+	self.lastNameStart, self.lastNameStop = token.start, token.stop
 	return token.text
 end
 
@@ -288,6 +308,7 @@ local LEVELS = {
 --- A constant expression, evaluated as it is parsed: array lengths and enum values are numbers a
 --- reader wants, and `1 << 4` is as good as `16`.
 ---@param level integer?
+---@return integer?
 ---@param self lye.cdef.Parser
 function Parser:expression(level)
 	local startLevel = level or 1
@@ -325,6 +346,7 @@ end
 
 --- The smallest operands: a number, a constant an `enum` named earlier, or a parenthesised
 --- expression. A name that is not a constant is not something this parser can evaluate.
+---@return integer?
 ---@param self lye.cdef.Parser
 function Parser:unary()
 	local word = self:word()
@@ -358,7 +380,9 @@ end
 ---@return lye.cdef.Type
 ---@param self lye.cdef.Parser
 function Parser:specifiers()
-	local isConst, type
+	local isConst = false
+	---@type lye.cdef.Type?
+	local type = nil
 	while true do
 		local word = self:word()
 		if ATTRIBUTE[word] then
@@ -405,7 +429,8 @@ function Parser:specifiers()
 		local word = self:word()
 		local known = self.namespace.types[word]
 		if not known then
-			self:problem(string.format("unknown type `%s`", word), self:peek())
+			self:problem(string.format("cannot find C type `%s`", word), self:peek(),
+				"cdef-unknown-type", word)
 			self.at += 1
 			return { kind = "unknown", name = word }
 		end
@@ -427,7 +452,11 @@ function Parser:tagged(tag)
 	self:declaratorAttributes()
 	---@type string?
 	local name
-	if self:peek().kind == "name" then name = self:name() end
+	local nameStart, nameStop
+	if self:peek().kind == "name" then
+		name = self:name()
+		nameStart, nameStop = self.lastNameStart, self.lastNameStop
+	end
 	self:declaratorAttributes()
 	if not self:accept("{") then
 		-- `struct Foo;` declares the name and nothing else, which is how a header hides its layout.
@@ -438,7 +467,8 @@ function Parser:tagged(tag)
 			or (self.namespace.types[name]
 				and ((self.namespace.types[name].kind == tag) and self.namespace.types[name] or nil)))
 		if known then return known end
-		local forward = { kind = tag, tag = tag, name = name, incomplete = true }
+		local forward = { kind = tag, tag = tag, name = name, incomplete = true,
+			start = nameStart, stop = nameStop }
 		if name then self:define(name, forward) end
 		return forward
 	end
@@ -450,15 +480,18 @@ function Parser:tagged(tag)
 			-- An unnamed struct or union member: its fields are the enclosing type's, which is a
 			-- flattening LuaJIT does too, so the members are copied in.
 			for _, field in ipairs(base.fields or {}) do
-				fields[#fields + 1] = { name = field.name, type = field.type, bits = field.bits }
+				fields[#fields + 1] = { name = field.name, type = field.type, bits = field.bits,
+					start = field.start, stop = field.stop }
 			end
 		else
 			while true do
 				local fieldName, fieldType = self:declarator(base)
+				local fieldStart, fieldStop = self.lastNameStart, self.lastNameStop
 				local bits
 				if self:accept(":") then bits = self:expression(1) end
 				if not fieldName then break end
-				fields[#fields + 1] = { name = fieldName, type = fieldType, bits = bits }
+				fields[#fields + 1] = { name = fieldName, type = fieldType, bits = bits,
+					start = fieldStart, stop = fieldStop }
 				if not self:accept(",") then break end
 			end
 			self:expect(";")
@@ -469,7 +502,8 @@ function Parser:tagged(tag)
 	-- The `}` that closed the body is where this declaration ends. Clearing the failure here is
 	-- what keeps the *next* declaration from being skipped as well.
 	self.failed = false
-	local declared = { kind = tag, tag = tag, name = name, fields = fields }
+	local declared = { kind = tag, tag = tag, name = name, fields = fields,
+		start = nameStart, stop = nameStop }
 	if name then self:define(name, declared) end
 	return declared
 end
@@ -480,9 +514,13 @@ function Parser:enumerated()
 	self.at += 1
 	---@type string?
 	local name
-	if self:peek().kind == "name" then name = self:name() end
+	local nameStart, nameStop
+	if self:peek().kind == "name" then
+		name = self:name()
+		nameStart, nameStop = self.lastNameStart, self.lastNameStop
+	end
 	if not self:accept("{") then
-		local forward = { kind = "enum", name = name }
+		local forward = { kind = "enum", name = name, start = nameStart, stop = nameStop }
 		if name then self:define(name, forward) end
 		return forward
 	end
@@ -490,18 +528,24 @@ function Parser:enumerated()
 	local nextValue = 0
 	while not self:accept("}") do
 		local constant = self:name()
+		local constantStart, constantStop = self.lastNameStart, self.lastNameStop
 		if self:accept("=") then
 			local value = self:expression(1)
 			if value then nextValue = value end
 		end
-		self.namespace.constants[constant] = nextValue
+			if constant then
+				self.namespace.constants[constant] = nextValue
+				if constantStart and constantStop then
+					self.namespace.constantSpans[constant] = { start = constantStart, stop = constantStop }
+				end
+			end
 		nextValue += 1
 		if not self:accept(",") then self:accept("}") break end
 	end
 
 	-- An enum's values are integers to the engine, so the enum itself gets no class: `enum Color`
 	-- is a name for a number the header gave names to.
-	local declared = { kind = "enum", name = name }
+	local declared = { kind = "enum", name = name, start = nameStart, stop = nameStop }
 	if name then self:define(name, declared) end
 	return declared
 end
@@ -514,6 +558,7 @@ end
 ---@return lye.cdef.Wrapper[] chain
 ---@param self lye.cdef.Parser
 function Parser:declaratorChain()
+	self.lastNameStart, self.lastNameStop = nil, nil
 	local pointers = 0
 	while true do
 		local word = self:word()
@@ -535,20 +580,27 @@ function Parser:declaratorChain()
 		end
 	end
 
-	local name, chain
+	local name, chain, nameStart, nameStop
 	if self:accept("(") then
-		name, chain = self:declaratorChain()
+		name, chain, nameStart, nameStop = self:declaratorChain()
 		self:expect(")")
 	else
 		chain = {}
-		if self:peek().kind == "name" then name = self:name() end
+		if self:peek().kind == "name" then
+			name = self:name()
+			nameStart, nameStop = self.lastNameStart, self.lastNameStop
+		end
 	end
 
 	local suffixes = {}
 	while true do
 		if self:accept("[") then
 			local length
-			if not self:accept("]") then
+			if self:accept("?") then
+				-- LuaJIT's variable-length array: `ffi.new("uint8_t[?]", n)` supplies the length
+				-- from the constructor, so the declaration has none.
+				self:expect("]")
+			elseif not self:accept("]") then
 				length = self:expression(1)
 				self:expect("]")
 			end
@@ -582,7 +634,7 @@ function Parser:declaratorChain()
 	for _, item in ipairs(chain) do out[#out + 1] = item end
 	for _, item in ipairs(suffixes) do out[#out + 1] = item end
 	for _ = 1, pointers do out[#out + 1] = { kind = "pointer" } end
-	return name, out
+	return name, out, nameStart, nameStop
 end
 
 --- Fold a chain onto the type the name stands for, from the inside out: the last wrapper is the
@@ -610,8 +662,12 @@ end
 ---@return lye.cdef.Type
 ---@param self lye.cdef.Parser
 function Parser:declarator(base)
-	local name, chain = self:declaratorChain()
-	return name, fold(base, chain)
+	local name, chain, nameStart, nameStop = self:declaratorChain()
+	local declared = fold(base, chain)
+	-- Parameter declarators inside a function suffix call back into this function; keep the
+	-- function's own name span, not the last parameter's, for the caller to read.
+	self.lastNameStart, self.lastNameStop = nameStart, nameStop
+	return name, declared
 end
 
 --- Skip to where the next declaration can start, so one unreadable line does not cost the rest of
@@ -669,11 +725,21 @@ function Parser:declaration()
 
 	while true do
 		local name, declared = self:declarator(base)
+		local nameStart, nameStop = self.lastNameStart, self.lastNameStop
 		if name then
 			if self.isTypedef then
-				self:define(name, { kind = "typedef", name = name, underlying = declared })
+				self:define(name, { kind = "typedef", name = name, underlying = declared,
+					start = nameStart, stop = nameStop })
 			else
-				self:define(name, declared)
+				local record = declared
+				if nameStart then
+					-- The folded type can be a base the namespace already holds (`struct Foo x`), so
+					-- the declaration position goes on a copy rather than moving the tag's own span.
+					record = {}
+					for key, value in pairs(declared) do record[key] = value end
+					record.start, record.stop = nameStart, nameStop
+				end
+				self:define(name, record --[[@as lye.cdef.Type]])
 			end
 		elseif self.failed then
 			break
@@ -688,21 +754,90 @@ function Parser:declaration()
 	self:accept(";")
 end
 
+--- The last top-level `;` before an error: parsing only that far keeps every declaration that
+--- completed before the failing one, and none of the failing declaration. Strings and comments are
+--- stepped over so a `;` they carry is not mistaken for the end of a declaration.
+---@param text string
+---@param before integer the error's offset
+---@return integer byte offset, 0 when nothing completed
+local function completedPrefix(text, before)
+	local depth, cut, i = 0, 0, 1
+	local limit = math.min(before - 1, #text)
+	while i <= limit do
+		local c = text:byte(i)
+		if c == 47 and text:byte(i + 1) == 47 then -- //
+			i = (text:find("\n", i + 2, true) or (limit + 1))
+		elseif c == 47 and text:byte(i + 1) == 42 then -- /*
+			local close = text:find("*/", i + 2, true)
+			i = close and (close + 2) or (limit + 1)
+		elseif c == 34 or c == 39 then -- a C string or character literal
+			local quote = c
+			i = i + 1
+			while i <= limit do
+				local byte = text:byte(i)
+				if byte == 92 then
+					i = i + 2
+				elseif byte == quote then
+					i = i + 1
+					break
+				else
+					i = i + 1
+				end
+			end
+		elseif c == 123 then
+			depth = depth + 1
+			i = i + 1
+		elseif c == 125 then
+			depth = math.max(depth - 1, 0)
+			i = i + 1
+		elseif c == 59 and depth == 0 then
+			cut = i
+			i = i + 1
+		else
+			i = i + 1
+		end
+	end
+	return cut
+end
+
 --- Parse the text of a `ffi.cdef` call. Nothing is raised: a declaration that cannot be read is
 --- reported in `problems` and the rest of the header is still read.
+---
+--- With `opts.strict`, the block is also read the way LuaJIT reads it: the first error is
+--- `namespace.error` (the exact message and the offending offsets), and only declarations that
+--- completed before it are kept. `opts.names`, `opts.constants` and `opts.tags` carry what other
+--- blocks declare, because the C namespace is process-wide.
 ---@param text string
 ---@param into lye.cdef.Namespace? a namespace an earlier `ffi.cdef` built, which this one adds to
+---@param opts lye.cdef.strict.Options?
 ---@return lye.cdef.Namespace
-function cdef.parse(text, into)
+function cdef.parse(text, into, opts)
 	assert(type(text) == "string", "cdef.parse expects a string")
 	-- Comments are tokens so a reader can colour them, and not part of what is parsed: a
 	-- declaration is the same with or without the prose beside it.
-	local tokens = {}
-	for _, token in ipairs(tokenize(text)) do
-		if token.kind ~= "comment" then tokens[#tokens + 1] = token end
-	end
-	local namespace = into or { types = {}, tags = {}, constants = {}, order = {}, problems = {}, text = "" }
+	local namespace = into or { types = {}, tags = {}, constants = {}, constantSpans = {},
+		order = {}, problems = {}, text = "" }
+	if namespace.constantSpans == nil then namespace.constantSpans = {} end
 	namespace.text = (namespace.text or "") .. text .. "\n"
+	local limit = #text
+	local reused
+	if opts and opts.strict then
+		local errorInfo, reusedTokens = strictC.parse(text, opts)
+		namespace.error = errorInfo
+		reused = reusedTokens
+		if namespace.error then
+			limit = completedPrefix(text, namespace.error.start or (#text + 1))
+		end
+	end
+	local tokens = {}
+	if reused ~= nil and limit >= #text then
+		tokens = reused
+	else
+		local source = limit >= #text and text or text:sub(1, limit)
+		for _, token in ipairs(tokenize(source)) do
+			if token.kind ~= "comment" then tokens[#tokens + 1] = token end
+		end
+	end
 	local self = setmetatable({
 		tokens = tokens, at = 1, problems = {},
 		namespace = namespace,
@@ -762,15 +897,19 @@ end
 ---@param namespace lye.cdef.Namespace
 ---@param text string
 ---@return lye.cdef.Type?
+local function parseType(namespace, text)
+	local self = setmetatable({ tokens = tokenize(text), at = 1, namespace = namespace }, Parser)
+	local base = self:specifiers()
+	local _, built = self:declarator(base)
+	return built
+end
+
+---@param namespace lye.cdef.Namespace
+---@param text string
+---@return lye.cdef.Type?
 function cdef.typeOf(namespace, text)
-	local ok, type = pcall(function()
-		local self = setmetatable({ tokens = tokenize(text), at = 1, namespace = namespace }, Parser)
-		local base = self:specifiers()
-		local _, built = self:declarator(base)
-		return built
-	end)
+	local ok, type = pcall(parseType, namespace, text)
 	if not ok or not type then return nil end
-	---@cast type lye.cdef.Type
 	return type
 end
 
@@ -784,6 +923,24 @@ function cdef.className(type)
 		current = current.target
 	end
 	return current and current.name
+end
+
+--- The scalar class a C integer spells, following typedefs to the defined scalar: a
+--- `typedef char GLchar` names the byte scalar, not the Lua number a bare value converts to.
+---@param namespace lye.cdef.Namespace
+---@param type lye.cdef.Type?
+---@return string?
+local function scalarClassName(namespace, type)
+	local current = type
+	local seen = {}
+	while current and current.kind == "typedef" and current.name and not seen[current.name] do
+		seen[current.name] = true
+		current = cdef.resolve(namespace, current.name) or current.underlying
+	end
+	if current and current.kind == "int" then
+		return SCALAR_CLASS[current.name or ""]
+	end
+	return nil
 end
 
 --- The annotation type for a C type, as the text a `---@field` or `---@type` is written with.
@@ -821,8 +978,10 @@ function cdef.notation(namespace, type, where)
 		-- An array is indexed with a number and knows its length, which is what the C says. Its
 		-- element is named as the C names it — a `char` array holds `ffi.char` — rather than as
 		-- the Lua number a value read out of one would be.
-		local held = SCALAR_CLASS[type.target and type.target.name or ""]
-			or (type.target and cdef.notation(namespace, type.target, where))
+		local target = type.target
+		local held = (target and (scalarClassName(namespace, target)
+				or SCALAR_CLASS[target.name or ""]))
+			or (target and cdef.notation(namespace, target, where))
 		-- A parameter written `T[]` is the pointer C passes: it may be NULL, and callers pass
 		-- arrays and pointers alike.
 		if where == "parameter" then return string.format("ffi.ptr<%s>", held) end
@@ -845,13 +1004,14 @@ function cdef.notation(namespace, type, where)
 		end
 		-- A pointer to void is an opaque handle, whether the void was written directly or
 		-- through a typedef such as `typedef void CURL`. It is not a pointer to nil.
-		if pointed and pointed.kind == "void" then return "ffi.ptr<ffi.cdata*>" end
+		if pointed and pointed.kind == "void" then return "ffi.ptr<unknown>" end
 		-- A pointer to a function is the callback it is, and is not indexed at all.
 		if target and target.kind == "function" then return "ffi.cb*" end
 		-- Anything else is the pointer it is: a `char *` is not a Lua string, it is what
 		-- `ffi.string` reads, and a `void *` points at something the header does not name.
-		if target and target.kind == "void" then return "ffi.ptr<ffi.cdata*>" end
-		local held = target and (SCALAR_CLASS[target.name or ""]
+		if target and target.kind == "void" then return "ffi.ptr<unknown>" end
+		local held = target and (scalarClassName(namespace, target)
+			or SCALAR_CLASS[target.name or ""]
 			or cdef.notation(namespace, target, where)) or "ffi.cdata*"
 		return string.format("ffi.ptr<%s>", held)
 	end
@@ -888,30 +1048,138 @@ end
 --- struct is a class of the same shape; a typedef of an integer is an alias of that integer, since
 --- that is what a value of it is.
 ---@param namespace lye.cdef.Namespace
-function cdef.annotations(namespace)
+---@param declaredNames string[]? when given, write only these declarations (already merged into the namespace)
+---@return string
+function cdef.annotations(namespace, declaredNames)
 	local parts = {}
+
+	--- The C signature of a callback field, written the way the callback typedef classes
+	--- write their `__call` field.
+	---@param name string the class the field is annotated with
+	---@param target lye.cdef.Type the function type behind the pointer
+		local function callbackCallText(name, target)
+			local args = { "self: " .. name }
+			local params = target.params or {}
+			for paramIndex = 1, #params do
+				args[#args + 1] = string.format("p%d: %s", paramIndex,
+					cdef.notation(namespace, params[paramIndex], "parameter"))
+			end
+		if target.variadic then args[#args + 1] = "..." end
+		local text = "fun(" .. table.concat(args, ", ") .. ")"
+		local returned = target.returns and cdef.notation(namespace, target.returns)
+		if returned and returned ~= "nil" then text = text .. ": " .. returned end
+		return text
+	end
+
+	--- The class lines a named callback typedef has: an `ffi.cb*` callback carrying the C
+	--- parameters and return as its `__call` signature.
+	---@param name string
+	---@param target lye.cdef.Type
+	local function callbackClassLines(name, target)
+		return {
+			string.format("---@class %s: ffi.cb*", name),
+			"---@field __call " .. callbackCallText(name, target),
+		}
+	end
+
+	--- A stable suffix for a helper callback class, so two declarations whose field paths
+	--- sanitize alike cannot share a class with different signatures.
+	---@param target lye.cdef.Type
+	local function callbackHash(target)
+		local keys = {}
+		for _, param in ipairs(target.params or {}) do
+			keys[#keys + 1] = cdef.notation(namespace, param, "parameter")
+		end
+		if target.variadic then keys[#keys + 1] = "..." end
+		keys[#keys + 1] = "->" .. (target.returns and cdef.notation(namespace, target.returns) or "nil")
+		local hash = 5381
+		local text = table.concat(keys, ",")
+		for index = 1, #text do
+			hash = (hash * 33 + text:byte(index)) % 4294967296
+		end
+		return string.format("%08x", hash)
+	end
+
+	--- The annotation type of a member, with an anonymous function-pointer type written as a
+	--- helper callback class the enclosing declaration's annotations define. A named callback
+	--- typedef still writes its own name.
+	---@param type lye.cdef.Type
+	---@param context string a stable prefix for helper class names in this declaration
+	---@param helpers table<string, lye.cdef.Type>
+	---@param helperOrder string[]
+	local function memberType(type, context, helpers, helperOrder)
+		if type.kind == "array" then
+			local target = type.target
+			local held
+			if target then
+				held = scalarClassName(namespace, target) or SCALAR_CLASS[target.name or ""]
+				if not held then held = memberType(target, context, helpers, helperOrder) end
+			end
+			held = held or "ffi.cdata*"
+			if type.length then return string.format("ffi.array<%s, %d>", held, type.length) end
+			return string.format("ffi.array<%s>", held)
+		end
+		if type.kind == "pointer" then
+			local target = type.target
+			if target and target.kind == "function" then
+				local base = "ffi.cb_" .. context:gsub("[^%w_]", "_") .. "_" .. callbackHash(target)
+				local name = base
+				local n = 1
+				while helpers[name] ~= nil and helpers[name] ~= target do
+					n = n + 1
+					name = base .. "_" .. n
+				end
+				if helpers[name] == nil then
+					helpers[name] = target
+					helperOrder[#helperOrder + 1] = name
+				end
+				return name
+			end
+			if target and not target.name and (target.kind == "struct" or target.kind == "union")
+				and target.fields and #target.fields > 0 then
+				return "ffi.ptr<" .. memberType(target, context, helpers, helperOrder) .. ">"
+			end
+			return cdef.notation(namespace, type)
+		end
+		if (type.kind == "struct" or type.kind == "union") and not type.name
+			and type.fields and #type.fields > 0 then
+			local fields = {}
+			for _, field in ipairs(type.fields) do
+				local fieldName = field.name or tostring(#fields + 1)
+				fields[#fields + 1] = string.format("%s: %s", fieldName,
+					memberType(field.type, context .. "_" .. fieldName, helpers, helperOrder))
+			end
+			return "{ " .. table.concat(fields, ", ") .. " }"
+		end
+		return cdef.notation(namespace, type)
+	end
+
+	local emittedHelpers = {}
 
 	--- The members of a type, as the annotation type of each. A typedef of an anonymous struct
 	--- carries them itself: the tag never had a name to write them under.
 	---@param type lye.cdef.Type
-	local function fieldsOf(type)
+	---@param owner string
+	---@param helpers table<string, lye.cdef.Type>
+	---@param helperOrder string[]
+	local function fieldsOf(type, owner, helpers, helperOrder)
 		local resolved = (type.fields and type) or cdef.resolve(namespace, type.name or "") or type
 		local fields = {}
 		for _, field in ipairs(resolved.fields or {}) do
 			if not fields[field.name] then
-				local notation = cdef.notation(namespace, field.type)
-				-- A C pointer field may be NULL, which is what setting it to nil writes.
-				if field.type.kind == "pointer" then notation = notation .. "?" end
-				fields[field.name] = notation
+				local context = owner .. "_" .. (field.name or tostring(#fields + 1))
+				fields[field.name] = memberType(field.type, context, helpers, helperOrder)
 			end
 		end
 		return fields
 	end
 
-	for _, name in ipairs(namespace.order) do
+	for _, name in ipairs(declaredNames or namespace.order) do
+		local helpers = {}
+		local helperOrder = {}
 		local tagType = namespace.tags["struct " .. name] or namespace.tags["union " .. name]
 			or namespace.tags["enum " .. name]
-		local resolved = tagType or cdef.resolve(namespace, name) or namespace.types[name]
+		local resolved = assert(tagType or cdef.resolve(namespace, name) or namespace.types[name])
 		if resolved.kind == "enum" then
 			-- An enum is a C number with names for some of its values, so it extends the class the
 			-- definitions give a C number: the arithmetic on it is documented there.
@@ -919,25 +1187,36 @@ function cdef.annotations(namespace)
 		elseif isCdata(namespace, resolved) then
 			-- A function pointer is a callback, which the definitions already name; anything else
 			-- is a piece of C data.
-			local isFunction = resolved.kind == "function"
-				or (resolved.kind == "pointer" and resolved.target
-					and (cdef.resolve(namespace, resolved.target.name or "") or resolved.target).kind == "function")
-			local lines = {
-				string.format("---@class %s: %s", name, isFunction and "ffi.cb*" or "ffi.cdata*"),
-			}
-			local fields = fieldsOf(tagType or namespace.types[name])
+			local target = resolved
+			while target and target.kind == "pointer" do target = target.target end
+			local isFunction = target ~= nil and target.kind == "function"
+			local lines = isFunction and callbackClassLines(name, target)
+				or { string.format("---@class %s: ffi.cdata*", name) }
+			local fields = fieldsOf(assert(tagType or namespace.types[name]), name, helpers, helperOrder)
 			local sorted = {}
 			for field in pairs(fields) do sorted[#sorted + 1] = field end
 			table.sort(sorted)
 			for _, field in ipairs(sorted) do
 				lines[#lines + 1] = string.format("---@field %s %s", field, fields[field])
 			end
+			for _, helper in ipairs(helperOrder) do
+				if not emittedHelpers[helper] then
+					emittedHelpers[helper] = true
+					parts[#parts + 1] = table.concat(callbackClassLines(helper, assert(helpers[helper])), "\n")
+				end
+			end
 			parts[#parts + 1] = table.concat(lines, "\n")
 		else
 			-- An integer is what a value of it is, so `---@type size_t` should say so rather than
 			-- name a class that does not behave like one.
-			local notation = cdef.notation(namespace, resolved)
+			local notation = memberType(resolved, name, helpers, helperOrder)
 			if notation ~= name then
+				for _, helper in ipairs(helperOrder) do
+					if not emittedHelpers[helper] then
+						emittedHelpers[helper] = true
+						parts[#parts + 1] = table.concat(callbackClassLines(helper, assert(helpers[helper])), "\n")
+					end
+				end
 				parts[#parts + 1] = string.format("---@alias %s %s", name, notation)
 			end
 		end
@@ -953,6 +1232,7 @@ end
 ---@param written string the source
 ---@param from integer the first byte of the string literal
 ---@param stop integer its last byte
+---@return integer
 function cdef.textStart(written, from, stop)
 	local literal = written:sub(from, stop)
 	local level = literal:match("^%[(=*)%[")
@@ -1009,6 +1289,15 @@ function cdef.spans(namespace)
 		end
 	end
 	return spans
+end
+
+--- The tokens of a cdef block, for a reader that maps a C offset back to the Lua source. Comments
+--- and eof are included, as the parser's own token stream is.
+---@param text string
+---@return lye.cdef.Token[]
+function cdef.tokenize(text)
+	assert(type(text) == "string", "cdef.tokenize expects a string")
+	return tokenize(text)
 end
 
 return cdef

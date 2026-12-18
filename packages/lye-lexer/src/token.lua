@@ -20,6 +20,32 @@ ffi.cdef[[
 		double extra;
 	} lye_token;
 ]]
+-- The resume path allocates its arrays unzeroed: it overwrites the kept rows from the previous
+-- scan and the scanner writes every field of the rows it adds, so the zero fill `ffi.new` does
+-- would only touch memory twice. Tests and the guard tooling allocate through `ffi.new`.
+pcall(ffi.cdef, [[
+	void *malloc(size_t size);
+	void free(void *pointer);
+]])
+
+--- An array from the C heap, freed when the last reference to it is collected.
+---@param bytes integer
+---@return ffi.array<lye.lexer.ffi.token>
+local function allocArena(bytes)
+	local pointer = ffi.C.malloc(bytes)
+	if pointer == nil then error("out of memory allocating " .. bytes .. " bytes", 2) end
+	local allocated = ffi.gc(ffi.cast("lye_token*", pointer), ffi.C.free)
+	return allocated
+end
+
+---@param bytes integer
+---@return ffi.array<ffi.int32_t>
+local function allocInt32(bytes)
+	local pointer = ffi.C.malloc(bytes)
+	if pointer == nil then error("out of memory allocating " .. bytes .. " bytes", 2) end
+	local allocated = ffi.gc(ffi.cast("int32_t*", pointer), ffi.C.free)
+	return allocated
+end
 
 --- Token kinds are integers, so a token is a struct rather than a table and a scan allocates
 --- nothing per token. The kind names are for readers; comparisons use KIND.
@@ -31,12 +57,7 @@ local VARIANT = { "name", "number", "string", "keyword", "symbol", "comment", "l
 --- A token is a struct in an FFI array: `tokens.arena[index]` holds `kind`, the byte span and
 --- a number's value. Its text lives beside it in `tokens.texts`, one entry per token, because a
 --- struct cannot hold a Lua string. Keywords and operators put one shared string there.
----@class lye.lexer.ffi.token
----@field index integer its 1-based position in the arena
----@field kind integer one of KIND
----@field start integer 1-based byte offset of the first byte
----@field stop integer 1-based byte offset of the last byte
----@field extra number a number's value, or a string's escape count
+---@alias lye.lexer.ffi.token lye_token
 
 --- A literal the scan could not finish. It is reported rather than raised: the tokens around
 --- it are still what an editor needs, and the parser turns this into a diagnostic.
@@ -53,14 +74,15 @@ local VARIANT = { "name", "number", "string", "keyword", "symbol", "comment", "l
 ---@field stops ffi.array<ffi.int32_t>
 ---@field count integer how many tokens there are, the eof token included
 ---@field problems lye.lexer.Problem[] what a scan could not finish, empty for a whole source
+---@field source string the text these tokens were scanned from, kept for suffix validation
 
 ---@class lye.lexer.Lexer
 ---@field source string
----@field bytes ffi.cdata* the source's bytes, offset so `bytes[1]` is its first byte
+---@field bytes ffi.ptr<ffi.uint8_t> the source's bytes, offset so `bytes[1]` is its first byte
 ---@field pos integer
 ---@field arena ffi.array<lye.lexer.ffi.token> the FFI array of tokens, indexed like a list
----@field words ffi.cdata* an `int32_t*` over the arena
----@field doubles ffi.cdata* a `double*` over the arena
+---@field words ffi.ptr<ffi.int32_t> an `int32_t*` over the arena
+---@field doubles ffi.ptr<ffi.double> a `double*` over the arena
 ---@field kinds ffi.array<ffi.int32_t>
 ---@field starts ffi.array<ffi.int32_t>
 ---@field stops ffi.array<ffi.int32_t>
@@ -68,6 +90,12 @@ local VARIANT = { "name", "number", "string", "keyword", "symbol", "comment", "l
 ---@field capacity integer
 ---@field count integer
 ---@field problems lye.lexer.Problem[] what a scan could not finish, empty for a whole source
+---@field resumePrefix lye.lexer.Tokens? the scan being continued, during a resumed tokenize
+---@field resumeOld integer? the next old token the resumed scan can match
+---@field resumeFrom integer where the resumed scan started
+---@field resumeDelta integer bytes inserted before the resumed token positions
+---@field resumeProblemCount integer how many prefix problems the resumed scan must preserve
+---@field resumed boolean? whether the scan carried the old suffix
 local Lexer = {}
 Lexer.__index = Lexer
 
@@ -78,14 +106,29 @@ local TOKEN_WORDS = 6
 local TOKEN_DOUBLES = 3
 local EXTRA_DOUBLE = 2
 
---- Tokens run about one per five bytes of source; the arena starts a little under that and
---- doubles if a dense file needs more. A scan that only emits comments asks for none, so it
---- starts at the minimum instead of sizing itself for tokens it will never add.
+--- Tokens run about one per eight bytes of source over the corpus (a quarter of files are denser
+--- than one per six), so the arena starts at one per six and doubles if a file packs more in. The
+--- estimate is a memory decision: every reader of a tree keeps this arena alive, and reserving for
+--- the densest file cost a third of the arena on ordinary code. A scan that only emits comments
+--- asks for none, so it starts at the minimum instead of sizing itself for tokens it never adds.
 ---@param source string
 ---@param capacity integer? how many tokens to make room for
-function Lexer.new(source, capacity)
+---@param unzeroed boolean? take the arrays from the C heap without a zero fill
+---@return lye.lexer.Lexer
+function Lexer.new(source, capacity, unzeroed)
 	capacity = math.max(16, capacity or math.floor(#source / 5) + 8)
-	local arena = ffi.new("lye_token[?]", capacity + 1)
+	local arena, kinds, starts, stops
+	if unzeroed then
+		arena = allocArena((capacity + 1) * ffi.sizeof("lye_token"))
+		kinds = allocInt32((capacity + 1) * 4)
+		starts = allocInt32((capacity + 1) * 4)
+		stops = allocInt32((capacity + 1) * 4)
+	else
+		arena = ffi.new("lye_token[?]", capacity + 1)
+		kinds = ffi.new("int32_t[?]", capacity + 1)
+		starts = ffi.new("int32_t[?]", capacity + 1)
+		stops = ffi.new("int32_t[?]", capacity + 1)
+	end
 	return setmetatable({
 		source = source,
 		-- A Lua string's bytes are addressable while it is referenced, and the pointer is
@@ -95,9 +138,7 @@ function Lexer.new(source, capacity)
 		pos = 1, arena = arena,
 		words = ffi.cast("int32_t*", arena),
 		doubles = ffi.cast("double*", arena),
-		kinds = ffi.new("int32_t[?]", capacity + 1),
-		starts = ffi.new("int32_t[?]", capacity + 1),
-		stops = ffi.new("int32_t[?]", capacity + 1),
+		kinds = kinds, starts = starts, stops = stops,
 		texts = newTable(capacity, 0), capacity = capacity, count = 0, problems = {},
 	}, Lexer)
 end
@@ -128,13 +169,10 @@ end
 ---@param stop integer
 ---@param msg string
 local function fail(self, at, stop, msg)
-	local line = 1
-	local bytes = self.bytes
-	for i = 1, at - 1 do
-		if bytes[i] == 10 then line += 1 end
-	end
+	-- The span carries the position; a message naming the line as well disagreed with it whenever
+	-- the scan resumed mid-line.
 	self.problems[#self.problems + 1] = {
-		message = string.format("%s at line %d", msg, line), start = at, stop = stop,
+		message = msg, start = at, stop = stop,
 	}
 end
 
@@ -156,6 +194,8 @@ local function emit(self, kind, start, stop, extra, text)
 	words[base + 1] = kind
 	words[base + 2] = start
 	words[base + 3] = stop
+	-- A resumed scan's arena is unzeroed, so every row writes its value word; the store is one
+	-- write into a row this function already touches.
 	self.doubles[count * TOKEN_DOUBLES + EXTRA_DOUBLE] = extra or 0
 	self.kinds[count] = kind
 	self.starts[count] = start

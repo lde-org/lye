@@ -5,8 +5,11 @@
 		},
 		"lye-lexer": {
 			"path": "../lye-lexer"
+		},
+		"lye-parser": {
+			"path": "../lye-parser"
 		}
 	},
-	"manifestHash": "36f4fc31b531d8ff",
+	"manifestHash": "ae3fc2ed3cca9656",
 	"version": "1"
 }

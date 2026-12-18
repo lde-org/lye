@@ -34,6 +34,7 @@ end
 ---@param self lye.Printer
 ---@param index integer
 ---@param indent integer
+---@return nil
 function Printer:writeComment(index, indent)
 	local start = self.lines.commentStarts[index]
 	local stop = self.lines.commentStops[index]
@@ -74,6 +75,7 @@ end
 ---@param self lye.Printer
 ---@param id integer
 ---@param indent integer
+---@return nil
 function Printer:writeRawStatement(id, indent)
 	local tree = self.tree
 	local from = tree:start(id)

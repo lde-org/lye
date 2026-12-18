@@ -17,7 +17,6 @@ local fs = require("fs")
 local lexer = require("lye-lexer")
 local rapidhash = require("rapidhash")
 local cache = require("lye-lsp.cache")
-local methodIndex = require("lye-lsp.method_index")
 local occurrences = require("lye-lsp.workspace.occurrences")
 local scan = require("lye-lsp.workspace.scan")
 
@@ -31,20 +30,6 @@ local scan = require("lye-lsp.workspace.scan")
 ---@field declaration boolean? the occurrence declares the name rather than reading it
 ---@field fieldTag boolean? the name or type word of an annotation's `---@field`
 
----@class lye.WorkspaceMethod
----@field owner string
----@field name string
----@field start integer
----@field stop integer
----@field isMethod boolean? declared with `:`, so `self` is implicit
----@field isField boolean? a field a write gives a class, not a method declaration
----@field class string? the class the owner table declares, when an annotation says so
----@field typeText string? the `---@type fun(...)` written above it
----@field params { name: string, type: string? }[]? its `---@param` lines, when it has no `@type`
----@field paramNames string[]? the body's parameter names in order, which say where each type sits
----@field returns string[]? the result types it proves, from `---@return` or from a `return self.field` body
----@field predicates { param: string, type: string, negated: boolean }[]? its `---@return v is T` lines
----@field generics string[]? its `---@generic` lines
 
 ---@class lye.WorkspaceRequire
 ---@field value string
@@ -58,7 +43,6 @@ local scan = require("lye-lsp.workspace.scan")
 ---@field bytes string the packed occurrences section
 ---@field names string the sorted 64-bit hashes of the names it writes
 ---@field nameCount integer how many names that string holds
----@field methods lye.WorkspaceMethod[]
 ---@field requires lye.WorkspaceRequire[]
 
 -- The most the packed sections and structures of the whole workspace may hold. A file's section
@@ -68,7 +52,6 @@ local MAX_BYTES = 24 * 1024 * 1024
 -- The methods every file declares are indexed for the whole workspace; a project large enough to
 -- have more than this many is answered from its declarations and the rest are left out rather
 -- than allowed to grow the session without a bound.
-local MAX_METHODS = 20000
 
 ---@class lye.Workspace
 ---@field lye lye.Server
@@ -76,29 +59,31 @@ local MAX_METHODS = 20000
 ---@field order string[] the cached files, least recently read first
 ---@field bytes integer the estimate of everything `cached` holds
 ---@field files_ lye.WorkspaceFile[]?
----@field methods_ table<string, table<string, lye.Type>>?
 ---@field trimmed integer how many times the budget has dropped an entry
 local Workspace = {}
 Workspace.__index = Workspace
 Workspace.MAX_BYTES = MAX_BYTES
 
+---@param lye lye.Server
+---@return lye.Workspace
 function Workspace.new(lye)
 	return setmetatable({
 		lye = lye, cached = {}, order = {}, bytes = 0, trimmed = 0,
-		files_ = nil, methods_ = nil,
+		files_ = nil,
 	}, Workspace)
 end
 
 --- What one file's record costs the session: its packed section and its structures.
 ---@param info lye.WorkspaceFile
 local function estimate(info)
-	return 256 + #info.bytes + #info.names + #info.methods * 256 + #info.requires * 64
+	return 256 + #info.bytes + #info.names + #info.requires * 64
 end
 
 --- Keep `info` as the current record of `uri`, dropping whatever it replaces.
 ---@param uri string
 ---@param key string
 ---@param info lye.WorkspaceFile
+---@return nil
 function Workspace:remember(uri, key, info)
 	local held = self.cached[uri]
 	if held then self.bytes -= held.bytes end
@@ -108,7 +93,6 @@ function Workspace:remember(uri, key, info)
 	self:touch(uri)
 	self:trim(uri)
 	self.files_ = nil
-	self.methods_ = nil
 end
 
 --- The record for a file, rebuilt when its text or its metadata moved. A request about a document
@@ -140,7 +124,7 @@ function Workspace:file(uri)
 	local info = {
 		uri = uri, path = path, key = key,
 		bytes = result.bytes, names = result.names, nameCount = math.floor(#result.names / 8),
-		methods = result.methods, requires = result.requires,
+		requires = result.requires,
 	}
 	self:remember(uri, key, info)
 	return info
@@ -159,26 +143,21 @@ local SCAN_VERSION = "scan1"
 ---@param self lye.Workspace
 ---@param source string
 ---@param isBuffered boolean? the text is an editor's, not the file's
----@return { bytes: string, names: string, methods: lye.WorkspaceMethod[], requires: lye.WorkspaceRequire[] }
+---@return { bytes: string, names: string, requires: lye.WorkspaceRequire[] }
 function Workspace:scanOf(source, isBuffered)
 	local key = cache.key("scan", SCAN_VERSION, rapidhash.hex(source))
 	---@type unknown
 	local held = cache.load(key)
 	if type(held) == "table" then
-		local bytes, names = held.bytes, held.names
-		local methods, requires = held.methods, held.requires
-		if type(bytes) == "string" and type(names) == "string"
-			and type(methods) == "table" and type(requires) == "table" then
-			return {
-				bytes = bytes, names = names, methods = methods, requires = requires,
-			}
+		local bytes, names, requires = held.bytes, held.names, held.requires
+		if type(bytes) == "string" and type(names) == "string" and type(requires) == "table" then
+			return { bytes = bytes, names = names, requires = requires }
 		end
 	end
 	local result = scan.read(source, lexer.tokenize(source))
 	if not isBuffered then
 		cache.save(key, {
-			bytes = result.bytes, names = result.names,
-			methods = result.methods, requires = result.requires,
+			bytes = result.bytes, names = result.names, requires = result.requires,
 		})
 	end
 	return result
@@ -187,6 +166,7 @@ end
 --- Say this file was just read. One move per lookup is all the order needs.
 ---@param uri string
 ---@param self lye.Workspace
+---@return nil
 function Workspace:touch(uri)
 	local order = self.order
 	for index = #order, 1, -1 do
@@ -225,13 +205,17 @@ function Workspace:trim(keep)
 		-- survived may be kept for the next request.
 		self.trimmed += 1
 		self.files_ = nil
-		self.methods_ = nil
 	end
 	return dropped
 end
 
---- Every file the workspace search reaches: the declaration index's manifest, plus any open
---- document outside it. A file that cannot be read is left out rather than made an error.
+---@param name string
+local function workspaceIgnore(name)
+	return name:sub(1, 1) == "." or name == "target"
+end
+
+--- Every file the workspace search reaches, plus any open document outside it. A file that
+--- cannot be read is left out rather than made an error.
 ---@param self lye.Workspace
 ---@return lye.WorkspaceFile[]
 function Workspace:files()
@@ -254,10 +238,10 @@ function Workspace:files()
 	end
 	local roots = self.lye.server.rootPaths or { self.lye.server.rootPath }
 	for _, root in ipairs(roots) do
-		local index = self.lye.declarations:ensureWorkspace(root)
-		if index then
-			for path in pairs(index:files()) do
-				---@cast path string
+		if root and root ~= "" and fs.isdir(root) then
+			for path in fs.scan(root, "**/*.lua", {
+				absolute = true, followSymlinks = false, ignore = workspaceIgnore,
+			}) do
 				add(scan.uriOf(path))
 			end
 		end
@@ -315,39 +299,6 @@ function Workspace:text(info)
 	return nil
 end
 
---- Every method every file declares, by class name. A method declared twice keeps the first
---- spelling; the analysis that reads it has the real signature when the declaration is in the
---- document being analysed.
----@param self lye.Workspace
----@return table<string, table<string, lye.Type>>
-function Workspace:methods()
-	if self.methods_ then return self.methods_ end
-	---@type table<string, table<string, lye.Type>>
-	local out = {}
-	local added = 0
-	for _, info in ipairs(self:files()) do
-		for _, method in ipairs(info.methods) do
-			if added >= MAX_METHODS then break end
-			local owner = method.class or method.owner
-			---@type table<string, lye.Type>?
-			local fields = out[owner]
-			if not fields then
-				fields = {}
-				out[owner] = fields
-			end
-			if not fields[method.name] then
-				-- The body is not read here, so the callable accepts any arguments and says nothing
-				-- about what it returns. The analysis that declares the method replaces this with
-				-- the written signature; this entry exists so a reader in another file knows the
-				-- name is a field of the class rather than reporting it missing.
-				fields[method.name] = methodIndex.signatureOf(method, {})
-				added += 1
-			end
-		end
-	end
-	self.methods_ = out
-	return out
-end
 
 --- Every string a `require` is handed, by file.
 ---@param self lye.Workspace
@@ -363,6 +314,7 @@ end
 --- Forget one file, because its text is about to change or it closed.
 ---@param self lye.Workspace
 ---@param uri string
+---@return nil
 function Workspace:invalidate(uri)
 	local held = self.cached[uri]
 	if held then
@@ -373,18 +325,17 @@ function Workspace:invalidate(uri)
 		if self.order[index] == uri then table.remove(self.order, index) end
 	end
 	self.files_ = nil
-	self.methods_ = nil
 end
 
 --- Forget every file. The declaration index moved, or the workspace root did.
 ---@param self lye.Workspace
+---@return nil
 function Workspace:clear()
 	self.cached = {}
 	self.order = {}
 	self.bytes = 0
 	self.trimmed = 0
 	self.files_ = nil
-	self.methods_ = nil
 end
 
 Workspace.pathOf = scan.pathOf
