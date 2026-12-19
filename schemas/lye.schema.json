@@ -1,6 +1,6 @@
 {
 	"$schema": "http://json-schema.org/draft-07/schema#",
-	"$id": "https://raw.githubusercontent.com/lde-org/lye/master/schemas/lye.schema.json",
+	"$id": "https://raw.githubusercontent.com/lye-org/lye/master/schemas/lye.schema.json",
 	"title": "lye configuration",
 	"description": "The lye.json a workspace or package reads: plugins, module search paths, and diagnostic policy.",
 	"type": "object",
@@ -41,7 +41,15 @@
 				"os": {
 					"type": "string",
 					"description": "The platform name `jit.os` and `ffi.os` compare against.",
-					"enum": ["Windows", "Linux", "OSX", "BSD", "Android", "POSIX", "Other"]
+					"enum": [
+						"Windows",
+						"Linux",
+						"OSX",
+						"BSD",
+						"Android",
+						"POSIX",
+						"Other"
+					]
 				},
 				"arch": {
 					"type": "string",
@@ -86,7 +94,14 @@
 						"oneOf": [
 							{
 								"type": "string",
-								"enum": ["error", "warning", "hint", "information", "off", "none"]
+								"enum": [
+									"error",
+									"warning",
+									"hint",
+									"information",
+									"off",
+									"none"
+								]
 							},
 							{
 								"type": "integer",

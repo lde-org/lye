@@ -1,6 +1,6 @@
 # lye for VS Code
 
-A thin wrapper: it starts the [`lye`](https://github.com/lde-org/lye) language server and lets it
+A thin wrapper: it starts the [`lye`](https://github.com/lye-org/lye) language server and lets it
 answer. Diagnostics, hover, go-to-definition, document symbols, semantic tokens and completion all
 come from the server, so this extension carries no language logic of its own.
 
@@ -15,10 +15,10 @@ The extension reports the path it tried when the server does not start.
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `lye.serverPath` | empty | Path to a `lye` executable to use instead of the bundled one. |
-| `lye.trace.server` | `off` | Trace messages between VS Code and the server, in the lye output channel. |
+| Setting            | Default | Meaning                                                                   |
+| ------------------ | ------- | ------------------------------------------------------------------------- |
+| `lye.serverPath`   | empty   | Path to a `lye` executable to use instead of the bundled one.             |
+| `lye.trace.server` | `off`   | Trace messages between VS Code and the server, in the lye output channel. |
 
 Changing `lye.serverPath` restarts the server.
 
@@ -72,7 +72,7 @@ npm run compare -- --lye ../../packages/lye/lye --luals ~/Tools/lua-language-ser
 ```
 
 Every row prints a summary of the answer, so a row of dashes means the server did not answer rather
-than that it answered quickly. One trap is recorded in the script: a language server sends *requests*
+than that it answered quickly. One trap is recorded in the script: a language server sends _requests_
 of its own (registering capabilities, asking for configuration) and a client that stays silent makes
 it wait — LuaLS will not analyse anything until its `client/registerCapability` is answered.
 
@@ -95,14 +95,14 @@ the file to open.
 
 ## Layout
 
-| Path | Holds |
-|---|---|
-| `src/extension.ts` | the whole wrapper: server command, document selector, error message |
-| `language-configuration.json` | comments, brackets and indentation for Lua |
-| `package.json` | the language and settings this extension contributes |
-| `tests/smoke.mjs` | the protocol a client speaks, against the real binary |
-| `tests/benchmark.mjs` | round-trip times for the requests an editor makes |
-| `tests/benchmark.js` | the same, measured inside a headless VS Code |
+| Path                          | Holds                                                               |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `src/extension.ts`            | the whole wrapper: server command, document selector, error message |
+| `language-configuration.json` | comments, brackets and indentation for Lua                          |
+| `package.json`                | the language and settings this extension contributes                |
+| `tests/smoke.mjs`             | the protocol a client speaks, against the real binary               |
+| `tests/benchmark.mjs`         | round-trip times for the requests an editor makes                   |
+| `tests/benchmark.js`          | the same, measured inside a headless VS Code                        |
 
 ## With another Lua extension installed
 
@@ -111,11 +111,10 @@ language servers attached to the same document both publish diagnostics, hover, 
 semantic tokens, and the editor merges what they say — which makes it hard to tell which server
 answered. Disable the others for the workspace if you want to see lye alone:
 
-| Extension | What it does on a Lua document |
-|---|---|
-| `sumneko.lua` (LuaLS) | its own diagnostics, completion, hover, semantic tokens |
-| `pdesaulniers.vscode-teal` | activates on `onLanguage:lua` and runs a Teal server |
+| Extension                  | What it does on a Lua document                          |
+| -------------------------- | ------------------------------------------------------- |
+| `sumneko.lua` (LuaLS)      | its own diagnostics, completion, hover, semantic tokens |
+| `pdesaulniers.vscode-teal` | activates on `onLanguage:lua` and runs a Teal server    |
 
-Command Palette → *Extensions: Disable (Workspace)*, or a workspace profile with only `lye`
+Command Palette → _Extensions: Disable (Workspace)_, or a workspace profile with only `lye`
 enabled.
-

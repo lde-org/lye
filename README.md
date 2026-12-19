@@ -75,8 +75,8 @@ Use **Switch to Pre-Release Version** on the extension page: a preview is publis
 ### The `lye` binary
 
 Download the binary for your platform from the
-[latest release](https://github.com/lde-org/lye/releases/latest), or from
-[nightly](https://github.com/lde-org/lye/releases/tag/nightly) for the newest build:
+[latest release](https://github.com/lye-org/lye/releases/latest), or from
+[nightly](https://github.com/lye-org/lye/releases/tag/nightly) for the newest build:
 
 | Platform            | File                      |
 | ------------------- | ------------------------- |
@@ -240,7 +240,7 @@ Anything else goes in `lye.json` at the project root. It has a
 
 ```json
 {
-	"$schema": "https://raw.githubusercontent.com/lde-org/lye/master/schemas/lye.schema.json",
+	"$schema": "https://raw.githubusercontent.com/lye-org/lye/master/schemas/lye.schema.json",
 	"requirePaths": ["lib/?.lua", "vendor/?/init.lua"],
 	"strict": true,
 	"exclude": ["vendor/**"],

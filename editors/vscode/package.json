@@ -1,7 +1,7 @@
 {
 	"name": "lye",
-	"displayName": "lye — LuaJIT language server",
-	"description": "Types, narrowing, diagnostics and completion for LuaJIT, from the lye language server.",
+	"displayName": "lye - LuaJIT Language Server",
+	"description": "Types, narrowing, diagnostics and completion for LuaJIT, from the lye language server with first class lde support.",
 	"version": "0.2.1",
 	"publisher": "lde-org",
 	"icon": "icon.png",
@@ -11,7 +11,7 @@
 	},
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/lde-org/lye.git",
+		"url": "https://github.com/lye-org/lye.git",
 		"directory": "editors/vscode"
 	},
 	"engines": {

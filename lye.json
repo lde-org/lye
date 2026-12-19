@@ -1,5 +1,5 @@
 {
-	"$schema": "https://raw.githubusercontent.com/lde-org/lye/master/schemas/lye.schema.json",
+	"$schema": "https://raw.githubusercontent.com/lye-org/lye/master/schemas/lye.schema.json",
 	"requirePaths": [
 		"packages/lye/target/?.lua",
 		"packages/lye/target/?/init.lua",

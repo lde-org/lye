@@ -142,7 +142,7 @@ end
 --- the shape of it.
 local STARTER = [[
 {
-	"$schema": "https://raw.githubusercontent.com/lde-org/lye/master/schemas/lye.schema.json",
+	"$schema": "https://raw.githubusercontent.com/lye-org/lye/master/schemas/lye.schema.json",
 	"plugins": [],
 	"requirePaths": []
 }

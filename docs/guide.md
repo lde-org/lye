@@ -50,12 +50,12 @@ Everything lye does, in detail. The [README](../README.md) is the short version.
   the substituted class; `Self` outside a class method is an annotation error
 - `const` class fields: `---@field const id number` may be initialized by the class constructor
   (its table literal, or a `new`/`init`/`setmetatable(_, C)` function) and is readonly everywhere
-  else, including through an interface; a later assignment reports ``const-field``
+  else, including through an interface; a later assignment reports `const-field`
 - LuaLS `---@` annotations: classes, interfaces, aliases, `---@opaque` nominal types,
   literal/union/`never`/`const` types, casts and `as`
- - synchronous callback parameters: `---@param noescape callback fun(): T` says the callee invokes
-   the callback before returning, so its captures read the flow at the call; the same modifier works
-   inside a function type (`fun(noescape body: fun(): T)`)
+- synchronous callback parameters: `---@param noescape callback fun(): T` says the callee invokes
+  the callback before returning, so its captures read the flow at the call; the same modifier works
+  inside a function type (`fun(noescape body: fun(): T)`)
 - declaration-driven callback guards: `---@guard condition false` on a function returning a
   registrar says the callback it registers runs only when that parameter has the given truth
   value, so module requires inside a `skipIf`-style callback are checked under the guard without
@@ -105,45 +105,45 @@ local child = setmetatable({ id = 1 }, Child) -- the literal is the constructor
 child.id = 2                                -- error: cannot assign to const field `id`
 local opened = child:open()                 -- Child, because Self is the receiver's actual class
 ```
- 
+
 ### Utility and opaque types
- 
+
 `Partial<T>` makes every field optional, `Required<T>` removes optionality (and `nil` from the
 field type), and `Pick<T, K>` / `Omit<T, K>` select or drop the named literal fields. They work on
 classes, interfaces and table shapes, including inherited fields and instantiated generic classes.
 `Partial<T>` is a distinct shape: it is **not** assignable to `T`, because a required field may be
 absent or `nil`.
- 
+
 ```lua
 ---@class Window
 ---@field width number
 ---@field title string
- 
+
 ---@type Partial<Window>
 local patch = { width = 640 }  -- hover: { title: string?, width: number? }
- 
+
 ---@type Window
 local full = patch             -- error: missing fields `title` and `width`
- 
+
 ---@param value Required<Partial<Window>>
 local function restore(value) return value.width + #value.title end
 restore({ width = 640, title = "lye" })
 ```
- 
+
 `---@opaque Name Base` declares a nominal type whose values are stored as `Base`. An integer (or
 any other `Base` value) does not enter the opaque type without an explicit cast, two opaques over
 the same base are not interchangeable, and an opaque value is usable wherever its base is read:
 assigning it to the base type, passing it to a base parameter, arithmetic and comparisons all see
 `Base`.
- 
+
 ```lua
 ---@opaque NodeId integer
- 
+
 ---@param id NodeId
 local function parentOf(id)
   return id - 1                -- arithmetic sees integer; result is a base value
 end
- 
+
 ---@type integer
 local raw = 1
 ---@type NodeId
@@ -389,19 +389,19 @@ and validation:
 
 ```json
 {
-	"$schema": "https://raw.githubusercontent.com/lde-org/lye/master/schemas/lye.schema.json",
+	"$schema": "https://raw.githubusercontent.com/lye-org/lye/master/schemas/lye.schema.json",
 	"plugins": ["./tools/moonscript.lua", "lye-plugin-moonscript", "!patterns"]
 }
 ```
 
 A plugin answers one or more hooks:
 
-| Hook | Adds |
-|---|---|
-| `lower` | edits that turn another language into Lua, with positions mapped back to the original |
-| `tokens` | semantic tokens; a plugin's span wins over the built-in walk |
-| `types` | classes, aliases and providers for calls, fields, parameters and callback returns |
-| `complete` | module names inside `require("...")` |
+| Hook       | Adds                                                                                  |
+| ---------- | ------------------------------------------------------------------------------------- |
+| `lower`    | edits that turn another language into Lua, with positions mapped back to the original |
+| `tokens`   | semantic tokens; a plugin's span wins over the built-in walk                          |
+| `types`    | classes, aliases and providers for calls, fields, parameters and callback returns     |
+| `complete` | module names inside `require("...")`                                                  |
 
 A type a plugin contributes through `types` is indexed with the workspace's own annotations, so a
 class or alias one file's plugin declares is a type another file can name — the same rule a
