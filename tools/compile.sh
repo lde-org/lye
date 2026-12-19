@@ -109,13 +109,6 @@ fi
 	exit 1
 }
 
-# The copy is in TMPDIR, so relative path dependencies are rewritten against their original
-# directories before lde reads them.
-(
-	cd "$root/packages/lye-lsp"
-	lde run ../../tools/rewrite-paths.lua "$tmp" "$root"
-)
-
 # `--ensure-mingw` is a command of its own: lde installs the toolchain and
 # returns, ignoring the rest of the line, so it cannot prefix `compile`.
 if [ "$ensure_mingw" = 1 ]; then
