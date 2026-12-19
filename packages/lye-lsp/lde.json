@@ -51,7 +51,7 @@
 			"path": "../lye-plugin-require"
 		},
 		"threading": {
-			"path": "../../../threading"
+			"git": "https://github.com/lde-org/threading"
 		},
 		"lye-engine": {
 			"path": "../lye-engine"
@@ -59,7 +59,7 @@
 	},
 	"devDependencies": {
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"git": "https://github.com/lde-org/lde"
 		}
 	}
 }

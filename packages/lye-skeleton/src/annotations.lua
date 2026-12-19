@@ -168,11 +168,14 @@ local function splitTopLevel(text, separator)
 	return parts
 end
 
+--- A written generic name without its dots, and whether a trailing `...` declares a pack.
 ---@param name string
 ---@return string
+---@return boolean? pack
 local function genericName(name)
+	local pack = name:sub(-3) == "..." or nil
 	name = name:gsub("^%.%.%.", ""):gsub("%.%.%.$", "")
-	return name
+	return name, pack
 end
 
 ---@param text string
@@ -200,12 +203,13 @@ local function parseGenerics(text)
 			if head == nil then head = part else head = trimText(head) end
 			local name, constraint = head:match("^([%w_%.%-]+)%s*:%s*(.-)%s*$")
 			if not name then name = head end
-			name = trimText(genericName(name))
+			local bare, pack = genericName(name)
 			default = default and trimText(default) or nil
 			generics[#generics + 1] = {
-				name = name,
+				name = trimText(bare),
 				constraintText = constraint and constraint ~= "" and constraint or nil,
 				defaultText = default ~= nil and default ~= "" and default or nil,
+				pack = pack,
 			}
 		end
 	end
@@ -388,17 +392,19 @@ local function functionAnnotations(list, first, last, source)
 				if head == nil then head = part else head = trimText(head) end
 				local name, constraint = head:match("^([%w_%.%-]+)%s*:%s*(.-)%s*$")
 				if not name then name = head end
-				name = genericName(name)
+				local bare, pack = genericName(name)
 				generics[#generics + 1] = {
-					name = name,
+					name = bare,
+					pack = pack,
 					constraintText = constraint and constraint ~= "" and constraint or nil,
 					defaultText = default and trimText(default) ~= "" and trimText(default) or nil,
 				}
 			end
 			if written == "" then
 				if annotation.name then
+					local bare, pack = genericName(annotation.name)
 					generics[#generics + 1] = {
-						name = genericName(annotation.name), constraintText = constraintOf(annotation.type),
+						name = bare, pack = pack, constraintText = constraintOf(annotation.type),
 					}
 				end
 			elseif not written:find(",", 1, true) then

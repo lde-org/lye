@@ -138,6 +138,9 @@ ops.F_LOOPEXIT = 15
 ops.F_UPTRUTHY = 16
 ops.F_UPFALSY = 17
 ops.F_UPNONNIL = 18
+-- `getmetatable(v) == Class`: `slot` is the subject, `value` the class table's body slot, `aux`
+-- its upvalue ordinal when the class table is a capture.
+ops.F_METAIS = 19
 
 ops.FACT_NAMES = {
 	[ops.F_TRUTHY] = "truthy",
@@ -158,6 +161,7 @@ ops.FACT_NAMES = {
 	[ops.F_UPTRUTHY] = "uptruthy",
 	[ops.F_UPFALSY] = "upfalsy",
 	[ops.F_UPNONNIL] = "upnonnil",
+	[ops.F_METAIS] = "metaeq",
 }
 
 -- Operand-list entries. A plain entry is a slot. The two high bits say the entry expands a

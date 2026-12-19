@@ -566,8 +566,7 @@ local function nextCodeToken(tokens, at)
 end
 
 --- The literal spans of direct `ffi.cdef` calls and `pcall(ffi.cdef, literal)` wrappers.
---- Returns nil when a block is written through a table, loop variable or another expression
---- the skeleton resolver understands, so the caller can parse the file in full.
+--- Returns nil when the tokens alone cannot tell, so the caller parses the file in full.
 ---@param text string
 ---@return { start: integer, stop: integer }[]?
 local function fastCdefSpans(text)

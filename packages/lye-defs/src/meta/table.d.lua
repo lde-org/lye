@@ -12,7 +12,7 @@ function table.concat(list: (string|number)[], sep?: string, i?: integer, j?: in
 
 ---Inserts element `value` at position `pos` in `list`.
 ---@overload fun<T>(list: T[], value: T)
-function table.insert<T>(list: T[], pos: integer|T, value?: T) end
+function table.insert<T>(list: T[], pos: integer, value: T) end
 
 
 ---Moves elements from table `a1` to table `a2`.

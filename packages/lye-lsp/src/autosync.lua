@@ -116,29 +116,21 @@ local function findLde()
 	return nil
 end
 
---- The manifest and lockfile identity, without the installed receipt a sync itself rewrites.
+--- The manifest and lockfile identity, without the installed receipt a sync itself rewrites. It is
+--- their content, not their timestamps: `lde sync` rewrites the lockfile on every run, even when
+--- nothing in it changed, and a timestamp would make that rewrite a new question. A sync that
+--- failed would then be asked again on its own write, and again, without end.
 ---@param root string
 ---@return string
 local function manifestInputs(root)
-	local parts = {}
-	for _, name in ipairs({ "lde.json", "lde.lock" }) do
-		local stat = fs.stat(root .. "/" .. name)
-		parts[#parts + 1] = name .. ":" .. tostring(stat and stat.modifyTime or 0)
-			.. ":" .. tostring(stat and stat.size or 0)
-	end
-	return table.concat(parts, "\0")
+	return (fs.read(root .. "/lde.json") or "") .. "\0" .. (fs.read(root .. "/lde.lock") or "")
 end
 
 ---@param root string
 ---@return string
 local function manifestSignature(root)
-	local parts = {}
-	for _, name in ipairs({ "lde.json", "lde.lock", "target/.installed" }) do
-		local stat = fs.stat(root .. "/" .. name)
-		parts[#parts + 1] = name .. ":" .. tostring(stat and stat.modifyTime or 0)
-			.. ":" .. tostring(stat and stat.size or 0)
-	end
-	return table.concat(parts, "\0")
+	local stat = fs.stat(root .. "/target/.installed")
+	return manifestInputs(root) .. "\0" .. tostring(stat and stat.modifyTime or 0)
 end
 
 ---@param root string

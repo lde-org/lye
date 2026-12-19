@@ -162,7 +162,7 @@ end
 local function readGeneric(st, reader, ids, flags, typeKind)
 	local constraint = readIndex(reader, ids)
 	local name = readText(reader)
-	return st:genericParam(name, constraint ~= 0 and constraint or nil)
+	return st:genericParam(name, constraint ~= 0 and constraint or nil, bit.band(flags, FLAG.VARIADIC) ~= 0)
 end
 
 ---@param st lye.types.Store

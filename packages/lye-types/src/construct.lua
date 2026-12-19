@@ -604,13 +604,49 @@ local function resolveValue(st, id)
 	return id
 end
 
+--- A type variable. A pack variable (`---@generic A...`) carries the VARIADIC flag: it stands
+--- for a list of types where a vararg or a spread return names it.
 ---@param st lye.types.Store
 ---@param name string
 ---@param constraint integer?
+---@param pack boolean?
 ---@return integer
-local function genericParam(st, name, constraint)
+local function genericParam(st, name, constraint, pack)
 	local words = { constraint or 0, store.nameId(st, name) }
-	return intern(st, KIND.generic, 0, words, 2, st.isLocal)
+	return intern(st, KIND.generic, pack and FLAG.VARIADIC or 0, words, 2, st.isLocal)
+end
+
+---@param st lye.types.Store
+---@param id integer
+---@return boolean
+local function isPackVariable(st, id)
+	return store.kindOf(st, id) == KIND.generic and store.hasFlag(st, id, FLAG.VARIADIC)
+end
+
+---@param st lye.types.Store
+---@param id integer
+---@return boolean
+local function isPack(st, id)
+	return store.kindOf(st, id) == KIND.fn and store.hasFlag(st, id, FLAG.PACK)
+end
+
+--- A bound type pack: the types a pack variable stands for, in order, held as the values of an
+--- fn row flagged PACK. `open` repeats the last type without end. A pack that is exactly another
+--- pack variable's types is that variable, so a pack forwarded through a generic stays one row.
+---@param st lye.types.Store
+---@param members integer[]
+---@param count integer
+---@param open boolean
+---@return integer
+local function pack(st, members, count, open)
+	local first = members[1]
+	if open and count == 1 and first ~= nil and isPackVariable(st, first) then return first end
+	if #members ~= count then
+		local exact = {}
+		for index = 1, count do exact[index] = members[index] end
+		members = exact
+	end
+	return fn(st, EMPTY, members, { isSpread = open, extraFlags = FLAG.PACK })
 end
 
 ---@param st lye.types.Store
@@ -790,6 +826,9 @@ Methods.aliasNameAt = aliasNameAt
 Methods.aliasResolve = aliasResolve
 Methods.resolveValue = resolveValue
 Methods.genericParam = genericParam
+Methods.isPackVariable = isPackVariable
+Methods.isPack = isPack
+Methods.pack = pack
 Methods.infer = infer
 Methods.extern = extern
 Methods.template = template

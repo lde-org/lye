@@ -1,12 +1,13 @@
 {
 	"dependencies": {
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"commit": "61558c76e7c98b6f1b404d0dd0e0a5b43d750c4f",
+			"git": "https://github.com/lde-org/lde"
 		},
 		"lye-lexer": {
 			"path": "../lye-lexer"
 		}
 	},
-	"manifestHash": "2bbea5303bdb151d",
+	"manifestHash": "e654f1f13ffdd6f6",
 	"version": "1"
 }

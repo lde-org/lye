@@ -261,13 +261,13 @@ local function pushSignatureScope(ws, file, record, start, stop)
 		context.pushFrame(ws, file)
 		local ancestorGenericCount = columns.annotationGenericCount(ancestor)
 		for genericIndex = 1, ancestorGenericCount do
-			local name, constraintText = columns.annotationGeneric(ancestor, genericIndex)
+			local name, constraintText, _, pack = columns.annotationGeneric(ancestor, genericIndex)
 			local nameId = ws.store:nameId(name)
 			local constraint = 0
 			if constraintText then
 				constraint = context.parseQuiet(constraintText, ancestor.start, ancestor.stop) or 0
 			end
-			context.addGeneric(nameId, ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+			context.addGeneric(nameId, ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 		end
 	end
 	context.pushFrame(ws, file)
@@ -290,7 +290,7 @@ local function pushSignatureScope(ws, file, record, start, stop)
 				end
 				context.addGeneric(
 					ws.store:nameId(generic.name),
-					ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil)
+					ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil, generic.pack)
 				)
 			end
 		end
@@ -305,12 +305,12 @@ local function pushSignatureScope(ws, file, record, start, stop)
 	local genericIds = {}
 	local writtenGenericCount = columns.annotationGenericCount(record)
 	for index = 1, writtenGenericCount do
-		local name, constraintText = columns.annotationGeneric(record, index)
+		local name, constraintText, _, pack = columns.annotationGeneric(record, index)
 		local constraint = 0
 		if constraintText then
 			constraint = context.parseQuiet(constraintText, start, stop) or 0
 		end
-		local id = ws.store:genericParam(name, constraint ~= 0 and constraint or nil)
+		local id = ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack)
 		genericIds[#genericIds + 1] = id
 		context.addGeneric(ws.store:nameId(name), id)
 	end
@@ -516,7 +516,7 @@ local function addClassGenerics(ws, classRecord, classType)
 			end
 			context.addGeneric(
 				store:nameId(generic.name),
-				store:genericParam(generic.name, constraint ~= 0 and constraint or nil)
+				store:genericParam(generic.name, constraint ~= 0 and constraint or nil, generic.pack)
 			)
 		end
 	end
@@ -582,7 +582,7 @@ local function withClassGenericScope(ws, sourceFile, classRecord, body)
 		end
 		context.addGeneric(
 			store:nameId(generic.name),
-			store:genericParam(generic.name, constraint ~= 0 and constraint or nil)
+			store:genericParam(generic.name, constraint ~= 0 and constraint or nil, generic.pack)
 		)
 	end
 	local result = body()
@@ -1059,7 +1059,9 @@ local function compute(ws, file, subKey)
 		nodiscard = columns.annotationNodiscard(record),
 		async = columns.annotationAsync(record)
 	}, #(params))
-	if #overloadInfos > 0 then
+	-- A definition file declares every signature and implements none, so its `@overload`s are
+	-- alternatives beside the written one, not forms an implementation must accept.
+	if #overloadInfos > 0 and skeleton.definition ~= true then
 		local store = ws.store
 		-- For validation, an implementation generic stands for its constraint (or `unknown`):
 		-- no concrete overload argument has to equal the variable itself, only fit what it
@@ -1332,7 +1334,7 @@ function buildClassDefinition(ws, file, classIndex)
 		local generic = classGenerics[index]
 		local constraint = 0
 		if generic.constraintText then constraint = context.parseQuiet(generic.constraintText, class.start, class.stop) or 0 end
-		local id = ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil)
+		local id = ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil, generic.pack)
 		genericNames[#genericNames + 1] = generic.name
 		context.addGeneric(ws.store:nameId(generic.name), id)
 	end
@@ -1868,7 +1870,7 @@ local function computeAlias(ws, file, aliasIndex)
 		if generic.constraintText then constraint = context.parseQuiet(generic.constraintText, alias.start, alias.stop) or 0 end
 		context.addGeneric(
 			ws.store:nameId(generic.name),
-			ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil)
+			ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil, generic.pack)
 		)
 	end
 	local body = context.parseQuiet(alias.typeText, alias.start, alias.stop) or 0

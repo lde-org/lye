@@ -893,12 +893,12 @@ local function parameterAt(ws, file, fn, index)
 		context.pushFrame(ws, file)
 		local writtenGenericCount = columns.annotationGenericCount(record)
 		for genericIndex = 1, writtenGenericCount do
-			local genericName, constraintText = columns.annotationGeneric(record, genericIndex)
+			local genericName, constraintText, _, pack = columns.annotationGeneric(record, genericIndex)
 			local constraint = 0
 			if constraintText then constraint = context.parseQuiet(constraintText, record.start, record.stop) or 0 end
 			context.addGeneric(
 				ws.store:nameId(genericName),
-				ws.store:genericParam(genericName, constraint ~= 0 and constraint or nil)
+				ws.store:genericParam(genericName, constraint ~= 0 and constraint or nil, pack)
 			)
 		end
 		id = context.parseQuiet(typeText, record.start, record.stop) or ws.held[ws.errorUnknown]
@@ -933,12 +933,12 @@ local function varargAt(ws, file, fn)
 		context.pushFrame(ws, file)
 		local writtenGenericCount = columns.annotationGenericCount(record)
 		for genericIndex = 1, writtenGenericCount do
-			local genericName, constraintText = columns.annotationGeneric(record, genericIndex)
+			local genericName, constraintText, _, pack = columns.annotationGeneric(record, genericIndex)
 			local constraint = 0
 			if constraintText then constraint = context.parseQuiet(constraintText, record.start, record.stop) or 0 end
 			context.addGeneric(
 				ws.store:nameId(genericName),
-				ws.store:genericParam(genericName, constraint ~= 0 and constraint or nil)
+				ws.store:genericParam(genericName, constraint ~= 0 and constraint or nil, pack)
 			)
 		end
 		local id = context.parseQuiet(varargTypeText, record.start, record.stop) or ws.store:anyType()
@@ -983,16 +983,16 @@ local function parseBodyText(ws, file, fn, text, start, stop)
 			local class = classIndex and skeleton.classes[classIndex] --[[@as lye.skeleton.Class?]]
 			for index = 1, class and #class.generics or 0 do
 				local generic = (class --[[@as lye.skeleton.Class]]).generics[index] --[[@as lye.skeleton.Generic]]
-				context.addGeneric(ws.store:nameId(generic.name), ws.store:genericParam(generic.name, nil))
+				context.addGeneric(ws.store:nameId(generic.name), ws.store:genericParam(generic.name, nil, generic.pack))
 			end
 		end
 		for index = 1, columns.annotationGenericCount(owner) do
-			local name, constraintText = columns.annotationGeneric(owner, index)
+			local name, constraintText, _, pack = columns.annotationGeneric(owner, index)
 			local constraint = 0
 			if constraintText then
 				constraint = context.parseQuiet(constraintText, owner.start, owner.stop) or 0
 			end
-			context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+			context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 		end
 	end
 	context.pushFrame(ws, file)
@@ -1003,15 +1003,15 @@ local function parseBodyText(ws, file, fn, text, start, stop)
 	local class = classIndex and skeleton.classes[classIndex] --[[@as lye.skeleton.Class?]]
 	for index = 1, class and #class.generics or 0 do
 		local generic = class.generics[index] --[[@as lye.skeleton.Generic]]
-		context.addGeneric(ws.store:nameId(generic.name), ws.store:genericParam(generic.name, nil))
+		context.addGeneric(ws.store:nameId(generic.name), ws.store:genericParam(generic.name, nil, generic.pack))
 	end
 	for index = 1, columns.annotationGenericCount(record) do
-		local name, constraintText = columns.annotationGeneric(record, index)
+		local name, constraintText, _, pack = columns.annotationGeneric(record, index)
 		local constraint = 0
 		if constraintText then
 			constraint = context.parseQuiet(constraintText, record.start, record.stop) or 0
 		end
-		context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+		context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 	end
 	local id = context.parseQuiet(text, start, stop)
 	for _ = 1, frames do context.popFrame() end

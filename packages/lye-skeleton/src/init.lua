@@ -33,7 +33,7 @@ local offset = require("lye-skeleton.offset")
 local annotationText = require("lye-skeleton.annotations")
 local enums = require("lye-skeleton.enums")
 
-local KIND, FLAG, QUALIFIER = ast.KIND, ast.FLAG, ast.QUALIFIER
+local KIND, FLAG, QUALIFIER, DECL_FLAG = ast.KIND, ast.FLAG, ast.QUALIFIER, ast.DECL_FLAG
 local COLUMN, STRIDE = ast.COLUMN, ast.STRIDE
 local C_KIND, C_FLAGS, C_START, C_STOP = COLUMN.kind, COLUMN.flags, COLUMN.start, COLUMN.stop
 local C_A, C_B, C_C, C_D, C_E, C_H, C_CHILD =
@@ -51,6 +51,7 @@ skeleton.REF = REF
 ---@field name string
 ---@field constraintText string?
 ---@field defaultText string? the type an omitted argument takes
+---@field pack boolean? a pack variable (`A...`): it stands for a list of types
 
 ---@class lye.skeleton.Param
 ---@field name string
@@ -608,9 +609,7 @@ local function isMetatypeCall(id)
 end
 
 --- `pcall(ffi.cdef, [[...]])` declares through a wrapper call rather than as the callee. The
---- declarations still belong to the file, which is how a Windows probe writes them. The
---- argument is any expression: a literal block, a name bound to a table of blocks, or the loop
---- variable of one (`for _, d in ipairs(defs) do pcall(ffi.cdef, d) end`).
+--- declarations still belong to the file, which is how a Windows probe writes them.
 ---@param id integer
 ---@return integer the declaration argument node, or 0
 local function pcallCdefArgument(id)
@@ -622,127 +621,31 @@ local function pcallCdefArgument(id)
 	return state.ids[state.sliceHeads[args] + 1]
 end
 
---- The table literal node a name holds before `before`, or 0. The latest declaration wins, so a
---- name redeclared in a narrower scope resolves to that scope's table.
----@param name string?
----@param before integer
----@return integer
-local function tableLiteralNamed(name, before)
-	if name == nil or name == "" then return 0 end
-	local found, foundAt = 0, -1
-	local tree, declarations = state.tree, state.declarations
-	for declaration = 1, tree:declarationCount() do
-		local row = declarations[declaration]
-		if row ~= nil and row.value ~= 0 and row.start < before
-			and state.treeStrings[row.name] == name
-			and tree:columnAt(row.value, C_KIND) == KIND.table
-			and row.start > foundAt then
-			found, foundAt = row.value, row.start
-		end
-	end
-	return found
-end
-
---- The text an expression node is written with, whitespace removed.
----@param node integer
----@return string
-local function writtenName(node)
-	local tree = state.tree
-	if node == 0 then return "" end
-	return state.text:sub(tree:start(node), tree:stop(node)):gsub("%s+", "")
-end
-
---- The table literal a cdef argument names: directly, through `table.concat(<table>)`, or
---- through the control variable of a generic `for` over `ipairs(<table>)`/`pairs(<table>)`
---- that encloses the call.
+--- The string literal a cdef argument evaluates to, or 0. A name counts when its type is the
+--- literal it was given: the local it binds to was initialized with a string literal and nothing
+--- writes it again (a `const` never is). A name written again has the type `string`, which says
+--- nothing about the C it declares.
 ---@param argument integer
----@param callNode integer
 ---@return integer
-local function cdefTableLiteral(argument, callNode)
-	if argument == 0 then return 0 end
+local function cdefLiteral(argument)
 	local tree = state.tree
 	local kind = tree:columnAt(argument, C_KIND)
-	local callStart = tree:start(callNode)
-	if kind == KIND.table then return argument end
-	if kind == KIND.call then
-		-- `ffi.cdef(table.concat({ ... }))` (or a named table of blocks).
-		if writtenName(tree:columnAt(argument, C_A)) ~= "table.concat" then return 0 end
-		local args = tree:columnAt(argument, C_D)
-		if args == 0 or state.sliceLengths[args] < 1 then return 0 end
-		local first = state.ids[state.sliceHeads[args]]
-		if tree:columnAt(first, C_KIND) == KIND.table then return first end
-		return tableLiteralNamed(writtenName(first), callStart)
-	end
+	if kind == KIND.string then return argument end
 	if kind ~= KIND.prefix then return 0 end
-	local name = writtenName(argument)
-	local direct = tableLiteralNamed(name, callStart)
-	if direct ~= 0 then return direct end
-	-- The argument is a loop variable: find the innermost generic `for` around the call whose
-	-- control names include it, then the table its iterator call walks.
-	local callStop = tree:stop(callNode)
-	local best, bestSpan = 0, nil
-	local loops = tree:kindCount(KIND.forLoop)
-	for index = 1, loops do
-		local loop = tree:kindAt(KIND.forLoop, index)
-		if tree:start(loop) <= callStart and tree:stop(loop) >= callStop then
-			local span = tree:stop(loop) - tree:start(loop)
-			if bestSpan == nil or span < bestSpan then
-				local isControl = false
-				local controlCount = tree:controlNameCount(loop)
-				for control = 1, controlCount do
-					if tree:controlName(loop, control) == name then isControl = true; break end
-				end
-				if isControl then
-					local iterators = tree:columnAt(loop, C_D)
-					local tableNode = 0
-					if iterators ~= 0 and state.sliceLengths[iterators] > 0 then
-						local first = state.ids[state.sliceHeads[iterators]]
-						if tree:columnAt(first, C_KIND) == KIND.call then
-							local callee = writtenName(tree:columnAt(first, C_A))
-							if callee == "ipairs" or callee == "pairs" then
-								local args = tree:columnAt(first, C_D)
-								if args ~= 0 and state.sliceLengths[args] > 0 then
-									local target = state.ids[state.sliceHeads[args]]
-									if tree:columnAt(target, C_KIND) == KIND.table then
-										tableNode = target
-									else
-										tableNode = tableLiteralNamed(writtenName(target), callStart)
-									end
-								end
-							end
-						else
-							tableNode = tableLiteralNamed(writtenName(first), callStart)
-						end
-					end
-					if tableNode ~= 0 then best, bestSpan = tableNode, span end
-				end
+	local declaration = tree:bindingOf(argument)
+	if declaration == 0 then return 0 end
+	local row = state.declarations[declaration]
+	local value = row.value
+	if value == 0 or tree:columnAt(value, C_KIND) ~= KIND.string then return 0 end
+	if bit.band(row.flags, DECL_FLAG.CONST) == 0 then
+		for at = 1, tree:kindCount(KIND.assignment) do
+			local assignment = tree:kindAt(KIND.assignment, at)
+			for index = 1, tree:targetCount(assignment) do
+				if tree:bindingOf(tree:targetAt(assignment, index)) == declaration then return 0 end
 			end
 		end
 	end
-	return best
-end
-
---- Record every string a table literal holds as a cdef block. A declaration kept in a table of
---- strings (`{ "int close(int fd);", ... }`) is a header the file writes, so it belongs to the
---- file's C namespace whether one block or a loop declares it.
----@param node integer
----@return nil
-local function addCdefTable(node)
-	if node == 0 or state.tree:columnAt(node, C_KIND) ~= KIND.table then return end
-	local tree = state.tree
-	local slice = tree:columnAt(node, C_A)
-	if slice == 0 then return end
-	local head = state.sliceHeads[slice]
-	for index = 1, state.sliceLengths[slice] do
-		local field = state.fields[state.ids[head + index - 1]]
-		local value = field and field.value or 0
-		if value ~= 0 and tree:columnAt(value, C_KIND) == KIND.string then
-			state.cdefs[#state.cdefs + 1] = {
-				start = tree:columnAt(value, C_START),
-				stop = tree:columnAt(value, C_STOP),
-			}
-		end
-	end
+	return value
 end
 
 ---@param id integer
@@ -1067,7 +970,10 @@ local function inlineGenerics(text)
 			local part = source:sub(from, at - 1):gsub("^%s+", ""):gsub("%s+$", "")
 			if part ~= "" then
 				local name, constraint = part:match("^([%w_%.%-]+)%s*:%s*(.*)$")
-				result[#result + 1] = { name = name or part, constraintText = constraint or nil }
+				name = name or part
+				local pack = name:sub(-3) == "..." or nil
+				if pack then name = name:sub(1, -4) end
+				result[#result + 1] = { name = name, constraintText = constraint or nil, pack = pack }
 			end
 			from = at + 1
 		end
@@ -3372,8 +3278,8 @@ local function buildRequires()
 				}
 			end
 		elseif isCdefCall(id) or pcallCdefArgument(id) ~= 0 then
-			-- The declaration argument: a literal block, or an expression naming a table of
-			-- blocks. `pcall(ffi.cdef, ...)` writes the same declaration through a wrapper.
+			-- The block is the string literal `ffi.cdef` (or `pcall(ffi.cdef, ...)`) is handed,
+			-- written in place or through a name whose type is that literal.
 			local argument = 0
 			if isCdefCall(id) then
 				local args = tree:columnAt(id, C_D)
@@ -3383,32 +3289,17 @@ local function buildRequires()
 			else
 				argument = pcallCdefArgument(id)
 			end
+			if argument ~= 0 then argument = cdefLiteral(argument) end
 			if argument ~= 0 then
-				if state.tree:columnAt(argument, C_KIND) == KIND.string then
-					cdefs[#cdefs + 1] = {
-						start = state.tree:columnAt(argument, C_START),
-						stop = state.tree:columnAt(argument, C_STOP),
-					}
-				else
-					addCdefTable(cdefTableLiteral(argument, id))
-				end
+				cdefs[#cdefs + 1] = {
+					start = state.tree:columnAt(argument, C_START),
+					stop = state.tree:columnAt(argument, C_STOP),
+				}
 			end
 		end
 	end
 	table.sort(requires, compareStart)
 	table.sort(cdefs, compareStart)
-	-- A loop over a table of blocks records each string once per cdef call; a table walked from
-	-- two places would otherwise declare twice.
-	local kept = 0
-	for index = 1, #cdefs do
-		local record = cdefs[index]
-		local previous = kept > 0 and cdefs[kept] or nil
-		if previous == nil or previous.start ~= record.start or previous.stop ~= record.stop then
-			kept = kept + 1
-			cdefs[kept] = record
-		end
-	end
-	for index = #cdefs, kept + 1, -1 do cdefs[index] = nil end
 end
 
 -- ---------------------------------------------------------------------------
@@ -4328,13 +4219,15 @@ local function declarationFold(functions, locals, requires, globals, aliases, cl
 				declLo, declHi = mixText(declLo, declHi, generic.name)
 				declLo, declHi = mixText(declLo, declHi, generic.constraintText)
 				declLo, declHi = mixText(declLo, declHi, generic.defaultText)
+				declLo, declHi = mixText(declLo, declHi, generic.pack and "..." or "")
 			end
 		else
 			for genericIndex = 1, columns.annotationGenericCount(record) do
-				local name, constraint, default = columns.annotationGeneric(record, genericIndex)
+				local name, constraint, default, pack = columns.annotationGeneric(record, genericIndex)
 				declLo, declHi = mixText(declLo, declHi, name)
 				declLo, declHi = mixText(declLo, declHi, constraint)
 				declLo, declHi = mixText(declLo, declHi, default)
+				declLo, declHi = mixText(declLo, declHi, pack and "..." or "")
 			end
 		end
 	end
@@ -4381,6 +4274,7 @@ local function declarationFold(functions, locals, requires, globals, aliases, cl
 		for _, generic in ipairs(class.generics) do
 			declLo, declHi = mixText(declLo, declHi, generic.name)
 			declLo, declHi = mixText(declLo, declHi, generic.constraintText or "")
+			declLo, declHi = mixText(declLo, declHi, generic.pack and "..." or "")
 		end
 		for _, parent in ipairs(class.parents) do declLo, declHi = mixText(declLo, declHi, parent) end
 		if class.index then
@@ -4426,7 +4320,7 @@ local function hashModule()
 	for _, class in ipairs(state.classes) do
 		buffer:put(class.name, "\0", class.declaredBy or "", "\0")
 		for _, generic in ipairs(class.generics) do
-			buffer:put(generic.name, "\0", generic.constraintText or "", "\0")
+			buffer:put(generic.name, generic.pack and "...\0" or "\0", generic.constraintText or "", "\0")
 		end
 		for _, parent in ipairs(class.parents) do buffer:put(parent, "\0") end
 		if class.index then

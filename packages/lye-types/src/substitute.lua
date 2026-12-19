@@ -442,6 +442,20 @@ local function conditional(st, check, extends, thenType, elseType)
 	return intern(st, KIND.conditional, 0, conditionalWords, 4)
 end
 
+--- The pack a pack variable is bound to, or 0 when `id` is not a pack variable or its binding is
+--- a single type (a homogeneous `T...`, which repeats that type).
+---@param st lye.types.Store
+---@param id integer
+---@param bindings table<string, integer>
+---@return integer
+local function boundPack(st, id, bindings)
+	if kindOf(st, id) ~= KIND.generic or not store.hasFlag(st, id, FLAG.VARIADIC) then return 0 end
+	local name = store.textOf(st, id)
+	local bound = name ~= nil and bindings[name] or nil
+	if bound == nil or kindOf(st, bound) ~= KIND.fn or not store.hasFlag(st, bound, FLAG.PACK) then return 0 end
+	return bound
+end
+
 ---@param st lye.types.Store
 ---@param id integer
 ---@param bindings table<string, integer>
@@ -472,10 +486,38 @@ local function substituted(st, id, bindings, seen)
 	keys[count] = id
 	if typeKind == KIND.fn then
 		local params = {}
-		for index = 1, vecCount(st, 1, id) do params[index] = substituted(st, vecAt(st, 1, id, index), bindings, seen) end
+		local paramCount = vecCount(st, 1, id)
+		for index = 1, paramCount do params[index] = substituted(st, vecAt(st, 1, id, index), bindings, seen) end
+		local flags = store.flagsOf(st, id)
+		local isSpread = bit.band(flags, FLAG.SPREAD) ~= 0
+		local valueCount = vecCount(st, 2, id)
+		-- A spread return naming a bound pack variable (`fun(): R...`) is the pack's types.
+		local spreadPack = isSpread and valueCount > 0 and boundPack(st, vecAt(st, 2, id, valueCount), bindings) or 0
+		local fixedValues = spreadPack ~= 0 and valueCount - 1 or valueCount
 		local values = {}
-		for index = 1, vecCount(st, 2, id) do values[index] = substituted(st, vecAt(st, 2, id, index), bindings, seen) end
+		for index = 1, fixedValues do values[index] = substituted(st, vecAt(st, 2, id, index), bindings, seen) end
+		if spreadPack ~= 0 then
+			local packCount = vecCount(st, 2, spreadPack)
+			for index = 1, packCount do values[fixedValues + index] = vecAt(st, 2, spreadPack, index) end
+			isSpread = packCount > 0 and store.hasFlag(st, spreadPack, FLAG.SPREAD)
+		end
 		local variadic = store.variadicOf(st, id)
+		local isVariadic = bit.band(flags, FLAG.VARIADIC) ~= 0
+		-- A vararg naming a bound pack variable (`fun(...: A...)`) takes the pack's types as
+		-- parameters; an open pack's last type stays the vararg.
+		local variadicPack = variadic ~= 0 and boundPack(st, variadic, bindings) or 0
+		if variadicPack ~= 0 then
+			local packCount = vecCount(st, 2, variadicPack)
+			local open = packCount > 0 and store.hasFlag(st, variadicPack, FLAG.SPREAD)
+			for index = 1, open and packCount - 1 or packCount do
+				paramCount = paramCount + 1
+				params[paramCount] = vecAt(st, 2, variadicPack, index)
+			end
+			variadic = open and vecAt(st, 2, variadicPack, packCount) or 0
+			isVariadic = open
+		elseif variadic ~= 0 then
+			variadic = substituted(st, variadic, bindings, seen)
+		end
 		local generics = store.genericsOf(st, id)
 		local constraints = store.constraintsOf(st, id)
 		local overloads
@@ -485,7 +527,6 @@ local function substituted(st, id, bindings, seen)
 				overloads[index] = substituted(st, vecAt(st, 3, id, index), bindings, seen)
 			end
 		end
-		local flags = store.flagsOf(st, id)
 		local predicateList = store.predicatesOf(st, id)
 		if predicateList then
 			local mappedPredicates = {}
@@ -501,8 +542,10 @@ local function substituted(st, id, bindings, seen)
 			predicateList = mappedPredicates
 		end
 		local options = store.fnFlagOptions(flags)
+		options.isSpread = isSpread
+		options.isVariadic = isVariadic
 		options.predicates = predicateList
-		options.variadic = variadic ~= 0 and substituted(st, variadic, bindings, seen) or nil
+		options.variadic = variadic ~= 0 and variadic or nil
 		options.generics = generics
 		options.constraints = constraints
 		options.consts = store.constsOf(st, id)

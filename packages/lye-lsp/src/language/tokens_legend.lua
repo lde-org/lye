@@ -35,7 +35,7 @@ for index, name in ipairs(TOKEN_LEGEND.tokenModifiers) do TOKEN_MODIFIER[name] =
 
 local TYPE_KEYWORD = {
 	const = true, fun = true, fn = true, async = true,
-	infer = true, extends = true,
+	infer = true, extends = true, keyof = true,
 	["true"] = true, ["false"] = true, ["nil"] = true,
 }
 

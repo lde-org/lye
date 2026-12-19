@@ -121,11 +121,15 @@ local function parseFn(text, st, resolve)
 				name = part
 			end
 			name = name:gsub("^const%s+", "")
+			-- `fun<A...>` declares a pack variable.
+			local pack = name:sub(-3) == "..."
+			if pack then name = trim(name:sub(1, -4)) end
 			if name ~= "" then
 				entries[#entries + 1] = {
 					name = name,
 					constraintText = constraintText ~= "" and constraintText or nil,
 					const = marked,
+					pack = pack,
 				}
 			end
 		end
@@ -137,7 +141,7 @@ local function parseFn(text, st, resolve)
 				generics[entry.name] = true
 				if entry.const then consts[entry.name] = true end
 				order[#order + 1] = entry.name
-				ids[entry.name] = st:genericParam(entry.name, nil)
+				ids[entry.name] = st:genericParam(entry.name, nil, entry.pack)
 			end
 			---@param name string
 			---@param argTypes integer[]?
@@ -163,7 +167,7 @@ local function parseFn(text, st, resolve)
 						constraints[entry.name] = constraint
 						changed = true
 					end
-					local held = st:genericParam(entry.name, constraint ~= 0 and constraint or nil)
+					local held = st:genericParam(entry.name, constraint ~= 0 and constraint or nil, entry.pack)
 					if held ~= ids[entry.name] then
 						ids[entry.name] = held
 						changed = true

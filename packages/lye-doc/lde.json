@@ -13,7 +13,7 @@
 	},
 	"devDependencies": {
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"git": "https://github.com/lde-org/lde"
 		}
 	}
 }

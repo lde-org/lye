@@ -77,7 +77,13 @@ test.it("colours comma lists on type, field, generic and param annotations", fun
 		{
 			"---@param x table<string, integer>|nil",
 			{ x = "parameter", table = "type", string = "type", integer = "type", ["nil"] = "keyword" }
-		}
+		},
+		{ "---@field private ptr Item", { private = "keyword", ptr = "property", Item = "type" } },
+		{ "---@field protected const size integer", { protected = "keyword", const = "keyword", size = "property" } },
+		{ "---@field public name string", { public = "keyword", name = "property" } },
+		{ "---@param noescape visit fun(item: Item)", { noescape = "keyword", visit = "parameter", Item = "type" } },
+		{ "---@param noescape string", { noescape = "parameter", string = "type" } },
+		{ "---@generic K: keyof Types", { K = "type", keyof = "keyword", Types = "type" } },
 	}
 	for _, case in ipairs(cases) do
 		local source = case[1]

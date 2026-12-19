@@ -12,6 +12,7 @@ local store = require("lye-types.store")
 local access = require("lye-types.access")
 local substitute = require("lye-types.substitute")
 local compare = require("lye-types.compare")
+require("lye-types.construct")
 
 local KIND = kind.KIND
 local FLAG = kind.FLAG
@@ -28,6 +29,9 @@ local fieldTypeAt = store.fieldTypeAt
 local indexOf = store.indexOf
 local hasFlag = store.hasFlag
 local textOf = store.textOf
+
+local isPack = Methods.isPack
+local isPackVariable = Methods.isPackVariable
 
 local generic = {}
 local mix, hashStart = store.mix, store.hashStart
@@ -334,6 +338,9 @@ local function bind(st, pattern, actual, names, bindings, seen, exact, state)
 			if held == nil then
 				bindings[name] = actual
 			elseif not st:equal(held, actual) then
+				-- A pack's first claim stands: two lists of types do not merge position by
+				-- position, and the call checks every other claim against the one that stands.
+				if isPack(st, held) or isPack(st, actual) then return end
 				if exact or state.exact[name] then
 					bindings[name] = exactClaim(st, held, actual, state, name)
 				else
@@ -381,7 +388,43 @@ local function bind(st, pattern, actual, names, bindings, seen, exact, state)
 				bind(st, vecAt(st, 1, pattern, index), actualParam, names, bindings, seen, false, state)
 			end
 		end
-		local patternReturns = vecCount(st, 2, pattern) > 0 and vecAt(st, 2, pattern, 1) or st:voidType()
+		-- `fun(...: A...)` binds A to the parameters the argument declares past the fixed ones.
+		local patternVariadic = store.variadicOf(st, pattern)
+		if patternVariadic ~= 0 and isPackVariable(st, patternVariadic) then
+			local fixed = vecCount(st, 1, pattern)
+			local members, count = {}, 0
+			for index = fixed + 1, vecCount(st, 1, actual) do
+				local actualParam = vecAt(st, 1, actual, index)
+				count = count + 1
+				members[count] = actualParam ~= 0 and actualParam or st:unknownType()
+			end
+			local actualVariadic = hasFlag(st, actual, FLAG.VARIADIC)
+			if actualVariadic then
+				local repeated = store.variadicOf(st, actual)
+				count = count + 1
+				members[count] = repeated ~= 0 and repeated or st:anyType()
+			end
+			bind(st, patternVariadic, st:pack(members, count, actualVariadic), names, bindings, seen, false, state)
+		end
+		-- `fun(): R...` binds R to the values the argument returns from that position on.
+		local patternValues = vecCount(st, 2, pattern)
+		local spreadPack = patternValues > 0 and hasFlag(st, pattern, FLAG.SPREAD)
+			and isPackVariable(st, vecAt(st, 2, pattern, patternValues))
+		if spreadPack then
+			local actualValues = vecCount(st, 2, actual)
+			if actualValues == 1 and kindOf(st, vecAt(st, 2, actual, 1)) == KIND.void then actualValues = 0 end
+			for index = 1, math.min(patternValues - 1, actualValues) do
+				bind(st, vecAt(st, 2, pattern, index), vecAt(st, 2, actual, index), names, bindings, seen, false, state)
+			end
+			local members, count = {}, 0
+			for index = patternValues, actualValues do
+				count = count + 1
+				members[count] = vecAt(st, 2, actual, index)
+			end
+			local open = count > 0 and hasFlag(st, actual, FLAG.SPREAD)
+			return bind(st, vecAt(st, 2, pattern, patternValues), st:pack(members, count, open), names, bindings, seen, false, state)
+		end
+		local patternReturns = patternValues > 0 and vecAt(st, 2, pattern, 1) or st:voidType()
 		local actualReturns = vecCount(st, 2, actual) > 0 and vecAt(st, 2, actual, 1) or st:voidType()
 		return bind(st, patternReturns, actualReturns, names, bindings, seen, false, state)
 	end

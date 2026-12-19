@@ -2334,7 +2334,7 @@ local function computeField(ws, file, subKey)
 		local constraint = 0
 		if generic.constraintText then constraint = context.parseQuiet(generic.constraintText) or 0 end
 		context.addGeneric(ws.store:nameId(generic.name),
-			ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil))
+			ws.store:genericParam(generic.name, constraint ~= 0 and constraint or nil, generic.pack))
 	end
 	-- A function-typed field may spell its receiver as `Self`: the class's name is the
 	-- constraint, and the parsed callable carries Self as its own generic below.

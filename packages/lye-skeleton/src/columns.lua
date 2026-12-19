@@ -101,6 +101,7 @@ end
 ---@field annGenericName string[] annotation generic name per slot
 ---@field annGenericConstraint (string|false)[] annotation generic constraint per slot, false when none
 ---@field annGenericDefault (string|false)[] annotation generic default per slot, false when none
+---@field annGenericPack table<integer, true> annotation generic slots that declare a pack (`A...`)
 ---@field annOverloadStart ffi.array<ffi.uint32_t> # annotation-overload slice start per function
 ---@field annOverloadCount ffi.array<ffi.uint32_t> # annotation-overload slice length per function
 ---@field annOverload string[] annotation overload text per slot
@@ -942,6 +943,8 @@ function columns.packAnnotations(store, source, targets)
 	local annGenericConstraint = {}
 	---@type (string|false)[]
 	local annGenericDefault = {}
+	---@type table<integer, true>
+	local annGenericPack = {}
 	local annOverloadStart = allocate(count, "uint32_t")
 	local annOverloadCount = allocate(count, "uint32_t")
 	---@type string[]
@@ -1002,6 +1005,7 @@ function columns.packAnnotations(store, source, targets)
 			annGenericName[genericAt + item] = generic.name
 			annGenericConstraint[genericAt + item] = generic.constraintText or false
 			annGenericDefault[genericAt + item] = generic.defaultText or false
+			if generic.pack then annGenericPack[genericAt + item] = true end
 		end
 		genericAt = genericAt + genericCount
 		local overloads = annotations.overloads
@@ -1068,6 +1072,7 @@ function columns.packAnnotations(store, source, targets)
 		next(annGenericName) and annGenericName or EMPTY_COLUMN,
 		next(annGenericConstraint) and annGenericConstraint or EMPTY_COLUMN
 	store.annGenericDefault = next(annGenericDefault) and annGenericDefault or EMPTY_COLUMN
+	store.annGenericPack = annGenericPack
 	store.annOverloadStart, store.annOverloadCount = annOverloadStart, annOverloadCount
 	store.annOverload = next(annOverload) and annOverload or EMPTY_COLUMN
 	store.annOverloadSpanStart, store.annOverloadSpanStop =
@@ -1158,11 +1163,12 @@ end
 ---@return string name
 ---@return string? constraintText
 ---@return string? defaultText
+---@return boolean pack
 function columns.annotationGeneric(record, index)
 	local store = record.skeleton.columns
 	local at = store.annGenericStart[record.index - 1] + index
 	return store.annGenericName[at] --[[@as string ]], store.annGenericConstraint[at] or nil,
-		store.annGenericDefault[at] or nil
+		store.annGenericDefault[at] or nil, store.annGenericPack[at] == true
 end
 
 ---@param record lye.skeleton.Function

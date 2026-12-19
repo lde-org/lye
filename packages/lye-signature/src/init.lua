@@ -676,7 +676,7 @@ local ancestor = skeleton.functions[parents[index]] --[[@as lye.skeleton.Functio
 				for genericIndex = 1, class and #(class --[[@as lye.skeleton.Class]]).generics or 0 do
 					local generic = (class --[[@as lye.skeleton.Class]]).generics[genericIndex] --[[@as lye.skeleton.Generic]]
 					context.addGeneric(ws.store:nameId(generic.name),
-						ws.store:genericParam(generic.name, nil))
+						ws.store:genericParam(generic.name, nil, generic.pack))
 				end
 				if class then
 					local classType = fileRecord.classId and fileRecord.classId[classIndex] or 0
@@ -685,11 +685,11 @@ local ancestor = skeleton.functions[parents[index]] --[[@as lye.skeleton.Functio
 				end
 			end
 			for genericIndex = 1, columns.annotationGenericCount(ancestor) do
-				local name, constraintText = columns.annotationGeneric(ancestor --[[@as lye.skeleton.Function]], genericIndex)
+				local name, constraintText, _, pack = columns.annotationGeneric(ancestor --[[@as lye.skeleton.Function]], genericIndex)
 				local constraint = 0
 				if constraintText then constraint = context.parse(constraintText, ancestor.start, ancestor.stop) or 0 end
 				context.addGeneric(ws.store:nameId(name),
-					ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+					ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 			end
 		end
 		local held = skeleton.functions[fn] --[[@as lye.skeleton.Function]]
@@ -702,7 +702,7 @@ local ancestor = skeleton.functions[parents[index]] --[[@as lye.skeleton.Functio
 			for genericIndex = 1, class and #(class --[[@as lye.skeleton.Class]]).generics or 0 do
 				local generic = class.generics[genericIndex] --[[@as lye.skeleton.Generic]]
 				context.addGeneric(ws.store:nameId(generic.name),
-					ws.store:genericParam(generic.name, nil))
+					ws.store:genericParam(generic.name, nil, generic.pack))
 			end
 			if class then
 				local classType = fileRecord.classId and fileRecord.classId[classIndex] or 0
@@ -711,11 +711,11 @@ local ancestor = skeleton.functions[parents[index]] --[[@as lye.skeleton.Functio
 			end
 		end
 		for genericIndex = 1, columns.annotationGenericCount(held) do
-			local name, constraintText = columns.annotationGeneric(held, genericIndex)
+			local name, constraintText, _, pack = columns.annotationGeneric(held, genericIndex)
 			local constraint = 0
 			if constraintText then constraint = context.parse(constraintText, held.start, held.stop) or 0 end
 			context.addGeneric(ws.store:nameId(name),
-				ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+				ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 		end
 		local id = context.parse(text, start, stop)
 		for _ = 1, frames do context.popFrame() end
@@ -1038,7 +1038,7 @@ local function pushFunctionGenerics(ws, file, fn)
 			for genericIndex = 1, #class.generics do
 				local generic = class.generics[genericIndex]
 				context.addGeneric(ws.store:nameId(generic.name),
-					ws.store:genericParam(generic.name, nil))
+					ws.store:genericParam(generic.name, nil, generic.pack))
 			end
 			local classType = fileRecord.classId and classIndex and fileRecord.classId[classIndex] or 0
 			if classType == 0 then classType = selfTypes.receiverClass(ws, file, ancestor) end
@@ -1047,11 +1047,11 @@ local function pushFunctionGenerics(ws, file, fn)
 		end
 		local ancestorGenericCount = columns.annotationGenericCount(ancestor --[[@as lye.skeleton.Function]])
 		for genericIndex = 1, ancestorGenericCount do
-			local name, constraintText = columns.annotationGeneric(ancestor --[[@as lye.skeleton.Function]], genericIndex)
+			local name, constraintText, _, pack = columns.annotationGeneric(ancestor --[[@as lye.skeleton.Function]], genericIndex)
 			local constraint = 0
 			if constraintText then constraint = context.parse(constraintText, ancestor.start, ancestor.stop) or 0 end
 			context.addGeneric(ws.store:nameId(name),
-				ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+				ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 		end
 	end
 	context.pushFrame(ws, file)
@@ -1064,7 +1064,7 @@ local function pushFunctionGenerics(ws, file, fn)
 			for genericIndex = 1, class and #(class --[[@as lye.skeleton.Class]]).generics or 0 do
 				local generic = class.generics[genericIndex] --[[@as lye.skeleton.Generic]]
 				context.addGeneric(ws.store:nameId(generic.name),
-					ws.store:genericParam(generic.name, nil))
+					ws.store:genericParam(generic.name, nil, generic.pack))
 			end
 			if class then
 				local classType = fileRecord.classId and fileRecord.classId[classIndex] or 0
@@ -1074,11 +1074,11 @@ local function pushFunctionGenerics(ws, file, fn)
 		end
 		local writtenGenericCount = columns.annotationGenericCount(record)
 		for index = 1, writtenGenericCount do
-			local name, constraintText = columns.annotationGeneric(record, index)
+			local name, constraintText, _, pack = columns.annotationGeneric(record, index)
 			local constraint = 0
 			if constraintText then constraint = context.parse(constraintText, record.start, record.stop) or 0 end
 			context.addGeneric(ws.store:nameId(name),
-				ws.store:genericParam(name, constraint ~= 0 and constraint or nil))
+				ws.store:genericParam(name, constraint ~= 0 and constraint or nil, pack))
 		end
 	end
 	return #parents

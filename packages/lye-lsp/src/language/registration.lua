@@ -467,9 +467,9 @@ local function registerRouterNotifications(host, method)
 		end
 		if changedFeatures then features.clear() end
 		if changedManifest then
-			-- A manifest edited after a settled run is a new question; let the observer decide
-			-- whether its target is now stale. No document has to reopen.
-			autosync.reset()
+			-- A manifest whose content changed after a settled run is a new question; the observer
+			-- compares content, so the lockfile `lde sync` itself rewrites is not one. No document
+			-- has to reopen.
 			if manifestPath and manifestPath ~= "" then startAutoSync(server, manifestPath) end
 		end
 	end)

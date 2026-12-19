@@ -42,6 +42,7 @@ local doc = {}
 ---@field typeStart integer? byte offset of the type, for the same reason
 ---@field typeStop integer?
 ---@field typeSpans lye.doc.Span[]? every written type, when a comma list or generic list names more than one
+---@field modifierSpans lye.doc.Span[]? the modifier words before the name (`private`, `const`, `noescape`)
 
 ---@class lye.doc.File
 ---@field annotations lye.doc.Annotation[]
@@ -348,6 +349,9 @@ local function parse(comment, start, stop)
 	if isInterface then annotation.interface = true end
 	---@type lye.doc.ValuePart[]?
 	local valueParts = nil
+	-- The modifier words written before the name, in order, so an editor can mark them.
+	---@type string[]
+	local modifiers = {}
 
 	if tag == "param" then
 		-- `---@param noescape callback fun(): T` says the callee invokes the callback before it
@@ -356,6 +360,7 @@ local function parse(comment, start, stop)
 		local marked = rest:match("^noescape%s+(.+)$")
 		if marked and marked:match("^[%w_%.%-]+%??%s+") then
 			annotation.noescape = true
+			modifiers[#modifiers + 1] = "noescape"
 			rest = marked
 		end
 		-- `---@param x string` and `---@param x? string`, where `?` marks it optional. `%?`
@@ -383,9 +388,11 @@ local function parse(comment, start, stop)
 			if word == nil then break end
 			if word == "const" then
 				annotation.const = true
+				modifiers[#modifiers + 1] = word
 				rest = after
 			elseif word == "private" or word == "protected" or word == "public" then
 				annotation.visibility = word
+				modifiers[#modifiers + 1] = word
 				rest = after
 			else
 				break
@@ -504,6 +511,18 @@ local function parse(comment, start, stop)
 	while isSpace(byte(comment, header + 1)) do header += 1 end
 	local searchFrom = header + #writtenTag + 2
 	local restAt = rest ~= "" and comment:find(rest, searchFrom, true) or nil
+	if #modifiers > 0 then
+		---@type lye.doc.Span[]
+		local spans = {}
+		for index = 1, #modifiers do
+			local at, to = spanOf(comment, modifiers[index], searchFrom)
+			if at then
+				spans[#spans + 1] = { start = start + at - 1, stop = start + to - 1 }
+				searchFrom = to + 1
+			end
+		end
+		annotation.modifierSpans = spans
+	end
 	if annotation.name then
 		local at, to = spanOf(comment, annotation.name, searchFrom)
 		if at then

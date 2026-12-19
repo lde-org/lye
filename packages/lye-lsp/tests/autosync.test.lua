@@ -31,7 +31,10 @@ local function touch(path, stamp)
 	local result = jit.os == "Windows" and ffi.C.lye_test_utime64(path, times) or ffi.C.lye_test_utime(path, times)
 	assert(result == 0, "could not set the modification time of " .. path)
 end
-test.afterAll(function() fs.rmdir(ROOT) end)
+test.afterAll(function()
+	fs.rmdir(ROOT)
+	fs.rmdir(SCRATCH .. "/autosync-failing")
+end)
 test.it("checks declared dependencies against the installed receipt", function()
 	fs.rmdir(ROOT)
 	fs.mkdirAll(ROOT .. "/target")
@@ -58,4 +61,51 @@ test.it("checks declared dependencies against the installed receipt", function()
 	test.equal(autosync.needsSync(ROOT), false, "an unreadable manifest declares no dependencies")
 	os.remove(ROOT .. "/lde.json")
 	test.equal(autosync.needsSync(ROOT), false, "a missing manifest declares no dependencies")
+end)
+
+ffi.cdef([[ int setenv(const char *name, const char *value, int overwrite); ]])
+
+test.skipIf(jit.os == "Windows")("does not run a failed sync again when the lockfile is only rewritten", function()
+	-- `lde sync` rewrites the lockfile on every run. A failed sync that counted that rewrite as a
+	-- changed manifest started itself again, and its progress flickered without end.
+	local root = SCRATCH .. "/autosync-failing"
+	fs.rmdir(root)
+	fs.mkdirAll(root .. "/target")
+	write(root .. "/lde.json", [[{ "dependencies": { "dep": "1" } }]])
+	write(root .. "/lde.lock", "{}\n")
+	local runs = root .. "/runs"
+	local fake = root .. "/fake-lde"
+	write(fake, "#!/bin/sh\necho run >> '" .. runs .. "'\nprintf '{}\\n' > lde.lock\necho 'sync failed'\nexit 1\n")
+	os.execute("chmod +x '" .. fake .. "'")
+	ffi.C.setenv("LYE_LDE", fake, 1)
+	autosync.force(true)
+	---@return integer
+	local function runCount()
+		local text = fs.read(runs) or ""
+		local _, count = text:gsub("run\n", "")
+		return count
+	end
+	---@return boolean ok
+	local function finish()
+		local ok
+		for _ = 1, 400 do
+			autosync.poll(function(_, success) ok = success end)
+			if ok ~= nil then return ok end
+			require("threading").sleep(10)
+		end
+		error("the sync never finished")
+	end
+	test.truthy(autosync.background(root), "the first observation starts a sync")
+	test.equal(finish(), false)
+	test.equal(runCount(), 1)
+	-- The same content written again, at a different time, as lde's next run would leave it.
+	write(root .. "/lde.lock", "{}\n")
+	touch(root .. "/lde.lock", "202001010000")
+	test.falsy(autosync.background(root), "the rewritten lockfile is the same question")
+	write(root .. "/lde.json", [[{ "dependencies": { "dep": "2" } }]])
+	test.truthy(autosync.background(root), "an edited manifest is a new question")
+	test.equal(finish(), false)
+	test.equal(runCount(), 2)
+	autosync.force(false)
+	ffi.C.setenv("LYE_LDE", "", 1)
 end)

@@ -5,7 +5,7 @@
 	"description": "C declaration parser for LuaJIT ffi.cdef",
 	"devDependencies": {
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"git": "https://github.com/lde-org/lde"
 		},
 		"lye-lexer": {
 			"path": "../lye-lexer"

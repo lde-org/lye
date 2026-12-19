@@ -77,6 +77,12 @@ function tokenComments.emitter(text, annotations, emitSpan)
 						carve(tagAt, (tagStop or annotation.stop) - 1, "keyword")
 					end
 				end
+				-- `private`, `const` or `noescape` before the name is part of the annotation's
+				-- grammar, coloured as the tag is.
+				local modifierSpans = annotation.modifierSpans
+				if modifierSpans then
+					for _, span in ipairs(modifierSpans) do carve(span.start, span.stop, "keyword") end
+				end
 				---@type integer?
 				local nameStart = annotation.nameStart
 				---@type integer?

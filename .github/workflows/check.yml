@@ -17,6 +17,12 @@ jobs:
         with:
           version: nightly
 
+      - name: Sync every package
+        # The self-check reads each package through its own target/: one never synced has no
+        # dependency links and no generated modules (lye-defs' definitions), and checks as errors.
+        shell: bash
+        run: for package in packages/*/; do lde sync -C "$package"; done
+
       - name: Cold self-check with the current source
         # The output is the cold half of the cache-parity gate below. `lye check` exits 0 clean,
         # 1 on findings and 2 on a crash, so a zero-findings self-check is enforced by the exit

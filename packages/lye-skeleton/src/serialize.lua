@@ -438,6 +438,7 @@ local function putGenerics(buffer_, state, list)
 		putVar(buffer_, stringId(state, generic.name))
 		putVar(buffer_, stringId(state, generic.constraintText))
 		putVar(buffer_, stringId(state, generic.defaultText))
+		putU8(buffer_, generic.pack and 1 or 0)
 	end
 end
 
@@ -477,10 +478,11 @@ local function putAnnotations(buffer_, state, record)
 	local genericCount = columns.annotationGenericCount(record)
 	putU16(buffer_, genericCount)
 	for index = 1, genericCount do
-		local name, constraintText, defaultText = columns.annotationGeneric(record, index)
+		local name, constraintText, defaultText, pack = columns.annotationGeneric(record, index)
 		putVar(buffer_, stringId(state, name))
 		putVar(buffer_, stringId(state, constraintText))
 		putVar(buffer_, stringId(state, defaultText))
+		putU8(buffer_, pack and 1 or 0)
 	end
 	local overloadCount = columns.annotationOverloadCount(record)
 	putU16(buffer_, overloadCount)
@@ -1111,6 +1113,7 @@ local function getGenerics(reader, strings)
 			name = requiredString(reader, strings),
 			constraintText = optString(reader, strings),
 			defaultText = optString(reader, strings),
+			pack = getU8(reader) ~= 0 or nil,
 		}
 	end
 	return list

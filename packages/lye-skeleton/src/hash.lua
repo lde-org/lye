@@ -293,7 +293,7 @@ end
 ---@param buffer string.buffer
 ---@param generic lye.skeleton.Generic
 local function putGeneric(buffer, generic)
-	buffer:put(generic.name, "\0", generic.constraintText or "", "\0",
+	buffer:put(generic.name, generic.pack and "...\0" or "\0", generic.constraintText or "", "\0",
 		generic.defaultText or "", "\0")
 end
 

@@ -336,6 +336,64 @@ local function completeClassArgs(ws, base, provided, classRecord, sourceFile)
 	return args
 end
 
+--- Whether a written class argument already names a whole pack: a pack variable or a bound pack.
+---@param store lye.types.Store
+---@param id integer
+---@return boolean
+local function packShaped(store, id)
+	return store:isPackVariable(id) or store:isPack(id)
+end
+
+--- Gather a class application's written arguments into its pack parameters. A class with one
+--- pack (`Handle<R...>`) takes every argument the other parameters leave as that pack:
+--- `Handle<number, string>`, and `Handle<>` for none. An argument that already names a pack
+--- (`Handle<R...>`) is that pack.
+---@param store lye.types.Store
+---@param generics lye.skeleton.Generic[]
+---@param provided integer[]
+---@return integer[]
+local function packClassArgs(store, generics, provided)
+	local packCount, packAt = 0, 0
+	for index = 1, #generics do
+		if generics[index].pack then
+			packCount = packCount + 1
+			packAt = index
+		end
+	end
+	if packCount == 0 then return provided end
+	local providedCount = #provided
+	local args = {}
+	if packCount > 1 or providedCount == #generics then
+		-- One argument per parameter; a lone type at a pack position is a pack of one.
+		for index = 1, providedCount do
+			local given = provided[index]
+			local generic = generics[index]
+			if generic ~= nil and generic.pack and not packShaped(store, given) then
+				given = store:pack({ given }, 1, false)
+			end
+			args[index] = given
+		end
+		return args
+	end
+	local after = #generics - packAt
+	local packStop = providedCount - after
+	if packStop < packAt - 1 then return provided end
+	for index = 1, packAt - 1 do args[index] = provided[index] end
+	local members, count = {}, 0
+	for index = packAt, packStop do
+		count = count + 1
+		members[count] = provided[index]
+	end
+	local first = members[1]
+	if count == 1 and first ~= nil and packShaped(store, first) then
+		args[packAt] = first
+	else
+		args[packAt] = store:pack(members, count, false)
+	end
+	for index = packStop + 1, providedCount do args[packAt + index - packStop] = provided[index] end
+	return args
+end
+
 --- Build and intern one class application with its fields and parents substituted.
 ---@param ws lye.sig.Workspace
 ---@param base integer
@@ -380,7 +438,7 @@ genericClass = function(text, argTypes)
 	-- generic class application, but the grammar belongs to the type parser's inline-signature
 	-- parser; resolving `fun` as a class name would split the signature into two unknown types.
 	if text:match("^%s*fu?n%s*<") then return nil end
-	local name, inner = text:match("^([%w_%.]+)%s*<(.+)>$")
+	local name, inner = text:match("^([%w_%.]+)%s*<(.*)>$")
 	if name == nil then return nil end
 	-- The built-in utility types are syntax, not workspace classes: the kernel parser expands
 	-- them, so resolving the head as a class name would report a phantom unknown type.
@@ -453,7 +511,7 @@ genericClass = function(text, argTypes)
 	local classRecord = (sourceFile ~= 0 and ws.files[sourceFile] and ws.files[sourceFile].skeleton.classes[sourceClass]) or nil
 	local args = provided
 	if classRecord ~= nil then
-		args = completeClassArgs(ws, base, provided, classRecord, sourceFile)
+		args = completeClassArgs(ws, base, packClassArgs(store, classRecord.generics, provided), classRecord, sourceFile)
 	elseif #args == 0 then
 		return base
 	end

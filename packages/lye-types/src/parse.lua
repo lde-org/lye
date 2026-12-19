@@ -130,6 +130,9 @@ function parse.parse(st, text, resolve)
 	if inferred then return st:infer(inferred) end
 
 	if not trimmed:match("^%-?%d") and trimmed:match("^[%w_%.%-%*]+$") then
+		-- `A...` names a pack variable where a vararg, a spread return or a pack type argument
+		-- takes the whole list; the variable is the row, and the position says it repeats.
+		if #trimmed > 3 and trimmed:sub(-3) == "..." then return parse.parse(st, trimmed:sub(1, -4), resolve) end
 		if trimmed == "true" then return st:booleanLiteral(true) end
 		if trimmed == "false" then return st:booleanLiteral(false) end
 		if trimmed == "integer" then return st:integerType() end
@@ -431,9 +434,10 @@ function parse.parse(st, text, resolve)
 		-- A generic application `Name<...>` parses its arguments with this parse's resolver, then
 		-- lets the resolver name the application. Parsing them through the context instead would
 		-- lose an `infer R` binding a conditional's extends clause established for this branch.
-		local appliedName, inner = trimmed:match("^([%w_%.]+)%s*<(.+)>$")
+		local appliedName, inner = trimmed:match("^([%w_%.]+)%s*<(.*)>$")
 		if appliedName then
-			local parts = splitTopLevel(inner, 44)
+			-- `Handle<>` applies a class to an empty pack: no arguments at all.
+			local parts = trim(inner) == "" and {} or splitTopLevel(inner, 44)
 			local args, count = {}, 0
 			for _, part in ipairs(parts) do
 				local parsed = parse.parse(st, trim(part), resolve)

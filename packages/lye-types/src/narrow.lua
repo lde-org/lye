@@ -577,7 +577,20 @@ end
 ---@param id integer
 ---@return integer
 local function widenLiterals(st, id)
-	if kindOf(st, id) ~= KIND.union then return widenOne(st, id) end
+	local typeKind = kindOf(st, id)
+	if typeKind == KIND.fn and store.hasFlag(st, id, FLAG.PACK) then
+		-- A bound pack widens each of its types, as each would widen bound alone.
+		local count = vecCount(st, 2, id)
+		local members, changed = {}, false
+		for index = 1, count do
+			local member = vecAt(st, 2, id, index)
+			members[index] = widenLiterals(st, member)
+			if members[index] ~= member then changed = true end
+		end
+		if not changed then return id end
+		return st:pack(members, count, store.hasFlag(st, id, FLAG.SPREAD))
+	end
+	if typeKind ~= KIND.union then return widenOne(st, id) end
 	local changed = false
 	local members = {}
 	for index = 1, vecCount(st, 1, id) do

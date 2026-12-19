@@ -350,7 +350,7 @@ local OPERATOR_NAMES = {
 ---@field calleeTexts table<integer, string>?
 ---@field fieldOfName fun(ctx: lye.check.Context, base: integer, name: string): integer
 ---@field corrRestore table<integer, integer[]>
----@field bindPools table<integer, { result: table<string, integer>, names: table<string, boolean>, preferred: table<string, boolean>, conflicts: table<integer, boolean>, exact: table<string, boolean> }>?
+---@field bindPools table<integer, { result: table<string, integer>, names: table<string, boolean>, preferred: table<string, boolean>, conflicts: table<integer, boolean>, exact: table<string, boolean>, members: integer[] }>?
 ---@field inCallArg boolean?
 ---@field paramOverrideCount integer?
 ---@field stopInstr integer

@@ -80,7 +80,8 @@ exported = function(st, target, id, memo)
 	if typeKind == KIND.generic then
 		local constraint = aOf(st, id)
 		return target:genericParam(textOf(st, id) --[[@as string]],
-			constraint ~= 0 and exportId(st, target, constraint, memo) or nil)
+			constraint ~= 0 and exportId(st, target, constraint, memo) or nil,
+			bit.band(flagsOf(st, id), FLAG.VARIADIC) ~= 0)
 	end
 	if typeKind == KIND.alias then
 		local decl = store.declOf(st, id)

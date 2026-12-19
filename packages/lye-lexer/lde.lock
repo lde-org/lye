@@ -13,7 +13,8 @@
 			"sha256": "9ee4920afc2333b8b58739f37fe691deacdd552fd01cca6aac2ac4d13dce789f"
 		},
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"commit": "61558c76e7c98b6f1b404d0dd0e0a5b43d750c4f",
+			"git": "https://github.com/lde-org/lde"
 		},
 		"path": {
 			"branch": "master",
@@ -31,6 +32,6 @@
 			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "8a681c8668698f7d",
+	"manifestHash": "855bcd3ed0a06ed8",
 	"version": "1"
 }

@@ -254,7 +254,10 @@ local globalCount = 0
 ---@field fn fun(self: lye.types.Store, params: integer[], values: integer[]|integer|nil, opts: lye.types.FnOptions?, count: integer?): integer
 ---@field functionType fun(self: lye.types.Store): integer
 ---@field genericNamesOf fun(self: lye.types.Store, id: integer): integer[]?
----@field genericParam fun(self: lye.types.Store, name: string, constraint: integer?): integer
+---@field genericParam fun(self: lye.types.Store, name: string, constraint: integer?, pack: boolean?): integer
+---@field isPackVariable fun(self: lye.types.Store, id: integer): boolean
+---@field isPack fun(self: lye.types.Store, id: integer): boolean
+---@field pack fun(self: lye.types.Store, members: integer[], count: integer, open: boolean): integer
 ---@field genericsOf fun(self: lye.types.Store, id: integer): table<string, boolean>?
 ---@field hasFlag fun(self: lye.types.Store, id: integer, flag: integer): boolean
 ---@field hasInfer fun(self: lye.types.Store, id: integer): boolean
@@ -1040,7 +1043,7 @@ local function fnFlagOptions(flags)
 		async = bit.band(flags, FLAG.ASYNC) ~= 0,
 		deprecated = bit.band(flags, FLAG.DEPRECATED) ~= 0,
 		nodiscard = bit.band(flags, FLAG.NODISCARD) ~= 0,
-		extraFlags = bit.band(flags, FLAG.NEVER_CANDIDATE),
+		extraFlags = bit.band(flags, FLAG.NEVER_CANDIDATE + FLAG.PACK),
 	}
 end
 

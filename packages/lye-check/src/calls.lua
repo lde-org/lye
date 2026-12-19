@@ -755,6 +755,7 @@ local function genericCompleteness(ctx, fn, argc, argTypes)
 	if not nameIds or #nameIds == 0 then return true, 0 end
 	local bindings, fit = store:bind(fn, argTypes, argc)
 	if fit == false then return false, 0 end
+	local constraints = store:constraintsOf(fn)
 	local names = {}
 	local bound = 0
 	for index = 1, #nameIds do
@@ -763,7 +764,13 @@ local function genericCompleteness(ctx, fn, argc, argTypes)
 		local value = bindings[name]
 		if value ~= nil and value ~= 0 then
 			local kind = store:kindOf(value)
-			if kind ~= KIND.unknown and kind ~= KIND.any then bound = bound + 1 end
+			if kind ~= KIND.unknown and kind ~= KIND.any then
+				-- A binding outside the generic's constraint is not a reading of the call: the
+				-- `K: keyof Types` overload does not take the `ffi.ctype<item>` another one does.
+				local constraint = constraints and constraints[name] or 0
+				if constraint ~= 0 and not store:isAssignable(value, constraint) then return false, bound end
+				bound = bound + 1
+			end
 		end
 	end
 	-- Every passed parameter that names a generic must contribute a binding for it. A candidate
@@ -1231,7 +1238,7 @@ local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 	end
 	local pool = pools[ctx.depth]
 	if pool == nil then
-		pool = { result = {}, names = {}, preferred = {}, conflicts = {}, exact = {} }
+		pool = { result = {}, names = {}, preferred = {}, conflicts = {}, exact = {}, members = {} }
 		pools[ctx.depth] = pool
 	end
 	---@type table<string, integer>
@@ -1254,6 +1261,29 @@ local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 	if not nameIds then return result, nil end
 	for index = 1, #nameIds do names[store:nameTextOf(nameIds[index])] = true end
 	local params = store:vecCount(1, fn)
+	-- `...: A...` binds A to the arguments past the fixed parameters. It binds first: the values
+	-- a call passes are what a callback written beside them is handed, so they decide the pack
+	-- and the callback is checked against it.
+	local variadic = store:variadicOf(fn)
+	if variadic ~= 0 and store:isPackVariable(variadic) then
+		local packName = store:textOf(variadic)
+		if packName ~= nil and names[packName] then
+			local members = pool.members
+			local count, skipped = 0, false
+			for index = params + 1, argCount do
+				if index <= 32 and bit.band(skipMask, bit.lshift(1, index - 1)) ~= 0 then skipped = true end
+				count = count + 1
+				members[count] = argTypes[index]
+			end
+			if not skipped then
+				-- A forwarded `...` of a pack-typed vararg is that whole pack, spliced in.
+				local last = members[count]
+				local open = count > 0 and last ~= nil and store:isPackVariable(last)
+				result[packName] = store:pack(members, count, open)
+				preferred[packName] = true
+			end
+		end
+	end
 	local limit = params < argCount and params or argCount
 	for index = 1, limit do
 		if bit.band(skipMask, bit.lshift(1, index - 1)) == 0 then
@@ -1265,7 +1295,10 @@ local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 			end
 			local evolving = evolvingMask ~= nil and bit.band(evolvingMask, bit.lshift(1, index - 1)) ~= 0
 			for name, value in pairs(one) do
-				if preferred[name] then
+				local claimed = result[name]
+				if claimed ~= nil and (store:isPack(claimed) or store:isPackVariable(claimed)) then
+					-- A pack's first claim stands; the call checks this argument against it.
+				elseif preferred[name] then
 					-- The first structured occurrence fixes the name: a later argument that claims
 					-- a different container element is a conflict, not a widening.
 					if structured and not evolving and not sameClaim(store, result[name] --[[@as integer]], value) then
@@ -1544,7 +1577,15 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 	---@type integer[]?
 	local contextualReturns
 	local contextualCallable = callableOf(ctx, paramType)
-	if contextualCallable ~= 0 and childRecord ~= nil and columns.annotationReturnCount(childRecord) == 0 then
+	-- A return the context leaves to an unbound pack (`fun(): R...`) is the body's to decide: the
+	-- call binds the pack from what the literal returns, so every value counts and a body that
+	-- returns nothing answers an empty pack rather than a nil.
+	local packReturn = false
+	if contextualCallable ~= 0 and store:hasFlag(contextualCallable, FLAG.SPREAD) then
+		local contextualCount = store:vecCount(2, contextualCallable)
+		packReturn = contextualCount > 0 and store:isPackVariable(store:vecAt(2, contextualCallable, contextualCount))
+	end
+	if contextualCallable ~= 0 and not packReturn and childRecord ~= nil and columns.annotationReturnCount(childRecord) == 0 then
 		local contextualCount = store:vecCount(2, contextualCallable)
 		if contextualCount > 0 then
 			local first = store:vecAt(2, contextualCallable, 1)
@@ -1712,7 +1753,11 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 		else
 			raiseOnly = childRecord ~= nil and columns.returnCount(childRecord) == 0 and childRecord.fallsOffEnd == false
 		end
-		returns[1] = raiseOnly and store:neverType() or store:nilType()
+		if raiseOnly then
+			returns[1] = store:neverType()
+		elseif not packReturn then
+			returns[1] = store:nilType()
+		end
 	end
 	if childRecord and childRecord.isVararg then
 		return store:fn(params, returns, { isVariadic = true, isSpread = true, variadic = returns[#returns] })
@@ -2698,32 +2743,43 @@ local function fillGenericDefaults(ctx, instruction, chosen, bindings, preserve)
 	end
 end
 
---- How many overloads could match the call's arity. Module-level so the hot call path creates no
---- closure while checking an overloaded callee.
+--- Whether a signature can take `argc` arguments.
 ---@param ctx lye.check.Context
----@param signature integer
----@param overloadCount integer
+---@param candidate integer
 ---@param argc integer
----@return integer
-function calls.plausibleOverloadCount(ctx, signature, overloadCount, argc)
+---@return boolean
+local function acceptsArgCount(ctx, candidate, argc)
 	local store = ctx.store
-	local count = 0
-	for overIndex = 1, overloadCount do
-		local candidate = store:vecAt(3, signature, overIndex)
-		if candidate ~= 0 then
-			local params = store:vecCount(1, candidate)
-			local required = 0
-			for paramIndex = 1, params do
-				if not calls.isOptionalParam(ctx, store:vecAt(1, candidate, paramIndex)) then
-					required = paramIndex
-				end
-			end
-			if argc >= required and (argc <= params or store:hasFlag(candidate, FLAG.VARIADIC)) then
-				count = count + 1
-			end
+	local params = store:vecCount(1, candidate)
+	local required = 0
+	for paramIndex = 1, params do
+		if not calls.isOptionalParam(ctx, store:vecAt(1, candidate, paramIndex)) then
+			required = paramIndex
 		end
 	end
-	return count
+	return argc >= required and (argc <= params or store:hasFlag(candidate, FLAG.VARIADIC))
+end
+
+--- Whether an argument mismatch is a choice between signatures ("no overload matches") rather
+--- than the one signature the call can be read through. With the written signature chosen, the
+--- choice is among the overloads that take this many arguments; with an overload chosen, the
+--- written signature is an alternative too when it takes this many. Module-level so the hot call
+--- path creates no closure.
+---@param ctx lye.check.Context
+---@param signature integer
+---@param chosen integer
+---@param overloadCount integer
+---@param argc integer
+---@return boolean
+function calls.overloadChoice(ctx, signature, chosen, overloadCount, argc)
+	local store = ctx.store
+	local plausible = 0
+	for overIndex = 1, overloadCount do
+		local candidate = store:vecAt(3, signature, overIndex)
+		if candidate ~= 0 and acceptsArgCount(ctx, candidate, argc) then plausible = plausible + 1 end
+	end
+	if plausible > 1 then return true end
+	return chosen ~= signature and acceptsArgCount(ctx, signature, argc)
 end
 
 --- Report that none of an overloaded callee's cases accepted the call. Returns true when a
@@ -3394,6 +3450,12 @@ local function earlyCallHooks(ctx, instruction, callee, calleeIsType, annotation
 	end
 	if callName and ctx.tree then
 		local hooked = sigFfi.callOf(ctx.ws, ctx.file, callName, ctx.tree, node)
+		if hooked == 0 and argc >= 1 and callName ~= "ffi.metatype"
+			and store:kindOf(argTypes[1]) == KIND.stringLiteral then
+			-- The C type is the argument's literal type, so a name that holds one
+			-- (`const ITEM = "Item*"`) types the call as the text written in place does.
+			hooked = sigFfi.callOfLiteral(ctx.ws, ctx.file, callName, store:textOf(argTypes[1]) or "")
+		end
 		if hooked == 0 and (callName == "ffi.cast" or callName == "ffi.new") and argc >= 1 then
 			-- `ffi.cast(ffi.typeof("float*"), …)`: a cached ctype is a zero-argument
 			-- constructor whose return is the C type it was made from.
@@ -3668,6 +3730,9 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 	-- parameter: the second bind repeats the first with the same arguments.
 	if skipMask ~= 0 then
 		local partialBindings = bindGenerics(ctx, chosen, argTypes, argc, skipMask, evolvingMask)
+		-- The callback is typed against the parameters the call will settle on, and the final
+		-- bindings widen literals: `f(3, function(v) end)` hands `v` a number, not the `3`.
+		widenBindings(ctx, chosen, partialBindings, nil)
 		local partial = store:instantiate(chosen, partialBindings)
 		local partialParams = store:vecCount(1, partial)
 		local partialVariadic = store:wordAt(partial, 3)
@@ -3987,7 +4052,7 @@ local function checkCallArguments(ctx, instruction, calleeRecord, signature, cho
 					local cases = unhandledCases(ctx, have)
 					diag.emit(ctx, diag.CODE.type, at, 9, diag.pushString(ctx, cases))
 				elseif overloadCount > 0 and not overloadReported and not (chosen == signature and store:genericNamesOf(chosen) ~= nil)
-					and (chosen ~= signature or calls.plausibleOverloadCount(ctx, signature, overloadCount, argc) > 1) then
+					and calls.overloadChoice(ctx, signature, chosen, overloadCount, argc) then
 					if calls.reportNoOverload(ctx, instruction, signature, overloadCount) then overloadReported = true end
 				elseif reason ~= nil then
 					diag.emitReason(ctx, diag.CODE.type, at, 0, reason, label, wanted, have)

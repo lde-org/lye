@@ -136,7 +136,23 @@ displayOf = function(st, id)
 		local count = vecCount(st, 1, id)
 		if count == 0 then return prefix .. name end
 		local parts = {}
-		for index = 1, count do parts[index] = display(st, vecAt(st, 1, id, index)) end
+		for index = 1, count do
+			local arg = vecAt(st, 1, id, index)
+			-- A bound pack argument is its types, written in place: `Handle<number, string>`, and
+			-- `Handle<>` for an empty one. Beside other arguments each pack is grouped:
+			-- `Pool<(integer, string), (number)>`.
+			if kindOf(st, arg) == KIND.fn and hasFlag(st, arg, FLAG.PACK) then
+				if count > 1 then
+					parts[#parts + 1] = "(" .. display(st, arg) .. ")"
+				elseif vecCount(st, 2, arg) > 0 then
+					parts[#parts + 1] = display(st, arg)
+				end
+			elseif kindOf(st, arg) == KIND.generic and hasFlag(st, arg, FLAG.VARIADIC) then
+				parts[#parts + 1] = display(st, arg) .. "..."
+			else
+				parts[#parts + 1] = display(st, arg)
+			end
+		end
 		return prefix .. name .. "<" .. table.concat(parts, ", ") .. ">"
 	end
 	if typeKind == KIND.booleanLiteral then
@@ -144,6 +160,16 @@ displayOf = function(st, id)
 	end
 	if typeKind == KIND.numberLiteral then return textOf(st, id) or tostring(valueOf(st, id)) end
 	if typeKind == KIND.stringLiteral then return quoted(textOf(st, id) or "") end
+	if typeKind == KIND.fn and hasFlag(st, id, FLAG.PACK) then
+		local parts = {}
+		local count = vecCount(st, 2, id)
+		local open = hasFlag(st, id, FLAG.SPREAD)
+		for index = 1, count do
+			local shown = display(st, vecAt(st, 2, id, index))
+			parts[index] = (open and index == count) and shown .. "..." or shown
+		end
+		return table.concat(parts, ", ")
+	end
 	if typeKind == KIND.fn then
 		local prefix = hasFlag(st, id, FLAG.ASYNC) and "async " or ""
 		if Methods.isAnyFn(st, id) then return prefix .. "function" end

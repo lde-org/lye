@@ -441,6 +441,17 @@ local function isTypeCall(node)
 	return target ~= 0 and binder.resolveNode(context.binding, target) == 0
 end
 
+--- `getmetatable(v)` with the global function, not a local that shadows it.
+---@param node integer
+---@return boolean
+local function isGetmetatableCall(node)
+	local tree = context.tree
+	if tree:kind(node) ~= K.call then return false end
+	if tree:calleeId(node) ~= ast.STR.getmetatable then return false end
+	local target = tree:slot(node, C.a)
+	return target ~= 0 and binder.resolveNode(context.binding, target) == 0
+end
+
 ---@param node integer
 ---@return integer platformField
 ---@return integer literalString
@@ -735,6 +746,32 @@ local function compareFacts(node, wantTruthy)
 		note(tree, name)
 		local start = emit.factTop() + 1
 		emit.fact(equalTruth and ops.F_TYPEIS or ops.F_NOTTYPE, factSlot, field, name, 0)
+		return start, 1
+	end
+
+	-- `getmetatable(v) == Class`: a value whose metatable is a class table is that class's
+	-- instance, so the equal edge gives it the type the class table has. The other edge proves
+	-- nothing: a value of the class may still have been given another metatable.
+	local metaCall, classNode
+	if isGetmetatableCall(left) then
+		metaCall, classNode = left, right
+	elseif isGetmetatableCall(right) then
+		metaCall, classNode = right, left
+	end
+	if metaCall and classNode then
+		if not equalTruth or tree:argCount(metaCall) < 1 then return empty() end
+		if tree:kind(classNode) ~= K.prefix then return empty() end
+		local classSlot = prefixSlot(classNode)
+		local classUp = 0
+		if classSlot == 0 then classUp = prefixUpvalue(classNode) end
+		if classSlot == 0 and classUp == 0 then return empty() end
+		local argument = tree:argAt(metaCall, 1)
+		local slot, field, usable, up = refOf(argument)
+		if not usable then return empty() end
+		local factSlot = slot
+		if field ~= 0 then factSlot = pseudoSlot(argument, slot, field, up) end
+		local start = emit.factTop() + 1
+		emit.fact(ops.F_METAIS, factSlot, 0, classSlot, classUp)
 		return start, 1
 	end
 

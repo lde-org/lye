@@ -13,7 +13,8 @@
 			"sha256": "9ee4920afc2333b8b58739f37fe691deacdd552fd01cca6aac2ac4d13dce789f"
 		},
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"commit": "61558c76e7c98b6f1b404d0dd0e0a5b43d750c4f",
+			"git": "https://github.com/lde-org/lde"
 		},
 		"lye-defs": {
 			"path": "../lye-defs"
@@ -46,6 +47,6 @@
 			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
-	"manifestHash": "518a724b84475ad7",
+	"manifestHash": "c75c2727e84985e9",
 	"version": "1"
 }

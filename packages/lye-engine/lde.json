@@ -19,6 +19,6 @@
 		"lye-defs": { "path": "../lye-defs" }
 	},
 	"devDependencies": {
-		"lde-test": { "path": "../../../lde/packages/lde-test" }
+		"lde-test": { "git": "https://github.com/lde-org/lde" }
 	}
 }

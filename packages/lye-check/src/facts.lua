@@ -734,7 +734,7 @@ function facts.apply(ctx, index, target, edgeKind, block)
 		or kind == ops.F_NIL or kind == ops.F_NONNIL
 		or kind == ops.F_TYPEIS or kind == ops.F_NOTTYPE
 		or kind == ops.F_EQLIT or kind == ops.F_NELIT
-		or kind == ops.F_PREDICATE then
+		or kind == ops.F_PREDICATE or kind == ops.F_METAIS then
 		initialisePseudo(ctx, index, target)
 	end
 	local store = ctx.store
@@ -748,6 +748,22 @@ function facts.apply(ctx, index, target, edgeKind, block)
 	if store:kindOf(current) == KIND.alias and not store:hasFlag(current, FLAG.OPAQUE) then
 		local body = store:aliasBody(current)
 		if body ~= nil and body ~= 0 then current = body end
+	end
+	if kind == ops.F_METAIS then
+		-- The class table's type is the type of its instances: `getmetatable(v) == Shared` proves
+		-- `v` is what `setmetatable(..., Shared)` makes. Whatever wider type the value had (a
+		-- `table`, a union with the class in it) becomes the class.
+		local class
+		if fact.aux ~= 0 then
+			class = ctx.upCur[fact.aux]
+			if class == 0 then class = ctx.upTypes[fact.aux] end
+		else
+			class = target[fact.value]
+		end
+		-- Only a declared class's table is also its instances' type; a bare metatable
+		-- (`local RAW = { tag = "raw" }`) has a shape of its own, not the shape of what it marks.
+		if class == 0 or store:kindOf(class) ~= KIND.class then return true end
+		return keep(ctx, slot, target, class)
 	end
 	-- A correlated member's rows are the position's answers, so they decide both the reachability
 	-- and the narrowed value: the position-wise value the call wrote may be one alternative only

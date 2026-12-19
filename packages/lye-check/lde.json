@@ -23,12 +23,12 @@
 			"path": "../lye-parser"
 		},
 		"threading": {
-			"path": "../../../threading"
+			"git": "https://github.com/lde-org/threading"
 		}
 	},
 	"devDependencies": {
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"git": "https://github.com/lde-org/lde"
 		},
 		"lye-resolve": {
 			"path": "../lye-resolve"

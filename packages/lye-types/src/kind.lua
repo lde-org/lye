@@ -53,6 +53,8 @@ local FLAG = {
 	TRUTHY = 4,
 	INFERRED = 8,
 	SPREAD = 16,
+	--- On an fn row: it takes a vararg. On a generic row: the variable is a type pack (`A...`),
+	--- bound to a list of types rather than one type.
 	VARIADIC = 32,
 	METHOD = 64,
 	RECEIVER = 128,
@@ -61,6 +63,9 @@ local FLAG = {
 	--- uses the flow at the call instruction for its body, not the closure-point snapshot.
 	NOESCAPE = 1024,
 	ASYNC = 2048,
+	--- An fn row that is a bound type pack, not a callable: its values are the pack's types, and
+	--- SPREAD marks an open tail (the last value repeats).
+	PACK = 8192,
 	--- A class-shaped declaration fitted structurally rather than nominally.
 	INTERFACE = 4096,
 	VALUE_TRUE = 16384,

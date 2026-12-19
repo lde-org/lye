@@ -25,8 +25,8 @@ local written = {}
 local function addGenerics(ws, generics)
 	if generics == nil then return end
 	for index = 1, #generics do
-		local name = generics[index].name
-		context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, nil))
+		local generic = generics[index]
+		context.addGeneric(ws.store:nameId(generic.name), ws.store:genericParam(generic.name, nil, generic.pack))
 	end
 end
 
@@ -138,8 +138,8 @@ local function auditFunction(ws, file, recordFile, record)
 		if classType ~= 0 or class ~= nil then selfTypes.addScope(ws, classType) end
 	end
 	for index = 1, columns.annotationGenericCount(record) do
-		local name = columns.annotationGeneric(record, index)
-		context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, nil))
+		local name, _, _, pack = columns.annotationGeneric(record, index)
+		context.addGeneric(ws.store:nameId(name), ws.store:genericParam(name, nil, pack))
 	end
 	local start, stop = record.start, record.stop
 	for index = 1, columns.annotationGenericCount(record) do

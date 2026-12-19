@@ -24,7 +24,8 @@
 			"sha256": "9ee4920afc2333b8b58739f37fe691deacdd552fd01cca6aac2ac4d13dce789f"
 		},
 		"lde-test": {
-			"path": "../../../lde/packages/lde-test"
+			"commit": "61558c76e7c98b6f1b404d0dd0e0a5b43d750c4f",
+			"git": "https://github.com/lde-org/lde"
 		},
 		"lye-cdef": {
 			"path": "../lye-cdef"
@@ -93,10 +94,11 @@
 			"sha256": "8407f1a2638cb455b16f803bed1c7107715e3e2bd8821edc6b3dd72303a702ff"
 		},
 		"threading": {
+			"commit": "3ebc13c5a9fc5edb8c1ad910fad73910ec8fd418",
 			"exclude": [
 				"android"
 			],
-			"path": "../../../threading"
+			"git": "https://github.com/lde-org/threading"
 		},
 		"utf8": {
 			"branch": "master",
@@ -108,5 +110,6 @@
 			"sha256": "7816c24519cf959658d29cb9625777febb812422e6fd312884d131a44025630a"
 		}
 	},
+	"manifestHash": "cf4ef3caa4bc5b64",
 	"version": "1"
 }
