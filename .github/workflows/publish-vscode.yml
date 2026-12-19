@@ -1,0 +1,36 @@
+name: Publish VS Code extension
+
+# The one place the extension is uploaded, for a release and for a nightly pre-release alike, so the
+# Marketplace's trusted publisher names a single workflow.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  marketplace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package.json
+
+      - name: Install the extension toolchain
+        run: npm i
+        working-directory: editors/vscode
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: ${{ runner.temp }}/vsix
+
+      # A VSIX packaged with `--pre-release` carries the flag; publishing it is the same call.
+      - name: Publish to the Visual Studio Marketplace
+        run: npx vsce publish --oidc --packagePath "$RUNNER_TEMP"/vsix/*.vsix
+        working-directory: editors/vscode

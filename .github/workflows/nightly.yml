@@ -14,16 +14,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The checks and the binaries do not depend on each other, so they run side by side; only what
+  # is published waits for both.
   check:
     uses: ./.github/workflows/check.yml
 
-  # check.yml runs check then test; build waits for both.
   build:
-    needs: check
     uses: ./.github/workflows/build.yml
+    with:
+      prerelease: true
 
   release:
-    needs: build
+    needs: [check, build]
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -42,3 +45,11 @@ jobs:
           make_latest: false
           files: dist/*
           fail_on_unmatched_files: true
+
+  vscode:
+    needs: [check, build]
+    if: github.ref == 'refs/heads/master'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-vscode.yml

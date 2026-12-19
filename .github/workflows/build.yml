@@ -8,6 +8,11 @@ on:
         type: string
         required: false
         default: ""
+      prerelease:
+        description: Package the extension as a Marketplace pre-release with a version of its own.
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -51,6 +56,15 @@ jobs:
         with:
           version: nightly
           toolchain: true
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.lde/git
+            ~/.lde/archives
+            ~/.lde/tar
+          key: lde-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/lde.lock') }}
+          restore-keys: lde-deps-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build ${{ matrix.asset }}
         shell: bash
@@ -99,11 +113,26 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: npm version "${VERSION#v}" --no-git-tag-version --allow-same-version
 
+      # The Marketplace takes plain `major.minor.patch` only (no `-nightly`) and every upload needs
+      # a version of its own. A preview takes the minor above the stable one package.json names and
+      # the run number as its patch: 0.1.x stable, 0.2.<run> previews.
+      - name: Stamp the pre-release version
+        if: inputs.prerelease
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          stable=$(node -p 'require("./package.json").version')
+          major=${stable%%.*}
+          minor=$(echo "$stable" | cut -d. -f2)
+          npm version "$major.$((minor + 1)).$RUN" --no-git-tag-version --allow-same-version
+
       - name: Compile the extension
         run: npm run compile
 
       - name: Package the extension
-        run: npx vsce package --out "$RUNNER_TEMP/lye-$(node -p 'require("./package.json").version').vsix"
+        env:
+          PRERELEASE: ${{ inputs.prerelease && '--pre-release' || '' }}
+        run: npx vsce package $PRERELEASE --out "$RUNNER_TEMP/lye-$(node -p 'require("./package.json").version').vsix"
 
       - uses: actions/upload-artifact@v4
         with:

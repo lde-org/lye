@@ -8,36 +8,10 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: lde-org/setup-lde@master
-        with:
-          version: nightly
-          toolchain: true
-
-      - name: Sync every package
-        # The self-check reads each package through its own target/: one never synced has no
-        # dependency links and no generated modules (lye-defs' definitions), and checks as errors.
-        shell: bash
-        run: for package in packages/*/; do lde sync -C "$package"; done
-
-      - name: Cold self-check with the current source
-        # The output is the cold half of the cache-parity gate below. `lye check` exits 0 clean,
-        # 1 on findings and 2 on a crash, so a zero-findings self-check is enforced by the exit
-        # code alone.
-        shell: bash
-        run: |
-          set -o pipefail
-          lde run -C packages/lye-lsp src/main.lua check "$PWD" --cache "$RUNNER_TEMP/lye-cache" --no-color 2>&1 | tee "$RUNNER_TEMP/lye-cold.out"
-
-      - name: Persisted cache parity
-        run: tools/cache-parity.sh --cache "$RUNNER_TEMP/lye-cache" --cold-output "$RUNNER_TEMP/lye-cold.out" "$PWD"
-
+  # One job per platform a release binary is built for. Linux x86-64 also runs the self-check and
+  # the cache-parity gate, on the packages the suite syncs anyway, instead of a job of its own that
+  # set up lde and synced every package a second time.
   test:
-    needs: check
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -52,10 +26,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Windows needs lde's MinGW toolchain to build native dependencies (rapidhash); the input
+      # is ignored elsewhere.
       - uses: lde-org/setup-lde@master
         with:
           version: nightly
           toolchain: true
 
+      # The git and registry downloads every package's sync reads. The lockfiles pin them, so a
+      # run whose locks did not change installs from the cache instead of the network.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.lde/git
+            ~/.lde/archives
+            ~/.lde/tar
+          key: lde-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/lde.lock') }}
+          restore-keys: lde-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Sync every package
+        # The self-check reads each package through its own target/: one never synced has no
+        # dependency links and no generated modules (lye-defs' definitions), and checks as errors.
+        if: matrix.os == 'ubuntu-22.04'
+        shell: bash
+        run: for package in packages/*/; do lde sync -C "$package"; done
+
+      - name: Cold self-check with the current source
+        # The output is the cold half of the cache-parity gate below. `lye check` exits 0 clean,
+        # 1 on findings and 2 on a crash, so a zero-findings self-check is enforced by the exit
+        # code alone.
+        if: matrix.os == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -o pipefail
+          lde run -C packages/lye-lsp src/main.lua check "$PWD" --cache "$RUNNER_TEMP/lye-cache" --no-color 2>&1 | tee "$RUNNER_TEMP/lye-cold.out"
+
+      - name: Persisted cache parity
+        if: matrix.os == 'ubuntu-22.04'
+        run: tools/cache-parity.sh --cache "$RUNNER_TEMP/lye-cache" --cold-output "$RUNNER_TEMP/lye-cold.out" "$PWD"
+
+      # lde runs the packages' test files in parallel, one per core.
       - name: Run the test suite
-        run: lde test --jobs 1
+        run: lde test
