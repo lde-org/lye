@@ -7292,6 +7292,19 @@ function run.checkChild(parent, closureInstr, childFn, overrideParams, signature
 	return value
 end
 
+--- Give a reused top-level context the parameters a request checks its body with. A literal's
+--- contextual parameters (a callback's header types) live on the request; a context the pool
+--- hands back still holds the previous body's.
+---@param ctx lye.check.Context
+---@param req lye.check.Request
+---@return nil
+local function applyRequestParams(ctx, req)
+	ctx.parent = nil
+	ctx.paramOverride = req.paramOverride
+	ctx.paramOverrideCount = req.paramOverride ~= nil and #req.paramOverride or 0
+	ctx.signatureOverride = req.signatureOverride
+end
+
 ---@param req lye.check.Request
 ---@return lye.check.Result
 function run.body(req)
@@ -7300,10 +7313,7 @@ function run.body(req)
 	ctx.captureAt = 0
 	ctx.captured = nil
 	ctx.targetInstr = 0
-	ctx.parent = nil
-	ctx.paramOverride = req.paramOverride
-	ctx.paramOverrideCount = req.paramOverride ~= nil and #req.paramOverride or 0
-	ctx.signatureOverride = req.signatureOverride
+	applyRequestParams(ctx, req)
 	ctx.captureAt = 0
 	ctx.captured = nil
 	-- A definition file describes a library; its bodies are stubs, not code to check.
@@ -7347,7 +7357,7 @@ end
 function run.slotTypeAt(res, slot, instruction)
 	local req = res.req
 	local ir = res.ir
-	if ir == nil then return 0 end
+	if ir == nil or req == nil then return 0 end
 	local captureAt = instruction
 	local ended = 0
 	local before = 0
@@ -7371,6 +7381,8 @@ function run.slotTypeAt(res, slot, instruction)
 	if ended ~= 0 then captureAt = ended
 	elseif before ~= 0 then captureAt = before end
 	local ctx = queryContext()
+	-- A replay must see the parameters the check saw, or a callback's locals read as `any`.
+	applyRequestParams(ctx, req)
 	ctx.captureAt = captureAt
 	ctx.captureSlot = slot
 	ctx.captured = nil
@@ -7398,10 +7410,11 @@ end
 function run.slotTypeAtBefore(res, slot, instruction)
 	local req = res.req
 	local ir = res.ir
-	if ir == nil then return 0 end
+	if ir == nil or req == nil then return 0 end
 	local captureAt = instruction
 	if captureAt < 1 then captureAt = 1 elseif captureAt > ir.instrCount then captureAt = ir.instrCount end
 	local ctx = queryContext()
+	applyRequestParams(ctx, req)
 	ctx.captureAt = captureAt
 	ctx.captureSlot = slot
 	ctx.captured = nil

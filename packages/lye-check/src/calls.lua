@@ -3471,9 +3471,12 @@ local function earlyCallHooks(ctx, instruction, callee, calleeIsType, annotation
 				-- its return are the header's function-pointer type, not the Lua closure's own.
 				local literal = argTypes[1] ~= nil and store:kindOf(argTypes[1]) == KIND.stringLiteral and store:textOf(argTypes[1]) or nil
 				local closureInstr = literal and argSlots[2] ~= nil and ctx.closureOfSlot[argSlots[2]] or 0
+				-- A named typedef (`write_cb`) or a pointer written in place (`int (*)(int)`).
 				local callbackType = literal and closureInstr ~= 0 and sigFfi.callbackOf(ctx.ws, ctx.file, literal) or 0
 				if callbackType ~= 0 then
-					typeInline(ctx, closureInstr, 2, callbackType, nil, callbackType)
+					-- Deferred: the cast's value is the callback class, never the closure's result,
+					-- so the body is checked once, in its own place, with the header's parameters.
+					typeInline(ctx, closureInstr, 2, callbackType, nil, callbackType, true)
 				end
 			end
 			writeResults(ctx, dst, resultCount > 0 and resultCount or 1, hooked)

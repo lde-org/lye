@@ -1371,10 +1371,14 @@ local function bodyIR(file, body)
 		body.result.ir = ir
 	end
 	if body.result.req == nil then
+		-- A replay answers a hover from this request, so it carries the contextual parameters
+		-- the body was checked with: a callback literal's locals are the header's types.
+		local signatureOverride = body.signatureOverride
 		body.result.req = {
 			ws = assert(file.ws).sig, file = file.sigFile.index, fn = body.fn,
 			ir = ir, store = file.store, options = assert(file.ws).checkOptions,
-			tree = body.tree or file.tree,
+			tree = body.tree or file.tree, paramOverride = body.paramOverride,
+			signatureOverride = signatureOverride ~= nil and signatureOverride[1] or nil,
 		}
 	end
 	return ir

@@ -2081,8 +2081,9 @@ function ffi.callOfLiteral(ws, file, callee, written)
 	return class
 end
 
---- The callable a cdef's function-pointer typedef names (`typedef int (*cb)(char *, size_t)`),
---- built through the same notation the other cdef functions use. 0 when the name is not one.
+--- The callable C calls a callback through: a cdef's function-pointer typedef
+--- (`typedef int (*cb)(char *, size_t)`) or a pointer written in place (`int (*)(char *)`), built
+--- through the same notation the other cdef functions use. 0 when the text names neither.
 ---@param ws lye.sig.Workspace
 ---@param file integer
 ---@param name string
@@ -2090,14 +2091,21 @@ end
 function ffi.callbackOf(ws, file, name)
 	ffi.ensure(ws, file)
 	local namespaces = workspaceNamespaces(ws, file)
+	if #namespaces == 0 then namespaces = { EMPTY_NAMESPACE } end
 	for index = 1, #namespaces do
 		local namespace = namespaces[index]
 		local declared = namespace.types[name]
+		local resolved = declared
 		if declared then
-			local resolved = declared
 			if declared.kind == "typedef" and declared.name then
 				resolved = cdef.resolve(namespace, declared.name) or declared
 			end
+		else
+			-- A pointer written in place (`int (*)(char *)`) rather than a typedef's name.
+			local parsed = cdef.typeOf(namespace, name)
+			resolved = parsed and parsed.name and cdef.resolve(namespace, parsed.name) or parsed
+		end
+		if resolved then
 			local target = resolved
 			while target and target.kind == "pointer" do target = target.target end
 			if target and target.kind == "function" then
