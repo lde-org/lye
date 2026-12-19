@@ -2,7 +2,7 @@
 	"name": "lye",
 	"displayName": "lye — LuaJIT language server",
 	"description": "Types, narrowing, diagnostics and completion for LuaJIT, from the lye language server.",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"publisher": "lde-org",
 	"repository": {
 		"type": "git",
