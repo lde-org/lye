@@ -251,7 +251,7 @@ function hover.onHover(server, params)
 
 	local label
 	if signature ~= nil then
-		label = sigText.signatureText(signature, syntax.writtenName(result, node, text),
+		label = sigText.signatureText(signature, sigText.labelFor(result, node, offset, text),
 		call and held or nil)
 		-- The other shapes a call may take are part of the answer: `pcall`'s generic success
 		-- shape is where its result type comes from, and showing only the primary `any` hid it.
@@ -359,7 +359,7 @@ function hover.compute(env, offset)
 
 	local label
 	if signature ~= nil then
-		label = sigText.signatureText(signature, syntax.writtenName(result, node, text),
+		label = sigText.signatureText(signature, sigText.labelFor(result, node, offset, text),
 			call and held or nil)
 		if label and signature.overloads and #signature.overloads > 0 then
 			label ..= "\n" .. table.concat(signature.overloads, "\n")

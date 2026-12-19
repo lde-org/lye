@@ -111,6 +111,14 @@ function sigText.signatureFor(names, node, offset)
 	local field = tree:field(node)
 	if not field then return nil end
 
+	-- A member of a named type is the function its class declares, with the prose written above
+	-- it, in whichever file that is. The function type the field holds carries neither.
+	local owner = base and engineTypes.ownerOf(base) or nil
+	if owner then
+		local declared = engineTypes.memberSignature(names, owner, field)
+		if declared then return declared end
+	end
+
 	-- A field: the type it holds is the identity the definitions recorded it under. Only a
 	-- computed key has an expression of its own; a literal field on a call or an index node is
 	-- read through `fieldTypeAt` below, where a guarded receiver is narrowed before the read.
@@ -124,16 +132,34 @@ function sigText.signatureFor(names, node, offset)
 			held = engineTypes.fieldTypeAt(names, base, baseName, field, offset)
 		end
 	end
-	if held and engineTypes.definitionSignature(held) then return engineTypes.definitionSignature(held) end
+	return held and engineTypes.definitionSignature(held) or nil
+end
 
-	-- A method of a class this document declares is keyed by the name it was declared under, and a
-	-- method of a *string* is keyed under `string`: a string reads that table's fields, which is
-	-- what Lua arranges with the string metatable, so `s:sub(2)` is `string.sub(s, 2)`.
-	local baseType = syntax.typeOfExpression(names, tree:target(node), offset)
-	local owner = baseType and engineTypes.ownerOf(baseType) or nil
-	if owner then
-		return signatures[owner .. "." .. field] or signatures[owner .. ":" .. field]
+--- The name a hover writes a signature under. A receiver written as a plain name keeps it:
+--- `math.floor`, `b:build`. Any other receiver is an expression whose text says nothing its type
+--- does not — `b:add():add():build()` is a `Builder`'s `build` — so the member reads under its
+--- type's name, or alone when the type has none.
+---@param names lye.engine.Result
+---@param node integer
+---@param offset integer
+---@param source string
+---@return string
+function sigText.labelFor(names, node, offset, source)
+	local tree = names.parser
+	local access = node
+	if tree:kind(node) == AST_KIND.call and not tree:field(node) and tree:target(node) then
+		access = assert(tree:target(node))
 	end
+	local field = tree:field(access)
+	local target = tree:target(access)
+	if not field or not target or tree:kind(target) == AST_KIND.prefix then
+		return syntax.writtenName(names, node, source)
+	end
+	local separator = tree:is(access, AST_FLAG.METHOD) and ":" or "."
+	local base = syntax.typeOfExpression(names, target, offset)
+	if base and tree:is(access, AST_FLAG.SAFE) then base = engineTypes.narrowTruthy(base) end
+	local owner = base and engineTypes.ownerOf(base) or nil
+	return owner and (owner .. separator .. field) or field
 end
 
 --- The documentation a completion item carries: the prose above the declaration it offers, from

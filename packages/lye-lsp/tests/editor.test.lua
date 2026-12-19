@@ -25,14 +25,16 @@ local EDITOR_DIR = TESTS_DIR .. "/editor"
 ---@param dir string
 ---@return string[]
 local function listFixtures(dir)
+	-- `fs.scan`, not a shell `find`: Windows' `find` searches text, so a shell walk listed nothing
+	-- there and every fixture was skipped without a failure.
 	---@type string[]
 	local out = {}
-	local p = io.popen("find " .. string.format("%q", dir) .. " -type f -name '*.lua' 2>/dev/null | sort")
-	if not p then return out end
-	for path in p:lines() do
-		if not path:match("%.expected%.lua$") and not path:match("%.tokens$") then out[#out + 1] = path end
+	for path in fs.scan(dir, "**/*.lua", { absolute = true }) do
+		path = path:gsub("\\", "/")
+		if not path:match("%.expected%.lua$") then out[#out + 1] = path end
 	end
-	p:close()
+	table.sort(out)
+	test.greater(#out, 0, "fixtures found under " .. dir)
 	return out
 end
 ---@param path string

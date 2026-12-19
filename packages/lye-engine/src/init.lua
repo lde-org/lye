@@ -784,7 +784,7 @@ local facade = {}
 
 local KIND = lexer.KIND
 
----@param file lye.engine.File
+---@param file lye.engine.SignatureSource
 ---@param start integer
 ---@return lye.doc.Annotation[]
 local function annotationsFor(file, start)
@@ -792,7 +792,7 @@ local function annotationsFor(file, start)
 	---@type lye.doc.Annotation[]
 	local out = {}
 	local nextStart = start
-	local source = file.text
+	local source = file.text or ""
 	for index = #list, 1, -1 do
 		local annotation = assert(list[index])
 		if annotation.stop < nextStart then
@@ -807,13 +807,19 @@ local function annotationsFor(file, start)
 	return out
 end
 
----@param file lye.engine.File
+---@param file lye.engine.SignatureSource
 ---@param start integer
 ---@return string?
 local function documentationOf(file, start)
-	local tokenSet = assert(file.tokens)
-	local tokens, texts = tokenSet.arena, tokenSet.texts
 	local source = file.text
+	if source == nil then return nil end
+	local tokenSet = file.tokens
+	if tokenSet == nil then
+		-- A file no editor holds has no token stream; its prose is read the same way, once.
+		tokenSet = lexer.tokenize(source)
+		file.tokens = tokenSet
+	end
+	local tokens, texts = tokenSet.arena, tokenSet.texts
 	local index = tokenSet.count
 	local lowest = index - 10000
 	if lowest < 1 then lowest = 1 end
@@ -842,14 +848,35 @@ local function shown(store, id)
 	return store:display(id)
 end
 
+--- What a signature is built from: the declaring file's facts and, for its prose, its text. An
+--- open document hands over the tokens and annotations it already holds; a file no editor holds
+--- has only the signature workspace's record, and its text is read when the prose is asked for.
+---@class lye.engine.SignatureSource
+---@field sig lye.sig.Workspace
+---@field record lye.sig.File
+---@field functions lye.skeleton.Function[]
+---@field store lye.types.Store
+---@field text string?
+---@field tokens lye.lexer.Tokens?
+---@field annotations lye.doc.File?
+
 ---@param file lye.engine.File
+---@return lye.engine.SignatureSource?
+local function documentSource(file)
+	local ws = file.ws
+	if ws == nil or file.sigFile == nil then return nil end
+	return {
+		sig = ws.sig, record = file.sigFile, functions = file.skeleton.functions, store = file.store,
+		text = file.text, tokens = file.tokens, annotations = file.annotations,
+	}
+end
+
+---@param source lye.engine.SignatureSource
 ---@param only integer?
 ---@return table<string, lye.engine.Signature>
-local function buildSignatures(file, only)
-	local ws = file.ws
-	if ws == nil or file.sigFile == nil then return {} end
-	local store = file.store
-	local records = file.skeleton.functions
+local function buildSignatures(source, only)
+	local store = source.store
+	local records = source.functions
 	---@type table<string, lye.engine.Signature>
 	local out = {}
 	for fn = only or 1, only or #records do
@@ -860,7 +887,7 @@ local function buildSignatures(file, only)
 			local annotationReturnCount = columns.annotationReturnCount(record)
 			local docParams, docReturns, docOverloads
 			if annotationParamCount == 0 and annotationReturnCount == 0 then
-				local list = annotationsFor(file, record.start)
+				local list = annotationsFor(source, record.start)
 				local foundParams, foundReturns, foundOverloads = {}, {}, {}
 				for _, annotation in ipairs(list) do
 					if annotation.tag == "param" and annotation.name and annotation.name ~= "..." then
@@ -884,7 +911,7 @@ local function buildSignatures(file, only)
 					docParams, docReturns, docOverloads = foundParams, foundReturns, foundOverloads
 				end
 			end
-			local signature = sigApi.signatureOf(ws.sig, file.sigFile.index, fn)
+			local signature = sigApi.signatureOf(source.sig, source.record.index, fn)
 			local kernelParams = store:vecCount(1, signature)
 			local writtenCount = columns.paramCount(record)
 			local shownParams = {}
@@ -970,7 +997,7 @@ local function buildSignatures(file, only)
 				returns = #values > 0 and { type = values[1] } or nil,
 				values = #values > 0 and values or nil,
 				overloads = overloads,
-				doc = documentationOf(file, record.start),
+				doc = documentationOf(source, record.start),
 				deprecated = columns.annotationDeprecated(record) or nil,
 				nodiscard = columns.annotationNodiscard(record) or nil,
 				async = columns.annotationAsync(record) or nil,
@@ -998,18 +1025,18 @@ function SignatureTable.__index(self, name)
 	local index = rawget(self, NAME_KEY) --[[@as table<string, integer>]]
 	local fn = index[name]
 	if fn == nil then return nil end
-	local file = rawget(self, FILE_KEY) --[[@as lye.engine.File]]
+	local file = rawget(self, FILE_KEY) --[[@as lye.engine.SignatureSource]]
 	local built = buildSignatures(file, fn)[name]
 	rawset(self, name, built)
 	return built
 end
 
----@param file lye.engine.File
+---@param file lye.engine.SignatureSource
 ---@return table<string, lye.engine.Signature>
 local function lazySignatureTable(file)
 	local index = {}
 	local names = {}
-	local records = file.skeleton.functions
+	local records = file.functions
 	for fn = 1, #records do
 		local name = records[fn].name
 		if type(name) == "string" and name ~= "" then
@@ -1042,11 +1069,49 @@ end
 ---@param file lye.engine.File
 ---@return nil
 local function enrichSignatures(result, file)
-	if file.ws == nil or file.sigFile == nil then
+	local source = documentSource(file)
+	if source == nil then
 		result.signatures = {}
 		return
 	end
-	result.signatures = lazySignatureTable(file)
+	result.signatures = lazySignatureTable(source)
+end
+
+--- The signature tables of files no editor holds, one per signature record: a record is replaced
+--- when its file changes, so a stale table is never reached again.
+---@type table<lye.sig.File, table<string, lye.engine.Signature>>
+local recordSignatures = setmetatable({}, { __mode = "k" })
+
+--- The declared signature of a class member, with its prose: `Builder:build` read from whichever
+--- file declares it — this document first, then the files the class is declared in. Nil when no
+--- file declares a function under that name.
+---@param result lye.engine.Result
+---@param owner string the class name
+---@param field string
+---@return lye.engine.Signature?
+function engine.memberSignature(result, owner, field)
+	local dotted, colon = owner .. "." .. field, owner .. ":" .. field
+	local own = result.signatures
+	local found = own and (own[dotted] or own[colon])
+	if found ~= nil then return found end
+	local ws = holderOf(result)
+	if ws == nil or ws.sig == nil then return nil end
+	for _, declaring in ipairs(engine.typeFiles(result, owner)) do
+		local record = sigPersist.ensureFile(ws.sig, declaring.path)
+		if record ~= nil and not record.removed then
+			local table_ = recordSignatures[record]
+			if table_ == nil then
+				table_ = lazySignatureTable({
+					sig = ws.sig, record = record, functions = record.skeleton.functions,
+					store = record.store, text = record.text or fs.read(record.path) or nil,
+				})
+				recordSignatures[record] = table_
+			end
+			found = table_[dotted] or table_[colon]
+			if found ~= nil then return found end
+		end
+	end
+	return nil
 end
 
 ---@param result lye.engine.Result
