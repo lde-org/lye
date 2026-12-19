@@ -63,9 +63,24 @@ test.it("checks declared dependencies against the installed receipt", function()
 	test.equal(autosync.needsSync(ROOT), false, "a missing manifest declares no dependencies")
 end)
 
-ffi.cdef([[ int setenv(const char *name, const char *value, int overwrite); ]])
+ffi.cdef([[
+	int lye_test_setenv(const char *name, const char *value, int overwrite) __asm__("setenv");
+	int lye_test_putenv_s(const char *name, const char *value) __asm__("_putenv_s");
+]])
 
-test.skipIf(jit.os == "Windows")("does not run a failed sync again when the lockfile is only rewritten", function()
+--- Set a variable this process reads with `os.getenv`: POSIX `setenv`, the CRT's `_putenv_s` on
+--- Windows, where the empty value removes it.
+---@param name string
+---@param value string
+local function setEnv(name, value)
+	if jit.os == "Windows" then
+		ffi.C.lye_test_putenv_s(name, value)
+	else
+		ffi.C.lye_test_setenv(name, value, 1)
+	end
+end
+
+test.it("does not run a failed sync again when the lockfile is only rewritten", function()
 	-- `lde sync` rewrites the lockfile on every run. A failed sync that counted that rewrite as a
 	-- changed manifest started itself again, and its progress flickered without end.
 	local root = SCRATCH .. "/autosync-failing"
@@ -73,16 +88,28 @@ test.skipIf(jit.os == "Windows")("does not run a failed sync again when the lock
 	fs.mkdirAll(root .. "/target")
 	write(root .. "/lde.json", [[{ "dependencies": { "dep": "1" } }]])
 	write(root .. "/lde.lock", "{}\n")
+	-- The fake rewrites the lockfile byte for byte from a copy, as lde leaves it when nothing
+	-- changed; a shell's own `echo` would add `\r` on Windows and make it different content.
+	write(root .. "/lock-template", "{}\n")
 	local runs = root .. "/runs"
-	local fake = root .. "/fake-lde"
-	write(fake, "#!/bin/sh\necho run >> '" .. runs .. "'\nprintf '{}\\n' > lde.lock\necho 'sync failed'\nexit 1\n")
-	os.execute("chmod +x '" .. fake .. "'")
-	ffi.C.setenv("LYE_LDE", fake, 1)
+	local fake
+	if jit.os == "Windows" then
+		fake = root .. "/fake-lde.cmd"
+		local native = (root:gsub("/", "\\"))
+		write(fake, "@echo off\r\necho run>>\"" .. native .. "\\runs\"\r\n"
+			.. "copy /y \"" .. native .. "\\lock-template\" lde.lock >nul\r\necho sync failed\r\nexit /b 1\r\n")
+	else
+		fake = root .. "/fake-lde"
+		write(fake, "#!/bin/sh\necho run >> '" .. runs .. "'\ncp '" .. root .. "/lock-template' lde.lock\n"
+			.. "echo 'sync failed'\nexit 1\n")
+		os.execute("chmod +x '" .. fake .. "'")
+	end
+	setEnv("LYE_LDE", fake)
 	autosync.force(true)
 	---@return integer
 	local function runCount()
 		local text = fs.read(runs) or ""
-		local _, count = text:gsub("run\n", "")
+		local _, count = text:gsub("run", "")
 		return count
 	end
 	---@return boolean ok
@@ -107,5 +134,5 @@ test.skipIf(jit.os == "Windows")("does not run a failed sync again when the lock
 	test.equal(finish(), false)
 	test.equal(runCount(), 2)
 	autosync.force(false)
-	ffi.C.setenv("LYE_LDE", "", 1)
+	setEnv("LYE_LDE", "")
 end)

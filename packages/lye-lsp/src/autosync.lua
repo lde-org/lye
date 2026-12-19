@@ -103,14 +103,19 @@ local function enabled()
 	return package.loaded["lye-lexer.testing.setup"] == nil
 end
 
+local IS_WINDOWS = jit.os == "Windows"
+
 --- The lde executable on PATH, or nil. A shell alias is not one: no process can inherit it.
+--- Windows separates PATH entries with `;` and names the executable `lde.exe`.
 ---@return string?
 local function findLde()
 	local named = os.getenv("LYE_LDE")
 	if type(named) == "string" and named ~= "" and fs.exists(named) then return named end
 	local path = os.getenv("PATH") or ""
-	for dir in path:gmatch("[^:]+") do
-		local candidate = dir .. "/lde"
+	local entry = IS_WINDOWS and "[^;]+" or "[^:]+"
+	local name = IS_WINDOWS and "/lde.exe" or "/lde"
+	for dir in path:gmatch(entry) do
+		local candidate = dir .. name
 		if fs.exists(candidate) then return candidate end
 	end
 	return nil
@@ -178,6 +183,14 @@ end
 
 local STATUS_LINE = "LYE_SYNC_STATUS:"
 
+---@param value string
+---@return string
+local function shellQuote(value)
+	-- cmd.exe takes a double-quoted path with its own separators; `sh` a single-quoted word.
+	if IS_WINDOWS then return '"' .. value:gsub("/", "\\") .. '"' end
+	return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
 --- The sync command plus a status line after it. LuaJIT's `popen:close` answers success for a
 --- pipe regardless of the child's exit code, so the shell writes one sentinel line that cannot
 --- be confused with package output.
@@ -185,7 +198,14 @@ local STATUS_LINE = "LYE_SYNC_STATUS:"
 ---@param exe string
 ---@return string
 local function syncCommand(root, exe)
-	return string.format("cd %q && %q sync 2>&1; printf '\\n%s%%d\\n' $?", root, exe, STATUS_LINE)
+	if IS_WINDOWS then
+		-- cmd.exe expands `%errorlevel%` when it parses the line; `call` with an escaped name
+		-- defers it to after the sync. `&&` binds tighter than `&`, so a failed `cd` is the status.
+		return "cd /d " .. shellQuote(root) .. " && " .. shellQuote(exe) .. " sync 2>&1 & echo."
+			.. " & call echo " .. STATUS_LINE .. "%^errorlevel%"
+	end
+	return "cd " .. shellQuote(root) .. " && " .. shellQuote(exe) .. " sync 2>&1; printf '\\n"
+		.. STATUS_LINE .. "%d\\n' $?"
 end
 
 --- Run `lde sync` and capture everything it writes, so a server's stdout is never a progress

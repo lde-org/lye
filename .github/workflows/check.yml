@@ -13,9 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: lde-org/setup-lde@v2
+      - uses: lde-org/setup-lde@master
         with:
           version: nightly
+          toolchain: true
 
       - name: Sync every package
         # The self-check reads each package through its own target/: one never synced has no
@@ -35,16 +36,26 @@ jobs:
       - name: Persisted cache parity
         run: tools/cache-parity.sh --cache "$RUNNER_TEMP/lye-cache" --cold-output "$RUNNER_TEMP/lye-cold.out" "$PWD"
 
-  # Runs after the self-check so PRs and workflow_call callers get both.
   test:
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-22.04-arm
+          - macos-15-intel
+          - macos-15
+          - windows-latest
+          - windows-11-arm
     steps:
       - uses: actions/checkout@v4
 
-      - uses: lde-org/setup-lde@v2
+      - uses: lde-org/setup-lde@master
         with:
           version: nightly
+          toolchain: true
 
       - name: Run the test suite
         run: lde test --jobs 1
