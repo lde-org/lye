@@ -27,6 +27,15 @@ local valueOf = store.valueOf
 
 local displaying = {}
 local MAX_DESCRIBE = 220
+-- Whether a closed application of a computed alias prints the type it evaluates to rather than
+-- the application as written. Only `displayEvaluated` sets it.
+local evaluating = false
+-- The alias bodies whose applications are a computation: a reader wants the answer, not the
+-- expression. An alias for a shape (`Box<T> = { value: T }`) keeps its name.
+local COMPUTED = {
+	[KIND.conditional] = true, [KIND.operation] = true, [KIND.indexed] = true,
+	[KIND.keyof] = true, [KIND.mapped] = true, [KIND.template] = true, [KIND.alias] = true,
+}
 local UTILITY = { Partial = true, Required = true, Pick = true, Omit = true }
 
 ---@param text string
@@ -65,10 +74,21 @@ end
 ---@param id integer
 displayOf = function(st, id)
 	local typeKind = kindOf(st, id)
-		if typeKind == KIND.alias then
-			local name = textOf(st, id) --[[@as string]]
-			local argCount = Methods.aliasArgCount(st, id)
+	if typeKind == KIND.alias then
+		local name = textOf(st, id) --[[@as string]]
+		local argCount = Methods.aliasArgCount(st, id)
 		if argCount == 0 then return name end
+		if evaluating and not hasFlag(st, id, FLAG.OPAQUE) then
+			local body = store.declBodyOf(st, store.declOf(st, id))
+			-- An application whose arguments still name a type variable has no answer yet.
+			if body ~= 0 and COMPUTED[kindOf(st, body)] and not Methods.isSymbolic(st, id) then
+				local value = Methods.resolveValue(st, id)
+				local valueKind = kindOf(st, value)
+				if value ~= id and valueKind ~= KIND.alias and valueKind ~= KIND.unknown then
+					return display(st, value)
+				end
+			end
+		end
 		local parts = {}
 		for index = 1, argCount do
 			parts[index] = display(st, Methods.aliasArgAt(st, id, index))
@@ -274,10 +294,25 @@ local function describe(st, id)
 	return text
 end
 
+--- A type as a reader wants it in a message: an application of a computed alias whose arguments
+--- are all known prints what it evaluates to, `{ 1: 6 }` rather than `{ 1: WasmAdd<…> }`.
+---@param st lye.types.Store
+---@param id integer
+---@return string
+local function displayEvaluated(st, id)
+	local outer = evaluating
+	evaluating = true
+	local text = display(st, id)
+	evaluating = outer
+	return text
+end
+
 Methods.display = display
 Methods.describe = describe
+Methods.displayEvaluated = displayEvaluated
 
 return {
 	display = display,
 	describe = describe,
+	displayEvaluated = displayEvaluated,
 }

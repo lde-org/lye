@@ -122,7 +122,7 @@ test.it("widens an integral literal to number beside a written integer", functio
 		types.BOOLEAN
 	}))
 	test.equal(types.global:display(types.global:union({ types.global:numberLiteral(1), types.global:numberLiteral(2) })), "1|2", "two integral literals stay literal")
-	test.equal(types.global:widenLiterals(types.INTEGER), types.NUMBER, "widening a value read as integer reaches number")
+	test.equal(types.global:widenLiterals(types.INTEGER), types.INTEGER, "a written integer is not a literal and stays integer")
 end)
 test.it("substitutes a function's vararg type, not its overload count", function()
 	local T = types.global:extern("T")

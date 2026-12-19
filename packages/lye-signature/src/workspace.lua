@@ -504,6 +504,83 @@ local function stampTypeNameSetChange(ws, oldNames, newNames)
 	end
 end
 
+--- What a declared class's definition is made of, per class name: its own annotation (fields,
+--- generics, parents, index, the local it binds) and the functions bound to it as methods, which
+--- is what the declaration hash folds for it. Two texts that give a class the same key give it the
+--- same binding. The table writes a class gathers are not declarations; the learned-field input
+--- follows those.
+---@param skeleton lye.skeleton.Skeleton
+---@return table<string, string>
+local function classDeclKeys(skeleton)
+	---@type table<string, string[]>
+	local parts = {}
+	---@param name string
+	---@return string[]
+	local function partsOf(name)
+		local list = parts[name]
+		if list == nil then
+			list = {}
+			parts[name] = list
+		end
+		return list
+	end
+	for _, class in ipairs(skeleton.classes) do
+		local list = partsOf(class.name)
+		list[#list + 1] = class.declaredBy or ""
+		list[#list + 1] = class.interface and "interface" or ""
+		local annotated = class.annotatedLocal
+		list[#list + 1] = annotated ~= nil and (columns.fileLocalName(skeleton, annotated) or "") or ""
+		for _, field in ipairs(class.fields) do
+			list[#list + 1] = field.name
+			list[#list + 1] = field.type or ""
+			list[#list + 1] = field.optional and "?" or ""
+			list[#list + 1] = field.visibility or ""
+			list[#list + 1] = field.const and "const" or ""
+			list[#list + 1] = field.deprecated and "deprecated" or ""
+		end
+		for _, generic in ipairs(class.generics) do
+			list[#list + 1] = generic.name
+			list[#list + 1] = generic.constraintText or ""
+			list[#list + 1] = generic.pack and "..." or ""
+		end
+		for _, parent in ipairs(class.parents) do list[#list + 1] = parent end
+		if class.index then
+			list[#list + 1] = class.index.keyText
+			list[#list + 1] = class.index.valueText
+			list[#list + 1] = class.index.total and "!" or ""
+		end
+	end
+	for _, record in ipairs(skeleton.functions) do
+		local className = record.className
+		if className ~= nil then
+			local list = partsOf(className)
+			list[#list + 1] = record.name or ""
+			list[#list + 1] = record.isMethod and "m" or "f"
+			list[#list + 1] = tostring(record.sigHash or 0)
+			list[#list + 1] = tostring(record.returnsHash or 0)
+		end
+	end
+	local keys = {}
+	for name, list in pairs(parts) do keys[name] = table.concat(list, "\0") end
+	return keys
+end
+
+--- Whether two scanned name lists hold the same names: the discovery walk's list is what the name
+--- index is built from, so it decides as much as the skeleton's declarations do.
+---@param before string[]?
+---@param after string[]?
+---@return boolean
+local function sameNameList(before, after)
+	if before == nil or after == nil then return before == after end
+	if #before ~= #after then return false end
+	local held = {}
+	for index = 1, #before do held[before[index]] = true end
+	for index = 1, #after do
+		if not held[after[index]] then return false end
+	end
+	return true
+end
+
 ---@param ws lye.sig.Workspace
 ---@param file lye.sig.File
 ---@param old lye.sig.File?
@@ -667,7 +744,12 @@ local function sameTypeNames(before, after)
 	local beforeClasses, afterClasses = before.classes, after.classes
 	if #beforeClasses ~= #afterClasses then return false end
 	for index = 1, #beforeClasses do
-		if (beforeClasses[index] ).name ~= (afterClasses[index] --[[@as lye.skeleton.Class]]).name then return false end
+		local beforeClass, afterClass = beforeClasses[index], afterClasses[index]
+		if beforeClass == nil or afterClass == nil then return false end
+		if beforeClass.name ~= afterClass.name then return false end
+		-- Only a declared class is indexed by its name, so a class that becomes or stops being
+		-- one moves the index as much as a renamed one.
+		if declaredClass(beforeClass) ~= declaredClass(afterClass) then return false end
 	end
 	local beforeAliases, afterAliases = before.aliases or EMPTY_TYPES, after.aliases or EMPTY_TYPES
 	if #beforeAliases ~= #afterAliases then return false end
@@ -831,8 +913,12 @@ function workspace.setFile(ws, path, text, skeleton, tier, contentHash, loaded, 
 	-- recompute, which a body edit does not make happen. The declaration hash is part of that
 	-- guard: a class that keeps its name but loses a field still changes it, and reusing the type
 	-- ids and the query rows then would keep the field the new text no longer declares.
-	local sameTypes = old ~= nil and old.declHash == file.declHash
-		and sameTypeNames(old.skeleton, skeleton)
+	-- The workspace's name index holds names only. A declaration edit that keeps every name (a
+	-- module local added, a field type changed) leaves it alone, and with it every memoized
+	-- lookup of a type by name: bumping it re-ran every retained body in the file.
+	local sameNames = old ~= nil and sameTypeNames(old.skeleton, skeleton)
+		and sameNameList(old.typeNames, file.typeNames)
+	local sameTypes = sameNames and old.declHash == file.declHash
 	if sameTypes then
 		file.classId, file.aliasId = old.classId, old.aliasId
 		-- A body edit leaves the declarations alone (declHash unchanged), so the class and alias
@@ -890,14 +976,14 @@ function workspace.setFile(ws, path, text, skeleton, tier, contentHash, loaded, 
 			end
 		end
 	end
-	if not sameTypes and old ~= nil then
+	if not sameNames and old ~= nil then
 		-- An edited declaration can drop or move a name, so the workspace-wide index is rebuilt.
 		rebuildTypeIndex(ws)
 	else
 		-- A new file only adds names: folding them in costs its own declarations, not every file's.
 		indexFileTypes(ws, file)
 	end
-	if not sameTypes then
+	if not sameNames then
 		-- A name that appears, moves or disappears changes the workspace-wide type index; any
 		-- memoized lookup that used it must recompute, and duplicate hints describe the old map.
 		query.setInput(ws, query.I_TYPENAME, 0, 0, ws.revision)
@@ -906,23 +992,33 @@ function workspace.setFile(ws, path, text, skeleton, tier, contentHash, loaded, 
 	if old ~= nil and old.declHash ~= file.declHash then
 		-- A declaration edit can change what a class definition means (a field, a method, a table
 		-- write) while the class's type id, and so every reader's dependency key, stays the same.
-		-- Stamp the class binding changed for every class either text declared, in both key
-		-- spaces, so a retained check that read it runs again; the binding itself rebuilds on the
-		-- class-set input this declaration change invalidated above.
+		-- Stamp the class binding changed, in both key spaces, for every class whose definition
+		-- differs between the texts, so a retained check that read it runs again; the binding
+		-- itself rebuilds on the class-set input this declaration change invalidated above. A
+		-- declaration elsewhere (a module local, an alias) leaves a class's readers alone: marking
+		-- every class re-ran every body of the file on any top-level edit.
+		local before = classDeclKeys(old.skeleton)
+		local after = classDeclKeys(skeleton)
 		---@param record lye.sig.File
-local function markClasses(record)
+		---@param keys table<string, string>
+		---@param other table<string, string>
+		local function markClasses(record, keys, other)
 			local classes = record.skeleton.classes
 			for classIndex = 1, #classes do
 				local class = classes[classIndex]
 				if class.declaredBy == "annotation" or class.annotatedLocal ~= nil then
-					query.markChanged(ws, query.Q_CLASSFIELDS, 0, ws.store:nameId(class.name))
+					if keys[class.name] ~= other[class.name] then
+						query.markChanged(ws, query.Q_CLASSFIELDS, 0, ws.store:nameId(class.name))
+					end
 				else
+					-- A class the program built from a table is defined by that table's writes,
+					-- which this key does not follow.
 					query.markChanged(ws, query.Q_CLASSFIELDS, file.index, classIndex)
 				end
 			end
 		end
-		markClasses(old)
-		markClasses(file)
+		markClasses(old, before, after)
+		markClasses(file, after, before)
 		-- A packed entry's dependency on a required module is its export answer. A class field
 		-- edit keeps the exported class id (and so the export key) while changing what readers
 		-- of that module may read, so mark the export changed as well.

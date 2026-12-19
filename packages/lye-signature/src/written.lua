@@ -14,6 +14,8 @@ local query = require("lye-signature.query")
 local selfTypes = require("lye-signature.self_type")
 local typeParse = require("lye-types.parse")
 local signatureState = require("lye-signature.state")
+local doc = require("lye-doc")
+local fmt = require("lye-types.format")
 
 ---@class lye.sig.WrittenApi
 local written = {}
@@ -176,14 +178,34 @@ local function auditFunction(ws, file, recordFile, record)
 	for _ = 1, #parents do context.popFrame() end
 end
 
+--- A `---@class` modifier the doc reader kept but lye does not know. The class still declares
+--- its name; the unknown word is the annotation's own finding.
+---@param ws lye.sig.Workspace
+---@param file integer
+---@param text string?
+---@return nil
+local function auditClassModifiers(ws, file, text)
+	if text == nil then return end
+	if not text:find("@class%s*%(") and not text:find("@interface%s*%(") then return end
+	for _, annotation in ipairs(doc.parse(text).annotations) do
+		local modifier = annotation.tag == "class" and annotation.classModifier or nil
+		if modifier ~= nil and modifier ~= "exact" and modifier ~= "partial" then
+			query.report(ws, file, "invalid-annotation", annotation.start, annotation.stop,
+				"invalid class modifier " .. fmt.code(modifier), query.Q_FILE_DIAGS, query.CHUNK_OWNER)
+		end
+	end
+end
+
 --- Parse a file's declaration-level written types so their findings exist in every run.
 ---@param ws lye.sig.Workspace
 ---@param file integer
 ---@return nil
 function written.audit(ws, file)
 	local record = ws.files[file]
-	local skeleton = record and record.skeleton
+	if record == nil then return end
+	local skeleton = record.skeleton
 	if skeleton == nil then return end
+	auditClassModifiers(ws, file, record.text)
 	auditClasses(ws, file, skeleton)
 	auditAliases(ws, file, skeleton)
 	for fn = 1, #skeleton.functions do

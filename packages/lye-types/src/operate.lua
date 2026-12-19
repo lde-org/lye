@@ -86,6 +86,33 @@ local ARITHMETIC_RESULT = {
 	["+"] = add, ["-"] = subtract, ["*"] = multiply, ["/"] = divide, ["%"] = modulo, ["^"] = power,
 }
 
+---@param a number
+---@param b number
+---@return boolean
+local function less(a, b) return a < b end
+---@param a number
+---@param b number
+---@return boolean
+local function lessEqual(a, b) return a <= b end
+---@param a number
+---@param b number
+---@return boolean
+local function greater(a, b) return a > b end
+---@param a number
+---@param b number
+---@return boolean
+local function greaterEqual(a, b) return a >= b end
+local ORDER_RESULT = { ["<"] = less, ["<="] = lessEqual, [">"] = greater, [">="] = greaterEqual }
+
+---@param st lye.types.Store
+---@param id integer
+---@return boolean
+local function isLiteral(st, id)
+	local typeKind = kindOf(st, id)
+	return typeKind == KIND.numberLiteral or typeKind == KIND.stringLiteral
+		or typeKind == KIND.booleanLiteral or typeKind == KIND["nil"]
+end
+
 ---@param value number
 ---@return boolean
 local function isFiniteNumber(value)
@@ -189,8 +216,10 @@ local function operation(st, op, left, right)
 	-- An operand may be a deferred alias application: `Dec<M[At]>` reaches the operator before
 	-- anything else has asked for its body. Fold it first, or a numeric argument stays an
 	-- application row and the operator answers `unknown`.
-	left = store.Methods.resolveValue(st, left)
-	right = right ~= 0 and store.Methods.resolveValue(st, right) or 0
+	-- An application that still names a type variable waits for substitution: expanding a
+	-- recursive one (`1 + Down<N - 1>`) in its own body would never reach a base case.
+	if not substitute.isSymbolic(st, left) then left = store.Methods.resolveValue(st, left) end
+	if right ~= 0 and not substitute.isSymbolic(st, right) then right = store.Methods.resolveValue(st, right) end
 	if utility.isUtility(op) then
 		local applied = utility.apply(st, op, left, right)
 		if applied ~= nil then return applied end
@@ -221,6 +250,19 @@ local function operation(st, op, left, right)
 			return st:stringType()
 		end
 		return st:mutableUnknown()
+	end
+	if op == "==" or op == "~=" then
+		-- Two literals are equal exactly when they are the same literal type.
+		if isLiteral(st, left) and isLiteral(st, right) then
+			return st:booleanLiteral(st:equal(left, right) == (op == "=="))
+		end
+		return st:booleanType()
+	end
+	if ORDER_RESULT[op] then
+		if leftNumber ~= nil and rightNumber ~= nil then
+			return st:booleanLiteral(ORDER_RESULT[op](leftNumber, rightNumber))
+		end
+		return st:booleanType()
 	end
 	if leftNumber ~= nil and rightNumber ~= nil and ARITHMETIC_RESULT[op] then
 		local folded = ARITHMETIC_RESULT[op](leftNumber, rightNumber)
@@ -350,6 +392,7 @@ local function literalKind(st, text)
 end
 
 local EXPRESSION_PRECEDENCE = {
+	["=="] = 0, ["~="] = 0, ["<"] = 0, ["<="] = 0, [">"] = 0, [">="] = 0,
 	[".."] = 1, ["+"] = 2, ["-"] = 2, ["*"] = 3, ["/"] = 3, ["%"] = 3, ["^"] = 4,
 }
 

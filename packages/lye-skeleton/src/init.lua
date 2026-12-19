@@ -52,6 +52,7 @@ skeleton.REF = REF
 ---@field constraintText string?
 ---@field defaultText string? the type an omitted argument takes
 ---@field pack boolean? a pack variable (`A...`): it stands for a list of types
+---@field ["const"] boolean? a `const` parameter: a call keeps the literal it binds
 
 ---@class lye.skeleton.Param
 ---@field name string
@@ -2467,18 +2468,43 @@ local function buildClasses()
 		local raw = state.text:sub(annotation.start, annotation.stop)
 		return raw:match("@class%s+([%w_%._%-%*]+)") or fallback
 	end
+	-- The class the `---@field` and `---@operator` lines below belong to: the one declared last,
+	-- which is not the one created last when a class is declared a second time.
+	---@type lye.skeleton.Class?
+	local current = nil
 	for _, annotation in ipairs(state.annotations) do
 		if annotation.tag == "class" and annotation.name then
 			local className = annotation.name
 			local class = classRecord(writtenClassName(annotation, className))
-			class.start = annotation.start
-			class.stop = annotation.stop
-			class.declaredBy = "annotation"
+			local generics, parents, parentStarts, parentStops = annotationText.classShape(annotation, state.text)
+			if class.declaredBy ~= "annotation" then
+				class.start = annotation.start
+				class.stop = annotation.stop
+				class.declaredBy = "annotation"
+				class.generics, class.parents, class.parentStarts, class.parentStops =
+					generics, parents, parentStarts, parentStops
+			else
+				-- A second declaration adds to the first, as the doc reader merges it: its fields
+				-- join the class, a parameter list it writes replaces the first's, and its parents
+				-- are added to those already declared.
+				if #generics > 0 then class.generics = generics end
+				for index = 1, #parents do
+					local parent = parents[index]
+					local seen = false
+					for held = 1, #class.parents do
+						if class.parents[held] == parent then seen = true; break end
+					end
+					if not seen then
+						class.parents[#class.parents + 1] = parent
+						class.parentStarts[#class.parentStarts + 1] = parentStarts[index]
+						class.parentStops[#class.parentStops + 1] = parentStops[index]
+					end
+				end
+			end
 			if annotation.interface then class.interface = true end
-			class.generics, class.parents, class.parentStarts, class.parentStops =
-				annotationText.classShape(annotation, state.text)
+			current = class
 		elseif annotation.tag == "operator" then
-			local class = classOrder[#classOrder]
+			local class = current
 			if class and class.declaredBy == "annotation" then
 				local written = annotationText.trimText(annotation.typeText or annotation.type or annotation.text or "")
 				local op, params, result = written:match("^([%w_]+)%s*%((.-)%)%s*:%s*(.+)$")
@@ -2498,7 +2524,7 @@ local function buildClasses()
 		elseif annotation.tag == "deprecated" then
 			pendingDeprecated = true
 		elseif annotation.tag == "field" and annotation.name then
-			local class = classOrder[#classOrder]
+			local class = current
 			if class and class.declaredBy == "annotation" then
 				local name = annotation.name
 				local typeText = annotation.typeText or annotation.type or ""
@@ -4220,14 +4246,16 @@ local function declarationFold(functions, locals, requires, globals, aliases, cl
 				declLo, declHi = mixText(declLo, declHi, generic.constraintText)
 				declLo, declHi = mixText(declLo, declHi, generic.defaultText)
 				declLo, declHi = mixText(declLo, declHi, generic.pack and "..." or "")
+				declLo, declHi = mixText(declLo, declHi, generic.const and "const" or "")
 			end
 		else
 			for genericIndex = 1, columns.annotationGenericCount(record) do
-				local name, constraint, default, pack = columns.annotationGeneric(record, genericIndex)
+				local name, constraint, default, pack, isConst = columns.annotationGeneric(record, genericIndex)
 				declLo, declHi = mixText(declLo, declHi, name)
 				declLo, declHi = mixText(declLo, declHi, constraint)
 				declLo, declHi = mixText(declLo, declHi, default)
 				declLo, declHi = mixText(declLo, declHi, pack and "..." or "")
+				declLo, declHi = mixText(declLo, declHi, isConst and "const" or "")
 			end
 		end
 	end

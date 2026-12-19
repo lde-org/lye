@@ -246,6 +246,7 @@ end
 ---@return integer parents
 ---@return integer[] genericIds
 ---@return integer implicitSelf
+---@return table<string, boolean>? consts the generics written `const T`
 local function pushSignatureScope(ws, file, record, start, stop)
 	local recordFile = ws.files[file] --[[@as lye.sig.File]]
 	local skeleton = recordFile.skeleton
@@ -303,9 +304,15 @@ local function pushSignatureScope(ws, file, record, start, stop)
 	end
 
 	local genericIds = {}
+	---@type table<string, boolean>?
+	local consts = nil
 	local writtenGenericCount = columns.annotationGenericCount(record)
 	for index = 1, writtenGenericCount do
-		local name, constraintText, _, pack = columns.annotationGeneric(record, index)
+		local name, constraintText, _, pack, isConst = columns.annotationGeneric(record, index)
+		if isConst then
+			consts = consts or {}
+			consts[name] = true
+		end
 		local constraint = 0
 		if constraintText then
 			constraint = context.parseQuiet(constraintText, start, stop) or 0
@@ -314,7 +321,7 @@ local function pushSignatureScope(ws, file, record, start, stop)
 		genericIds[#genericIds + 1] = id
 		context.addGeneric(ws.store:nameId(name), id)
 	end
-	return #parents, genericIds, implicitSelf
+	return #parents, genericIds, implicitSelf, consts
 end
 
 --- Pop a function's parse frame and its enclosing frames.
@@ -798,7 +805,7 @@ local function compute(ws, file, subKey)
 	local record = skeleton.functions[subKey]
 	if not record then return ws.held[ws.errorUnknown] --[[@as integer]] end
 	local start, stop = record.start, record.stop
-	local parentCount, genericIds, implicitSelf = pushSignatureScope(ws, file, record, start, stop)
+	local parentCount, genericIds, implicitSelf, consts = pushSignatureScope(ws, file, record, start, stop)
 
 	local overloads = {}
 	local overloadInfos = {}
@@ -1052,6 +1059,7 @@ local function compute(ws, file, subKey)
 		isVariadic = record.isVararg,
 		variadic = vararg,
 		generics = genericIds,
+		consts = consts,
 		overloads = #overloads > 0 and overloads or nil,
 		isSpread = spread,
 		predicates = predicates,
@@ -1304,20 +1312,21 @@ function annotate.declaredReturn(ws, file, fn)
 	return values[1] or 0
 end
 
----@type fun(ws: lye.sig.Workspace, file: integer, classIndex: integer): integer
+---@type fun(ws: lye.sig.Workspace, file: integer, classIndex: integer): integer, boolean
 local buildClassDefinition
 
 ---@param ws lye.sig.Workspace
 ---@param file integer
 ---@param classIndex integer
----@return integer
+---@return integer classId
+---@return boolean changed whether the row says something other than when it was last built
 function buildClassDefinition(ws, file, classIndex)
 	query.get(ws, query.Q_DECLS, file, 0)
 	local recordFile = ws.files[file] --[[@as lye.sig.File]]
 	local skeleton = recordFile.skeleton
 	local class = skeleton.classes[classIndex]
 	local classId = recordFile.classId[classIndex]
-	if not class or not classId then return ws.held[ws.errorUnknown] --[[@as integer]] end
+	if not class or not classId then return ws.held[ws.errorUnknown] --[[@as integer]], true end
 	-- The declaration set supplies every member's field names; the caller (Q_CLASSFIELDS) has
 	-- already selected the primary file/class this definition is built for.
 	local fieldsApi = signatureState.get("fields")
@@ -1563,7 +1572,38 @@ function buildClassDefinition(ws, file, classIndex)
 	ws.store:defineClass(classId, fields, parents, indexSignature, genericNames, meta, ws.instance)
 	ws.store:markLazyFields(classId, ws, file, classIndex)
 	context.popFrame()
-	return classId
+	-- What the row now says, so a rebuild that says the same thing is not reported as a change:
+	-- the member names, their flags, the parents, the index and the generics. Member types are
+	-- answered per field (Q_FIELD), each with its own key, so they are not part of this.
+	local print = {}
+	for index = 1, #names do
+		local name = names[index]
+		local flags = meta[name]
+		print[#print + 1] = name
+		if flags ~= nil then
+			print[#print + 1] = (flags.deprecated and "d" or "") .. (flags.visibility or "")
+				.. (flags.optional and "?" or "") .. (flags.const and "c" or "")
+		end
+	end
+	print[#print + 1] = "|"
+	for index = 1, #parents do print[#print + 1] = tostring(ws.store:canonicalKey(parents[index])) end
+	print[#print + 1] = "|"
+	for index = 1, #genericNames do print[#print + 1] = genericNames[index] end
+	if indexSignature ~= nil then
+		print[#print + 1] = "|"
+		print[#print + 1] = tostring(ws.store:canonicalKey(indexSignature.keyType))
+		print[#print + 1] = tostring(ws.store:canonicalKey(indexSignature.type))
+		print[#print + 1] = indexSignature.total and "!" or ""
+	end
+	local text = table.concat(print, "\0")
+	local prints = ws.classPrints
+	if prints == nil then
+		prints = {}
+		ws.classPrints = prints
+	end
+	local changed = prints[classId] ~= text
+	prints[classId] = text
+	return classId, changed
 end
 
 --- The findings a class's interface parents give it. A class requirement is a property of the
@@ -1775,7 +1815,7 @@ local function buildClassFields(ws, file, subKey)
 			end
 		end
 		query.get(ws, query.Q_DECLS, file, 0)
-		return buildClassDefinition(ws, file, subKey)
+		return (buildClassDefinition(ws, file, subKey))
 	end
 	local name = ws.store:nameText(subKey) or require("lye-types.names").nameText(subKey)
 	if name == nil then return ws.held[ws.errorUnknown] end
@@ -1794,14 +1834,16 @@ local function buildClassFields(ws, file, subKey)
 	end
 	if primary ~= nil then
 		for index = 1, #set do query.get(ws, query.Q_DECLS, set[index].file, 0) end
-		local binding = buildClassDefinition(ws, primary.file, primary.class)
+		local binding, changed = buildClassDefinition(ws, primary.file, primary.class)
 		-- The class row keeps its type id when a declaring file re-registers: the id is keyed by
 		-- the declaration, not by the text that defined it. A definition rebuilt with fewer
 		-- fields (an annotation edit removed one) therefore answers the same id, and a reader
 		-- that memoized an answer from the previous fields, or a check that recorded that id as
-		-- its dependency, would keep it. Stamp the rebuilt binding changed: readers revalidate
-		-- the answer on the version, not on the nominal id that stayed the same.
-		query.markChanged(ws, query.Q_CLASSFIELDS, 0, subKey)
+		-- its dependency, would keep it. Stamp the rebuilt binding changed when what it says
+		-- moved: readers revalidate on the version, not on the nominal id that stayed the same.
+		-- A rebuild that says the same thing (a module local added elsewhere in the file) is not
+		-- a change, or every reader in the file would check again.
+		if changed then query.markChanged(ws, query.Q_CLASSFIELDS, 0, subKey) end
 		return binding
 	end
 	-- A declaration whose set is not resolvable yet is not "no class": a 0 here is indistinguishable

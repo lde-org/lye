@@ -1474,6 +1474,44 @@ local function explainClassField(st, id, name, depth)
 	return nil
 end
 
+--- What `target` holds under `name`: the field's declared type, and whether the target also
+--- takes names it does not declare (an index signature, an interface, a C object, a type that
+--- is not a shape). An intersection holds what any member holds, as every member's type at once.
+---@param st lye.types.Store
+---@param target integer
+---@param name string
+---@param depth integer
+---@return integer? wanted
+---@return boolean open
+local function roomFor(st, target, name, depth)
+	if depth > 16 then return nil, true end
+	target = explainUnalias(st, target)
+	local targetKind = kindOf(st, target)
+	if targetKind == KIND.intersection then
+		local wanted, count, open = {}, 0, false
+		for index = 1, vecCount(st, 1, target) do
+			local one, oneOpen = roomFor(st, vecAt(st, 1, target, index), name, depth + 1)
+			if one then
+				count = count + 1
+				wanted[count] = one
+			end
+			if oneOpen then open = true end
+		end
+		if count == 0 then return nil, open end
+		return st:intersection(wanted, count), open
+	end
+	if targetKind ~= KIND.class and targetKind ~= KIND.object then return nil, true end
+	local isClass = targetKind == KIND.class
+	if isClass and hasFlag(st, target, FLAG.INTERFACE) then return nil, true end
+	local wanted
+	if isClass then
+		wanted = explainClassField(st, target, name, 0)
+	else
+		wanted = fieldFind(st, target, name)
+	end
+	return wanted, indexOf(st, target) ~= nil or (isClass and isCObject(st, target))
+end
+
 --- The path to a nested literal, extended by the field that holds it.
 ---@param st lye.types.Store
 ---@param path integer[]?
@@ -1709,9 +1747,18 @@ explainInto = function(st, source, target, fresh, depth, path)
 		return best
 	end
 	if targetKind == KIND.intersection then
+		-- Each member is explained without its own excess rule: a field another member declares
+		-- is not extra. Excess is decided against the intersection as a whole.
 		for index = 1, vecCount(st, 1, target) do
-			local reason = explainInto(st, source, vecAt(st, 1, target, index), fresh, depth + 1, path)
+			local reason = explainInto(st, source, vecAt(st, 1, target, index), false, depth + 1, path)
 			if reason then return reason end
+		end
+		if fresh then
+			for position = 1, fieldCount(st, source) do
+				local name = fieldNameAt(st, source, position)
+				local present, open = roomFor(st, target, name, 0)
+				if present == nil and not open then return explainExcess(st, name, target, path) end
+			end
 		end
 		return nil
 	end
@@ -1795,21 +1842,12 @@ explainInto = function(st, source, target, fresh, depth, path)
 
 	-- A fresh literal may not carry a field the declared type does not have. A target with an
 	-- index signature promises what extra fields hold, so it accepts them.
+	-- An interface promises a shape, not a closed one: extra members do not break it.
 	if fresh then
-		-- An interface promises a shape, not a closed one: extra members do not break it.
-		local openInterface = isClass and hasFlag(st, target, FLAG.INTERFACE)
-		if index == nil and not isC and not openInterface then
-			local count = fieldCount(st, source)
-			for position = 1, count do
-				local name = fieldNameAt(st, source, position)
-				local present
-				if isClass then
-					present = explainClassField(st, target, name, 0)
-				else
-					present = fieldFind(st, target, name)
-				end
-				if present == nil then return explainExcess(st, name, target, path) end
-			end
+		for position = 1, fieldCount(st, source) do
+			local name = fieldNameAt(st, source, position)
+			local present, open = roomFor(st, target, name, 0)
+			if present == nil and not open then return explainExcess(st, name, target, path) end
 		end
 	end
 	return nil
@@ -1841,28 +1879,16 @@ local function hasExcess(st, source, target, depth)
 		end
 		return false
 	end
-	if targetKind == KIND.intersection then
-		for index = 1, vecCount(st, 1, target) do
-			if hasExcess(st, source, vecAt(st, 1, target, index), depth + 1) then return true end
-		end
+	-- An intersection is judged whole: a field one member lacks may be another member's.
+	if targetKind ~= KIND.class and targetKind ~= KIND.object and targetKind ~= KIND.intersection then
 		return false
 	end
-	if targetKind ~= KIND.class and targetKind ~= KIND.object then return false end
-	local isClass = targetKind == KIND.class
-	-- Extra members are exactly what a structural interface accepts.
-	if isClass and hasFlag(st, target, FLAG.INTERFACE) then return false end
-	local closed = indexOf(st, target) == nil and not (isClass and isCObject(st, target))
 	local count = fieldCount(st, source)
 	for position = 1, count do
 		local name = fieldNameAt(st, source, position)
-		local wanted
-		if isClass then
-			wanted = explainClassField(st, target, name, 0)
-		else
-			wanted = fieldFind(st, target, name)
-		end
+		local wanted, open = roomFor(st, target, name, 0)
 		if wanted == nil then
-			if closed then return true end
+			if not open then return true end
 		else
 			local have = fieldTypeAt(st, source, position)
 			if access.isInferredShape(st, have) and hasExcess(st, have, wanted, depth + 1) then

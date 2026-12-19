@@ -75,6 +75,24 @@ function textLib.splitAt(source, separator)
 	return splitTopLevel(source, separator)
 end
 
+local COMPARISONS = { ["=="] = true, ["~="] = true, ["<="] = true, [">="] = true }
+
+--- The comparison operator at `at`, written with a space on each side: `A < B` is a comparison,
+--- while `Box<A>` and `Map<K, V> | X` are brackets. Mirrors lye-types' scanner.
+---@param source string
+---@param at integer
+---@return string?
+local function comparisonAt(source, at)
+	if source:byte(at - 1) ~= 32 then return nil end
+	local two = source:sub(at, at + 1)
+	if COMPARISONS[two] and source:byte(at + 2) == 32 then return two end
+	local one = source:sub(at, at)
+	if (one == "<" or one == ">") and source:byte(at + 1) == 32 then return one end
+	return nil
+end
+
+textLib.comparisonAt = comparisonAt
+
 ---@param source string
 ---@return integer?
 function textLib.typeEndScan(source)
@@ -94,7 +112,11 @@ function textLib.typeEndScan(source)
 			quote = char
 		else
 			if char == "-" and source:sub(at + 1, at + 1) == "-" then return at - 1 end
-			if char == "<" or char == "{" or char == "(" or char == "[" then
+			local comparison = comparisonAt(source, at)
+			if comparison then
+				-- The operator and its right operand belong to this type.
+				at += #comparison
+			elseif char == "<" or char == "{" or char == "(" or char == "[" then
 				depth += 1
 			elseif char == ">" or char == "}" or char == ")" or char == "]" then
 				depth -= 1
@@ -105,6 +127,7 @@ function textLib.typeEndScan(source)
 				local left = source:sub(1, at - 1)
 				local expression = rest:match("^%.%.%s") ~= nil or rest:match("^[%+%-%*/%%%^]%s") ~= nil
 					or left:match("%s%.%.$") ~= nil or left:match("%s[%+%-%*/%%%^]$") ~= nil
+					or comparisonAt(source, at + 1) ~= nil
 				if not (conditional or CONTINUES[before] or (after and CONTINUES[after]) or expression) then
 					return at - 1
 				end

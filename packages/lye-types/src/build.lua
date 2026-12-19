@@ -595,6 +595,44 @@ local function unionPair(st, x, y)
 	return unionSlow(st, pair, 2)
 end
 
+--- Declared shapes meet field by field: `{ a: A } & { b: B }` is `{ a: A, b: B }`, so a read or a
+--- literal meets one closed shape instead of each part missing the other's fields. A shared name
+--- holds both types at once. Two index signatures do not combine into one, so those stay apart.
+---@param st lye.types.Store
+---@param kept integer the canonical members at the front of `flat`
+---@return integer? merged nil when fewer than two shapes can merge
+local function mergeShapes(st, kept)
+	local shapes, others = {}, {}
+	for index = 1, kept do
+		local member = flat[index] --[[@as integer]]
+		if kindOf(st, member) == KIND.object and band(flagsOf(st, member), FLAG.INFERRED) == 0 then
+			shapes[#shapes + 1] = member
+		else
+			others[#others + 1] = member
+		end
+	end
+	if #shapes < 2 then return nil end
+	local fields, signature = {}, nil
+	for position = 1, #shapes do
+		local shape = shapes[position]
+		local one = store.indexOf(st, shape)
+		if one then
+			if signature then return nil end
+			signature = one
+		end
+		for field = 1, store.fieldCount(st, shape) do
+			local name = store.fieldNameAt(st, shape, field)
+			local value = store.fieldTypeAt(st, shape, field)
+			local held = fields[name]
+			fields[name] = held and st:intersection({ held, value }) or value
+		end
+	end
+	local merged = st:object(fields, signature)
+	if #others == 0 then return merged end
+	others[#others + 1] = merged
+	return st:intersection(others)
+end
+
 --- `error` absorbs an intersection as it does a union; `never` and `any` decide it; `unknown` is
 --- the identity.
 ---@param st lye.types.Store
@@ -625,6 +663,8 @@ local function intersectionOf(st, members, count)
 	sortFlat(st, kept)
 	kept = dedupeFlat(kept)
 	if kept == 1 then return flat[1] --[[@as integer]] end
+	local merged = mergeShapes(st, kept)
+	if merged then return merged end
 	return internFlat(st, KIND.intersection, kept)
 end
 

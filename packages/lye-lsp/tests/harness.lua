@@ -18,6 +18,7 @@ local fs = require("fs")
 ---@field label string
 ---@field code string?
 ---@field message string?
+---@field range lye.test.HarnessRange? where a diagnostic sits
 ---@class lye.test.HarnessCompletionItem
 ---@field label string
 ---@class lye.test.HarnessSignature

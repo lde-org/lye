@@ -46,6 +46,13 @@ function phase.entries(reporter, path, source, entries)
 	-- when no policy names it, which is why the policy is applied even when it is nil.
 	local policy = config.policy(config.forFile(path))
 	entries = directives.apply(entries, source, nil, policy)
+	-- The passes that find them run one after another (calls, fields, operators), so a file's
+	-- findings arrive grouped by pass. A reader goes down the file.
+	table.sort(entries, function(a, b)
+		if a.start ~= b.start then return a.start < b.start end
+		if (a.stop or a.start) ~= (b.stop or b.start) then return (a.stop or a.start) < (b.stop or b.start) end
+		return a.message < b.message
+	end)
 	for _, entry in ipairs(entries) do
 		index = index or position.buildLineIndex(source)
 		local line, character = position.toPosition(source, index, entry.start, position.UTF8)

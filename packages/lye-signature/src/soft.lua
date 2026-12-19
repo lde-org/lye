@@ -1941,6 +1941,12 @@ local function evalCall(state, node)
 		elseif dialect == "load" then
 			typed = ffiDialect.callOfLiteral(ws, file, "ffi.load", "")
 		end
+	elseif dialect == "metatype" then
+		-- `ffi.metatype("P", PM)` answers the ctype of the class the file associates with `P`,
+		-- the same value `ffi.typeof("P")` has once the metatype is set.
+		local first = listAt(skeleton, root, node, 1)
+		local written = first ~= 0 and kindAt(skeleton, root, first) == EXPR.stringLiteral and textAt(skeleton, root, first) or nil
+		if written then typed = ffiDialect.callOfLiteral(ws, file, "ffi.typeof", written) end
 	end
 	if typed == 0 and (dialect == "cast" or dialect == "new") then
 		local first = listAt(skeleton, root, node, 1)
@@ -2710,10 +2716,21 @@ function soft.localSummaryType(ws, file, declaring, refIndex)
 			local shape = signatureState.get("fields").tableShapeOf(ws, file, tableIndex)
 			-- The shape already joins the literal fields with every write made on the
 			-- path that returns the table, so it is the value the constructor returns.
-			-- A write inside a branch can leave the field absent, so those stay a union
-			-- of the init and the written values, as before.
+			-- A write inside a branch can leave the field absent, so a table with one returns
+			-- its written fields as optional beside the literal's own.
 			local tableRecord = ws.files[file] and (ws.files[file] --[[@as lye.sig.File]]).skeleton.tables[tableIndex]
-			if shape ~= 0 and tableRecord and tableRecord.definite then
+			if shape ~= 0 and tableRecord and not tableRecord.definite and #tableRecord.writes > 0 then
+				local literal = {}
+				for index = 1, #tableRecord.fields do literal[tableRecord.fields[index]] = true end
+				local built = {}
+				for field = 1, ws.store:fieldCount(shape) do
+					local name = ws.store:fieldNameAt(shape, field)
+					local held = ws.store:fieldTypeAt(shape, field)
+					if not literal[name] then held = ws.store:union2(held, ws.store:nilType()) end
+					built[name] = held
+				end
+				result = objectFields(ws.store, built, ws.store:indexOf(shape), types.FLAG.INFERRED)
+			elseif shape ~= 0 and tableRecord and tableRecord.definite then
 				if tableRecord.metatable then
 					-- `setmetatable(t, mt)` may answer names through `__index`, so the
 					-- built shape is open, not the closed constructor shape.

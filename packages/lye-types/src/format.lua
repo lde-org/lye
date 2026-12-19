@@ -66,13 +66,13 @@ function fmt.typeText(text)
 	return text
 end
 
---- The backticked, shortened display of a type id.
+--- The backticked, shortened display of a type id, with computed aliases evaluated.
 ---@param store lye.types.Store
 ---@param id integer
 ---@return string
 function fmt.type(store, id)
 	if id == nil or id == 0 then return "" end
-	return "`" .. fmt.typeText(store:display(id)) .. "`"
+	return "`" .. fmt.typeText(store:displayEvaluated(id)) .. "`"
 end
 
 --- An identifier, type or operator in backticks.

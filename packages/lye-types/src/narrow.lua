@@ -564,13 +564,17 @@ end
 ---@param st lye.types.Store
 ---@param id integer
 ---@return integer
+local function widenLiteral(st, id)
+	return access.baseOfLiteral(st, id) or id
+end
+
+--- A literal's base, and `integer` as `number`: the kinds a mutable local may come to hold.
+---@param st lye.types.Store
+---@param id integer
+---@return integer
 local function widenOne(st, id)
-	local typeKind = kindOf(st, id)
-	local base = access.baseOfLiteral(st, id)
-	if base then return base end
-	if typeKind == KIND.integer then return st:numberType() end
-	if typeKind == KIND.never then return st:neverType() end
-	return id
+	if kindOf(st, id) == KIND.integer then return st:numberType() end
+	return widenLiteral(st, id)
 end
 
 ---@param st lye.types.Store
@@ -590,12 +594,13 @@ local function widenLiterals(st, id)
 		if not changed then return id end
 		return st:pack(members, count, store.hasFlag(st, id, FLAG.SPREAD))
 	end
-	if typeKind ~= KIND.union then return widenOne(st, id) end
+	-- Only literals widen: a written `integer` is a type the value was declared with.
+	if typeKind ~= KIND.union then return widenLiteral(st, id) end
 	local changed = false
 	local members = {}
 	for index = 1, vecCount(st, 1, id) do
 		local member = vecAt(st, 1, id, index)
-		local widened = widenOne(st, member)
+		local widened = widenLiteral(st, member)
 		members[index] = widened
 		if widened ~= member then changed = true end
 	end

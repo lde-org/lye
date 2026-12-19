@@ -6,25 +6,18 @@ come from the server, so this extension carries no language logic of its own.
 
 ## Requirements
 
-The `lye` executable must be on your `PATH`. If it is somewhere else, set `lye.serverPath` to its
-full path. The extension reports the path it tried when the server does not start.
+None. The extension ships the `lye` server for Linux, macOS and Windows (x86-64 and ARM64), and
+starts it when you open a Lua file.
 
-Install `lye` by building it from the repository:
-
-```sh
-tools/compile.sh   # writes packages/lye-lsp/lye-lsp
-```
-
-The script compiles a snapshot of the working tree in a temporary directory. Use
-`lde compile -C packages/lye-lsp` directly only in a checkout that has never run the tests: the
-test suite writes fixtures into `packages/lye-lsp/target/`, and the compiler would read them as
-source.
+On any other platform it looks for `lye` on your `PATH`. To run a different build (your own, or a
+newer one), set `lye.serverPath` to its full path; `lye: Restart Server` picks up a rebuilt binary.
+The extension reports the path it tried when the server does not start.
 
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `lye.serverPath` | `lye` | Path to the executable. |
+| `lye.serverPath` | empty | Path to a `lye` executable to use instead of the bundled one. |
 | `lye.trace.server` | `off` | Trace messages between VS Code and the server, in the lye output channel. |
 
 Changing `lye.serverPath` restarts the server.

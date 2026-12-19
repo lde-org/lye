@@ -53,10 +53,10 @@ return f --? rechecked: 1 --? relowered: 1
 +	return jit.return 1
 --- edit: 12 engine-test.lua
 -	return jit.return 1
-+	return jit.oreturn 1
++	return jit.oreturn 1 --! error[missing-field]@13: no field `oreturn` on `jitlib`
 --- edit: 13 engine-test.lua
 -	return jit.oreturn 1
-+	return jit.osreturn 1
++	return jit.osreturn 1 --! error[missing-field]@13: no field `osreturn` on `jitlib`
 --- edit: 14 engine-test.lua
 -	return jit.osreturn 1
 +	return jit.os return 1 --! error[type]@2: expected `number`, found `"BSD"|"Linux"|"OSX"| …`

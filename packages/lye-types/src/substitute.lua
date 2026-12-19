@@ -89,9 +89,9 @@ local function symbolicWalk(st, id)
 		local right = store.bOf(st, id)
 		return symbolicWalk(st, store.aOf(st, id)) or (right ~= 0 and symbolicWalk(st, right))
 	end
-	if typeKind == KIND.conditional then
-		return symbolicWalk(st, store.aOf(st, id)) or symbolicWalk(st, store.bOf(st, id))
-	end
+	-- A conditional row exists only while it waits for its operands (a type variable, or an
+	-- enclosing conditional's `infer` capture), so it is open until substitution decides it.
+	if typeKind == KIND.conditional then return true end
 	if typeKind == KIND.mapped then return symbolicWalk(st, store.aOf(st, id)) end
 	if typeKind == KIND.alias then
 		-- A deferred application is as symbolic as its arguments: its body is not substituted
@@ -278,6 +278,16 @@ local function hasInfer(st, id)
 					count = count + 1
 					stack[count] = fieldTypeAt(st, current, index)
 				end
+				-- `table<K, infer V>` and `{ [string]: infer V }` capture through the signature.
+				local index = indexOf(st, current)
+				if index then
+					count = count + 1
+					stack[count] = index.type
+					if index.keyType then
+						count = count + 1
+						stack[count] = index.keyType
+					end
+				end
 			elseif typeKind == KIND.template then
 				local parts = store.templatePartsOf(st, current)
 				for index = 1, #parts do
@@ -292,6 +302,9 @@ local function hasInfer(st, id)
 	end
 	return false
 end
+
+---@type fun(st: lye.types.Store, id: integer, bindings: table<string, integer>?): integer
+local substituteType
 
 ---@param st lye.types.Store
 ---@param pattern integer
@@ -350,6 +363,36 @@ local function matchPattern(st, pattern, actual, bindings)
 		local actualReturns = vecCount(st, 2, actual) > 0 and vecAt(st, 2, actual, 1) or st:voidType()
 		return matchPattern(st, patternReturns, actualReturns, bindings)
 	end
+	if patternKind == KIND.object then
+		local actualKind = kindOf(st, actual)
+		-- Captures bind from the actual's own fields and signature; the substituted pattern then
+		-- decides the match, so non-capturing parts keep ordinary assignability.
+		if actualKind == KIND.object or actualKind == KIND.class or actualKind == KIND.alias then
+			for index = 1, fieldCount(st, pattern) do
+				local fieldType = fieldTypeAt(st, pattern, index)
+				if hasInfer(st, fieldType) then
+					local found = st:fieldOf(actual, fieldNameAt(st, pattern, index))
+					if not found or not matchPattern(st, fieldType, found, bindings) then return false end
+				end
+			end
+		end
+		local index = indexOf(st, pattern)
+		if index and (hasInfer(st, index.type) or (index.keyType and hasInfer(st, index.keyType))) then
+			local actualKey, actualValue
+			if actualKind == KIND.array then
+				actualKey, actualValue = st:integerType(), store.aOf(st, actual)
+			else
+				local actualIndex = indexOf(st, actual)
+				if not actualIndex then return false end
+				actualKey, actualValue = st:indexKeyTypeOf(actual, actualIndex), actualIndex.type
+			end
+			if index.keyType and actualKey and not matchPattern(st, index.keyType, actualKey, bindings) then
+				return false
+			end
+			if not matchPattern(st, index.type, actualValue, bindings) then return false end
+		end
+		return st:isAssignable(actual, substituteType(st, pattern, bindings))
+	end
 	if patternKind == KIND.template then
 		local stringValueOf = Methods.stringValueOf
 		if stringValueOf == nil then return false end
@@ -400,9 +443,6 @@ local function matchPattern(st, pattern, actual, bindings)
 	return st:isAssignable(actual, pattern)
 end
 
----@type fun(st: lye.types.Store, id: integer, bindings: table<string, integer>?): integer
-local substituteType
-
 ---@param st lye.types.Store
 ---@param check integer
 ---@param extends integer
@@ -410,6 +450,9 @@ local substituteType
 ---@param elseType integer
 ---@return integer
 local function evaluateConditional(st, check, extends, thenType, elseType)
+	-- A deferred application under test is the value it names: `Pick<P, F> extends `go ${…}``
+	-- tests the string `Pick` answers, not the application row.
+	check = st:resolveValue(check)
 	if hasInfer(st, extends) and kindOf(st, check) == KIND.union then
 		local members = {}
 		for index = 1, vecCount(st, 1, check) do
@@ -432,7 +475,9 @@ end
 ---@param elseType integer
 ---@return integer
 local function conditional(st, check, extends, thenType, elseType)
-	if not isSymbolic(st, check) and not isSymbolic(st, extends) then
+	-- A check naming an enclosing conditional's `infer` variable waits for its capture:
+	-- `infer D` is not a type a test can decide.
+	if not isSymbolic(st, check) and not isSymbolic(st, extends) and not hasInfer(st, check) then
 		return evaluateConditional(st, check, extends, thenType, elseType)
 	end
 	conditionalWords[1] = check

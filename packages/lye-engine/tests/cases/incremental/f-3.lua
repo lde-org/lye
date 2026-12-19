@@ -26,13 +26,13 @@ return f
 +	if jitx = 2 --! warning[undefined-global]@5: undefined global `jitx`
 --- edit: 7 engine-test.lua
 -	if jitx = 2
-+	if jit.x = 2
++	if jit.x = 2 --! error[missing-field]@9: no field `x` on `jitlib`
 --- edit: 8 engine-test.lua
 -	if jit.x = 2
-+	if jit.ox = 2
++	if jit.ox = 2 --! error[missing-field]@9: no field `ox` on `jitlib`
 --- edit: 9 engine-test.lua
 -	if jit.ox = 2
-+	if jit.osx = 2
++	if jit.osx = 2 --! error[missing-field]@9: no field `osx` on `jitlib`
 --- edit: 10 engine-test.lua
 -	if jit.osx = 2
 +	if jit.os x = 2

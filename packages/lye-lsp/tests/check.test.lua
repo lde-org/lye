@@ -85,6 +85,21 @@ local function writeTree(root, files)
 		fs.write(root .. "/" .. path, source)
 	end
 end
+test.it("shows what a computed alias evaluates to, and how it was written in a note", function()
+	writeInput(table.concat({
+		"---@alias Push<S, V> { V, S }\n",
+		"---@alias Add<A: number, B: number> A + B\n",
+		"---@alias Run<P, S> P extends \"\" ? { S[1] } : P extends `add ${infer R}` ? Run<R, Push<S[2][2], Add<S[2][1], S[1]>>> : P extends `one ${infer R}` ? Run<R, Push<S, 1>> : never\n",
+		"---@type Run<\"one one add \", {}>\n",
+		"local result\n",
+		"---@type { 3 }\n",
+		"local wrong = result\n",
+		"return wrong\n",
+	}, ""))
+	local output = cli({ "check", INPUT, "--cold", "--no-color" })
+	test.includes(output, "expected `{ 1: 3 }`, found `{ 1: 2 }`")
+	test.includes(output, "note: the found type as written: `{ 1: Add<1, 1> }`")
+end)
 test.it("resolves a module the definitions ship", function()
 	writeInput('local test = require("lde-test")\ntest.it("works", function() end)\n')
 	test.equal(check.files({ INPUT }), true)

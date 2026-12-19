@@ -178,6 +178,17 @@ local function genericName(name)
 	return name, pack
 end
 
+--- A written generic parameter without its `const` modifier, and whether it had one: `const T`
+--- keeps the literal a call binds rather than widening it.
+---@param head string
+---@return string
+---@return boolean? const
+local function constGeneric(head)
+	local after = head:match("^const%s+(.*)$")
+	if after == nil then return head, nil end
+	return after, true
+end
+
 ---@param text string
 ---@return lye.skeleton.Generic[]
 ---@return string body
@@ -201,6 +212,8 @@ local function parseGenerics(text)
 			-- part of the declaration, not of the name.
 			local head, default = part:match("^(.-)%s*=%s*(.+)$")
 			if head == nil then head = part else head = trimText(head) end
+			local isConst
+			head, isConst = constGeneric(head)
 			local name, constraint = head:match("^([%w_%.%-]+)%s*:%s*(.-)%s*$")
 			if not name then name = head end
 			local bare, pack = genericName(name)
@@ -210,6 +223,7 @@ local function parseGenerics(text)
 				constraintText = constraint and constraint ~= "" and constraint or nil,
 				defaultText = default ~= nil and default ~= "" and default or nil,
 				pack = pack,
+				const = isConst,
 			}
 		end
 	end
@@ -390,12 +404,15 @@ local function functionAnnotations(list, first, last, source)
 				if part == "" then return end
 				local head, default = part:match("^(.-)%s*=%s*(.+)$")
 				if head == nil then head = part else head = trimText(head) end
+				local isConst
+				head, isConst = constGeneric(head)
 				local name, constraint = head:match("^([%w_%.%-]+)%s*:%s*(.-)%s*$")
 				if not name then name = head end
 				local bare, pack = genericName(name)
 				generics[#generics + 1] = {
 					name = bare,
 					pack = pack,
+					const = isConst,
 					constraintText = constraint and constraint ~= "" and constraint or nil,
 					defaultText = default and trimText(default) ~= "" and trimText(default) or nil,
 				}

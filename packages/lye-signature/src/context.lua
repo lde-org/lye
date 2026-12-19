@@ -7,6 +7,7 @@ local query = require("lye-signature.query")
 local columns = require("lye-skeleton.columns")
 local fmt = require("lye-types.format")
 local typeParse = require("lye-types.parse")
+local typeConstruct = require("lye-types.construct")
 local signatureState = require("lye-signature.state")
 
 ---@class lye.sig.ContextApi
@@ -190,18 +191,51 @@ local function reportUnknown(frame, text, message)
 		message, kind, sub)
 end
 
+--- The span of a written type in its own source. A caller that has no span for the type passes
+--- the declaration's start instead; reporting the finding there puts the same written type at
+--- two places. The span the caller gave is kept when it already names the occurrence.
 ---@param frame lye.sig.ParseFrame
+---@param text string
+---@return integer start
+---@return integer stop
+local function writtenTypeSpan(frame, text)
+	local record = frame.ws.files[frame.file]
+	local source = record and record.text
+	if source == nil then return currentStart, currentStop end
+	local written = text:gsub("^%s+", ""):gsub("%s+$", "")
+	if written == "" then return currentStart, currentStop end
+	local at, from = nil, 1
+	while true do
+		local found = source:find(written, from, true)
+		if not found or found - 1 > currentStop then break end
+		at, from = found, found + 1
+	end
+	if at == nil then return currentStart, currentStop end
+	local stop = at + #written - 1
+	if (currentStart == at and currentStop == stop)
+		or (currentStart == at - 1 and currentStop == stop - 1) then
+		return currentStart, currentStop
+	end
+	return at - 1, stop - 1
+end
+
+---@param frame lye.sig.ParseFrame
+---@param text string
 ---@return nil
-local function reportTotalKeyTexts(frame)
+local function reportTotalKeyTexts(frame, text)
 	if parseDepth > 1 then return end
 	local keys = typeParse.takeInvalidTotalKeys()
 	if #keys == 0 or quietUnknown ~= 0 then return end
 	local kind, sub = ownedKind(frame, "")
+	local start, stop = writtenTypeSpan(frame, text)
 	for index = 1, #keys do
-		query.report(frame.ws, frame.file, "total-key", currentStart, currentStop,
+		query.report(frame.ws, frame.file, "total-key", start, stop,
 			"a total index signature requires an opaque key type, not " .. fmt.code(keys[index]), kind, sub)
 	end
 end
+
+--- The built-in shape utilities and how many arguments each takes.
+local UTILITY_ARITY = { Partial = 1, Required = 1, Pick = 2, Omit = 2 }
 
 ---@param text string
 ---@param argTypes integer[]? argument types the parser already read for `text`
@@ -216,6 +250,12 @@ function context.resolveName(text, argTypes)
 	if text:find("<", 1, true) then
 		local applied = genericClass(text, argTypes)
 		if applied then return applied end
+		-- No declaration by this name: a shape utility applies to the arguments already read.
+		local utility = text:match("^([%w_]+)%s*<")
+		local first = argTypes and argTypes[1]
+		if utility and first and UTILITY_ARITY[utility] == #argTypes then
+			return frame.ws.store:operation(utility, first, argTypes[2] or 0)
+		end
 	end
 	for index = frame.genericCount, 1, -1 do
 		if frame.ws.store:nameText(frame.genericNames[index] --[[@as integer]]) == text then
@@ -440,9 +480,12 @@ genericClass = function(text, argTypes)
 	if text:match("^%s*fu?n%s*<") then return nil end
 	local name, inner = text:match("^([%w_%.]+)%s*<(.*)>$")
 	if name == nil then return nil end
-	-- The built-in utility types are syntax, not workspace classes: the kernel parser expands
-	-- them, so resolving the head as a class name would report a phantom unknown type.
-	if name == "Partial" or name == "Required" or name == "Pick" or name == "Omit" then return nil end
+	-- A built-in utility name the workspace does not declare is the utility, which the resolver
+	-- applies; resolving its head as a class name would report a phantom unknown type.
+	if UTILITY_ARITY[name] then
+		local frame = frames[depth]
+		if not frame or signatureState.get("fields").classOf(frame.ws, frame.file, name) == 0 then return nil end
+	end
 	-- The match is greedy, so a union that starts with an application and ends with `>`
 	-- (`Box<T>|Bag<T>`) would otherwise be read as one application whose argument is the rest
 	-- of the union. A top-level bar or ampersand means the type parser, not this resolver,
@@ -622,7 +665,7 @@ local function parseInner(text, start, stop)
 	if trimmed:sub(1, 6) == "table<" and trimmed:sub(-1) == ">" then
 		local ok, parsed = query.protect(store.parse, store, trimmed, context.resolveName)
 		if ok then
-			reportTotalKeyTexts(frame)
+			reportTotalKeyTexts(frame, text)
 		elseif parseDepth == 1 then
 			typeParse.clearInvalidTotalKeys()
 		end
@@ -638,7 +681,7 @@ local function parseInner(text, start, stop)
 	---@diagnostic disable-next-line: undefined-field
 	local success, result = query.protect(store.parse, store, text, context.resolveName)
 	if success then
-		reportTotalKeyTexts(frame)
+		reportTotalKeyTexts(frame, text)
 	elseif parseDepth == 1 then
 		typeParse.clearInvalidTotalKeys()
 	end
@@ -657,7 +700,11 @@ end
 ---@return integer?
 function context.parse(text, start, stop, kind, subKey)
 	parseDepth = parseDepth + 1
-	if parseDepth == 1 then typeParse.clearInvalidTotalKeys() end
+	if parseDepth == 1 then
+		typeParse.clearInvalidTotalKeys()
+		-- A limit hit by an evaluation outside this parse is not this annotation's.
+		typeConstruct.takeDepthLimit()
+	end
 	local result
 	if kind == nil or kind == 0 then
 		result = parseInner(text, start, stop)
@@ -668,6 +715,17 @@ function context.parse(text, start, stop, kind, subKey)
 		parseOwnerKind, parseOwnerSub = savedKind, savedSub
 	end
 	parseDepth = parseDepth - 1
+	-- An alias evaluation that stopped at its depth limit answered `unknown`; the annotation that
+	-- asked for it names where the type became untyped.
+	if parseDepth == 0 and typeConstruct.takeDepthLimit() and quietUnknown == 0 then
+		local frame = frames[depth]
+		if frame then
+			local owned = kind ~= nil and kind ~= 0
+			query.report(frame.ws, frame.file, "type", start or currentStart, stop or currentStop,
+				"type instantiation is too deep: the alias recursion was cut off",
+				owned and kind or parseOwnerKind, owned and (subKey or 0) or parseOwnerSub)
+		end
+	end
 	return result
 end
 

@@ -285,6 +285,9 @@ local DROPPED_ON_COMPACT = {
 	-- Dense merged-field rows key field names by interned name id and hold global type ids
 	-- as values, both renumbered by compaction.
 	fieldMemo = true,
+	-- What each class binding said when last built, keyed by class id and holding canonical keys;
+	-- after a renumber the next rebuild of a class reports it changed, which is only conservative.
+	classPrints = true,
 }
 
 ---@param ws lye.sig.Workspace
@@ -338,6 +341,7 @@ local function remapTypeCaches(ws, rowMap, declMap)
 	ws.statusRows = nil
 	ws.checkCallMethods = nil
 	ws.genericDefaultsCache = nil
+	ws.classPrints = nil
 	if rowMap ~= nil then
 		local extraFields = ws.classExtraFields
 		if extraFields ~= nil then

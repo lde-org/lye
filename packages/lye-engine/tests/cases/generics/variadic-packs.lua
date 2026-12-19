@@ -85,6 +85,6 @@ local function pool(fn) return setmetatable({ fn = fn }, { __index = Pool }) end
 ---@param x integer
 ---@param y string
 local function work(x, y) return y, x end
-local workers = pool(work) --? workers: vp.Pool<(number, string), (string, number)>
-local job = workers:run(1, "a") --? job: vp.Handle<string, number>
-workers:run("no", "a") --! error[type]: argument to `workers:run`: expected `number`, found `"no"`
+local workers = pool(work) --? workers: vp.Pool<(integer, string), (string, integer)>
+local job = workers:run(1, "a") --? job: vp.Handle<string, integer>
+workers:run("no", "a") --! error[type]: argument to `workers:run`: expected `integer`, found `"no"`

@@ -278,7 +278,15 @@ function classes.read(file)
 			local header
 			if annotation.name then
 				local text = annotation.text or ""
-				local marker = text:sub(#annotation.name + 1):match("^(%*+)") or ""
+				-- The marker follows the name itself, which may be preceded by a class
+				-- modifier (`---@class (exact) file*`).
+				local searchFrom = 1
+				if annotation.classModifier then
+					local close = text:find(")", 1, true)
+					if close then searchFrom = close + 1 end
+				end
+				local at = text:find(annotation.name, searchFrom, true)
+				local marker = at and text:sub(at + #annotation.name):match("^(%*+)") or ""
 				header = annotation.name .. marker .. (annotation.type or "")
 			else
 				header = annotation.text or ""

@@ -136,6 +136,7 @@
 ---@field valid boolean
 
 ---@class lye.sig.Workspace
+---@field classPrints table<integer, string>? what each class binding said when last built
 ---@field config lye.resolve.Config
 ---@field cacheDir string?
 ---@field store lye.types.Store

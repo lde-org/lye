@@ -357,14 +357,12 @@ end
 --- A grouped expression is the exception: the node spans its opening `(` alone, so its inner
 --- expression's end is one byte short of where the value ends — and every reader of the text after
 --- it, like the `:` of a method call, was one byte out because of that.
---- `result` may be an analysis (whose tree is `result.parser`) or the tree alone.
----@param result { parser: lye.Tree? }|lye.Tree
+---@param tree lye.Tree
 ---@param node integer
 ---@return integer
-function semantic.valueStop(result, node)
-	local tree = result.parser or result
+function semantic.valueStop(tree, node)
 	local group = tree:group(node)
-	if group then return semantic.valueStop(result, group) + 1 end
+	if group then return semantic.valueStop(tree, group) + 1 end
 	local callee = tree:callee(node)
 	if tree:kind(node) == AST_KIND.prefix and callee then
 		return tree:start(node) + #callee - 1
@@ -392,7 +390,7 @@ function semantic.writtenName(result, node, source)
 	end
 	local callee = tree:callee(node)
 	if callee then return callee end
-	return (source:sub(tree:start(node), semantic.valueStop(result, node)))
+	return (source:sub(tree:start(node), semantic.valueStop(tree, node)))
 end
 
 --- Where the name of an access starts: past the guard and the separator that introduce it. The

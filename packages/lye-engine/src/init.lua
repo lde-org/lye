@@ -9,8 +9,7 @@
 
 -- Rule 11: the query layer's entry point must raise the trace limits before anything it loads.
 -- Loading this engine without that first is a startup error, not a slow run.
-local jit = require("jit")
-assert(jit._lyeTraceLimits,
+assert(package.loaded["lye-lexer.jit"],
 	"lye-engine: require(\"lye-lexer.jit\") before requiring the engine or any entry point that uses it")
 
 local fs = require("fs")

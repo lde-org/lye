@@ -285,3 +285,25 @@ test.it("recolors a read when another method changes a self field to a function"
 	end
 	test.equal(kind, 6, "the cross-method read is colored as a function")
 end)
+test.it("colours the functions and libraries the definitions declare", function()
+	local source = "local t = {}\nprint(t)\nlocal mt = getmetatable(t)\nlocal n = math.floor(1.5)\nreturn mt, n\n"
+	local uri = nextUri()
+	local held = session(false)
+	open(held, uri, false, source)
+	request(held, uri, "textDocument/diagnostic", false)
+	local data = request(held, uri, "textDocument/semanticTokens/full", false).data
+	local index = position.buildLineIndex(source)
+	---@param word string
+	---@return integer?
+	local function kindOf(word)
+		local at = assert(source:find(word, 1, true))
+		local line, start = position.toPosition(source, index, at, "utf-16")
+		for _, token in ipairs(decodeTokens(data)) do
+			if token.line == line and token.start == start then return token.kind end
+		end
+		return nil
+	end
+	test.equal(kindOf("print"), 6, "print is a function")
+	test.equal(kindOf("getmetatable"), 6, "getmetatable is a function")
+	test.equal(kindOf("math"), 9, "math is a namespace")
+end)

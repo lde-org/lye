@@ -350,7 +350,7 @@ local OPERATOR_NAMES = {
 ---@field calleeTexts table<integer, string>?
 ---@field fieldOfName fun(ctx: lye.check.Context, base: integer, name: string): integer
 ---@field corrRestore table<integer, integer[]>
----@field bindPools table<integer, { result: table<string, integer>, names: table<string, boolean>, preferred: table<string, boolean>, conflicts: table<integer, boolean>, exact: table<string, boolean>, members: integer[] }>?
+---@field bindPools table<integer, { result: table<string, integer>, names: table<string, boolean>, preferred: table<string, boolean>, conflicts: table<integer, boolean>, exact: table<string, boolean>, omitted: table<string, boolean>, members: integer[] }>?
 ---@field inCallArg boolean?
 ---@field paramOverrideCount integer?
 ---@field stopInstr integer
@@ -1040,6 +1040,31 @@ local function memberField(ctx, base, nameId, nameText, node, allowOpen)
 	return 0, false
 end
 
+--- Whether a class declares its whole field set: one written with `---@class` and its fields, or
+--- one whose methods write `self` fields, or any class a definition file declares (`tablelib`:
+--- the file is the library's whole API, functions and all). A name it does not carry is missing.
+--- A class built by assigning to a local (`---@class C local C = {}`) grows with its writes and
+--- stays open.
+---@param ctx lye.check.Context
+---@param base integer
+---@return boolean
+local function closedClass(ctx, base)
+	local sourceFile, classIndex = sigFields.sourceOf(ctx.ws, base, ctx.store)
+	if sourceFile == 0 then
+		-- A standard library class (`tablelib`) is declared by the prelude, built from the
+		-- definition files, and has no workspace source to read the record from. One that names
+		-- no members (`ffi.cdata*`) is a base for values whose fields the program decides.
+		local name = ctx.store:textOf(base)
+		return name ~= nil and ctx.ws.prelude.decls[name] == base and ctx.store:fieldCount(base) > 0
+			and ctx.store:indexOf(base) == nil
+	end
+	local skeleton = (ctx.ws.files[sourceFile] --[[@as lye.sig.File]]).skeleton
+	local classRecord = skeleton.classes[classIndex]
+	if classRecord == nil or classRecord.declaredBy ~= "annotation" then return false end
+	if skeleton.definition == true then return true end
+	return (#classRecord.fields > 0 and not classRecord.annotatedLocal) or #classRecord.selfWrites > 0
+end
+
 ---@param ctx lye.check.Context
 ---@param base integer
 ---@param nameId integer
@@ -1065,6 +1090,9 @@ local function fieldReadNamed(ctx, base, nameId, nameText, node, allowOpen, seal
 	if typeKind == KIND.union then
 		local found, count = {}, 0
 		local hole = false
+		-- Only a member that declares its fields promises the name is absent. A literal the
+		-- program built into the union (`type = { kind = "typedef", ... }`) reads it as nil.
+		local declaredHole = false
 		local lacking = 0
 		-- The solver's literal unions do not always carry the flag themselves, so read it off the
 		-- members: a union whose alternatives were all inferred from table literals is an object
@@ -1074,7 +1102,11 @@ local function fieldReadNamed(ctx, base, nameId, nameText, node, allowOpen, seal
 		for index = 1, store:vecCount(1, base) do
 			local member = store:vecAt(1, base, index)
 			local memberKind = store:kindOf(member)
-			if memberKind ~= KIND.object then shapes = false end
+			-- A class that declares its fields is as closed as a declared shape: `v.a` on
+			-- `UA|UB` is a branch mistake when `UB` has no `a`.
+			if memberKind ~= KIND.object and not (memberKind == KIND.class and closedClass(ctx, member)) then
+				shapes = false
+			end
 			inferred = inferred and memberKind == KIND.object and store:hasFlag(member, FLAG.INFERRED)
 			-- A shape the annotation declared is closed even for an ordinary read: its written
 			-- fields are the promise, so a name one alternative omits is a hole in the union.
@@ -1089,10 +1121,14 @@ local function fieldReadNamed(ctx, base, nameId, nameText, node, allowOpen, seal
 				found[count] = one
 			else
 				hole = true
-				if lacking == 0 then lacking = member end
+				local literal = memberKind == KIND.object and store:hasFlag(member, FLAG.INFERRED)
+				if not literal and not declaredHole then
+					declaredHole = true
+					lacking = member
+				end
 			end
 		end
-		if hole and shapes and not inferred then
+		if declaredHole and shapes and not inferred then
 			-- A declared union writes its alternatives down, so reading a field only some carry is
 			-- a branch mistake. Only an inferred object-literal union reads the missing field as
 			-- nil instead.
@@ -1115,36 +1151,52 @@ local function fieldReadNamed(ctx, base, nameId, nameText, node, allowOpen, seal
 	end
 	if typeKind == KIND.intersection then
 		local found, count = {}, 0
+		-- A member's open `any` answer is not the field another member declares; only when no
+		-- member carries the name does an open member keep the read unknown-but-allowed.
+		local open = false
 		for index = 1, store:memberCount(base) do
-			local one = memberField(ctx, store:memberAt(base, index), nameId, nameText, node, allowOpen)
-			if one ~= 0 then count = count + 1; found[count] = one end
+			local member = store:memberAt(base, index)
+			local memberDepth = 0
+			while store:kindOf(member) == KIND.alias and memberDepth < 16 do
+				local body = store:aliasBody(member)
+				if body == nil or body == 0 then break end
+				member = body
+				memberDepth = memberDepth + 1
+			end
+			local one, isOpen = memberField(ctx, member, nameId, nameText, node, allowOpen)
+			if one ~= 0 and not isOpen then
+				count = count + 1
+				found[count] = one
+			else
+				local memberKind = store:kindOf(member)
+				local closed = (memberKind == KIND.object and store:fieldCount(member) > 0
+					and not store:hasFlag(member, FLAG.INFERRED) and store:indexOf(member) == nil)
+					or (memberKind == KIND.class and closedClass(ctx, member))
+				if not closed then open = true end
+			end
 		end
-		if count == 0 then return store:anyType() end
+		if count == 0 then
+			if open then return store:anyType() end
+			diag.emit(ctx, CODE["missing-field"], node, 0, nameId, base)
+			return store:errorType()
+		end
 		return count == 1 and found[1] or store:intersection(found, #(found))
 	end
 	local one, isOpen = memberField(ctx, base, nameId, nameText, node, allowOpen)
-	local emptySealed = sealed and store:fieldCount(base) == 0
 	if typeKind == KIND.object and (one == 0 or isOpen)
-		and ((store:fieldCount(base) > 0 and not store:hasFlag(base, FLAG.INFERRED)) or emptySealed)
+		and ((store:fieldCount(base) > 0 and not store:hasFlag(base, FLAG.INFERRED)) or sealed)
 		and store:indexOf(base) == nil then
 		-- A declared shape is closed: a name it does not carry is missing. A shape the solver
-		-- inferred from a literal grows with its writes and stays open.
+		-- inferred from a literal grows with its writes and stays open, unless every write is in
+		-- view: a local table that never leaves this body holds the fields its flow wrote, so a
+		-- name none of them wrote is a misspelling, not a field added elsewhere.
 		diag.emit(ctx, CODE["missing-field"], node, 0, nameId, base)
 		return store:errorType()
 	end
 	if one ~= 0 or isOpen then return one ~= 0 and one or store:anyType() end
-	-- A class declares its fields: a name it does not declare is missing. A class built by
-	-- assigning to a local (`---@class C local C = {}`) grows with its writes and stays open.
-	if store:kindOf(base) == KIND.class then
-		local sourceFile, classIndex = sigFields.sourceOf(ctx.ws, base, ctx.store)
-		local classRecord = sourceFile ~= 0
-			and (ctx.ws.files[sourceFile] --[[@as lye.sig.File]]).skeleton.classes[classIndex]
-		if classRecord and classRecord.declaredBy == "annotation"
-			and ((#classRecord.fields > 0 and not classRecord.annotatedLocal)
-				or #classRecord.selfWrites > 0) then
-			diag.emit(ctx, CODE["missing-field"], node, 0, nameId, base)
-			return store:errorType()
-		end
+	if store:kindOf(base) == KIND.class and closedClass(ctx, base) then
+		diag.emit(ctx, CODE["missing-field"], node, 0, nameId, base)
+		return store:errorType()
 	end
 	return store:anyType()
 end
@@ -1370,6 +1422,16 @@ local function withIndex(ctx, base, keyType, value)
 	end
 	local index = store:indexOf(base)
 	local keyName = index and index.key or "integer"
+	-- A map's first write names its key family: string keys (`t[k]` with `k: "a"|"b"`) make a
+	-- string-keyed map, so a later `t.a` reads it instead of indexing a list with a name.
+	if index == nil and keyType ~= 0 then
+		local family = store:kindOf(store:widenLiterals(keyType))
+		if family == KIND.string then
+			keyName = "string"
+		elseif family == KIND.number then
+			keyName = "number"
+		end
+	end
 	-- An inferred map's key is every key written to it, not the first one: a later write with a
 	-- wider key family widens the index instead of being forced into the first write's family.
 	local keyId = index and index.keyType or keyType
@@ -1868,18 +1930,20 @@ end
 ---@param ctx lye.check.Context
 ---@param valueNode integer
 ---@param start integer declaration start, or -1 to report at the value's node
+---@param stop integer last byte of the declared name
 ---@param label integer
 ---@param wanted integer
 ---@param assigned integer
 ---@param reason lye.types.Reason?
 ---@return nil
-local function emitMismatch(ctx, valueNode, start, label, wanted, assigned, reason)
+local function emitMismatch(ctx, valueNode, start, stop, label, wanted, assigned, reason)
 	if reason ~= nil then
 		diag.emitReason(ctx, CODE.type, valueNode, 1, reason, label, wanted, assigned)
 		return
 	end
 	if start >= 0 then
-		diag.emitSpan(ctx, CODE.type, start, start, 1, label, wanted, assigned)
+		-- The whole name the annotation declares, not its first byte.
+		diag.emitSpan(ctx, CODE.type, start, math.max(start, stop), 1, label, wanted, assigned)
 	else
 		diag.emit(ctx, CODE.type, valueNode, 1, label, wanted, assigned)
 	end
@@ -2187,7 +2251,7 @@ local function transferSetLocal(ctx, instruction)
 		end
 	end
 	local isDeclaration = owned ~= 0 and index == ir.bindings[owned].first
-	local declStart, declLabel = -1, 0
+	local declStart, declStop, declLabel = -1, -1, 0
 	if isDeclaration then
 		-- Registers are reused once a scope closes: a fresh declaration in a slot another
 		-- scope's table escaped through must not inherit the previous binding's escape. The
@@ -2222,7 +2286,7 @@ local function transferSetLocal(ctx, instruction)
 		ctx.escaped[dst] = slotRecord.flags & ops.SLOT_CAPTURED ~= 0 and 1 or 0
 		declLabel = binding.name
 		local row = ctx.tree and ctx.tree.declarations[binding.decl]
-		if row then declStart = row.start end
+		if row then declStart, declStop = row.start, row.stop end
 		-- The annotation is the one attached to this declaration. A reused slot record can carry
 		-- another scope's slot annotation, so it is only consulted when it names this declaration.
 		local annotation = localAnnotationAt and localAnnotationAt(ctx, binding.decl)
@@ -2261,7 +2325,7 @@ local function transferSetLocal(ctx, instruction)
 						or valueKind == KIND.stringLiteral or valueKind == KIND.boolean
 						or valueKind == KIND.booleanLiteral or valueKind == KIND.fn)
 					and not store:isAssignable(value, classId) then
-					emitMismatch(ctx, valueNode, declStart, declLabel, classId, value)
+					emitMismatch(ctx, valueNode, declStart, declStop, declLabel, classId, value)
 				end
 				ctx.declared[dst] = classId
 				ctx.bindingDeclared[owned] = classId
@@ -2313,7 +2377,7 @@ local function transferSetLocal(ctx, instruction)
 			and (ctx.fnSlot[dst] ~= 0 or declaredFunction(ctx, slot))
 			and not store:isAssignable(value, current)
 			and not calls.tupleFits(ctx, ir.b[index], current) then
-			emitMismatch(ctx, valueNode, declStart, isDeclaration and declLabel or slot.name, current, value)
+			emitMismatch(ctx, valueNode, declStart, declStop, isDeclaration and declLabel or slot.name, current, value)
 		end
 	end
 	if declared ~= 0 and valueNode ~= 0 then
@@ -2414,11 +2478,11 @@ local function transferSetLocal(ctx, instruction)
 						and (not assignable and not calls.tupleFits(ctx, ir.b[index], target))
 					or keyMismatch or fieldMismatch or literalMismatch
 					or (reason ~= nil and reason.kind == types.REASON.missing)) then
-				emitMismatch(ctx, valueNode, declStart, isDeclaration and declLabel or slot.name, target,
+				emitMismatch(ctx, valueNode, declStart, declStop, isDeclaration and declLabel or slot.name, target,
 					value, reason)
 			elseif reason ~= nil and reason.kind == types.REASON.excess
 				and declaredKind ~= KIND.class then
-				emitMismatch(ctx, valueNode, declStart, isDeclaration and declLabel or slot.name, target,
+				emitMismatch(ctx, valueNode, declStart, declStop, isDeclaration and declLabel or slot.name, target,
 					value, reason)
 			end
 			ctx.cur[dst] = target
@@ -2454,13 +2518,13 @@ local function transferSetLocal(ctx, instruction)
 		if (valueSettledUnknown or (not store:isAssignable(value, declared)
 				and not calls.tupleFits(ctx, ir.b[index], declared))) and not skipTable
 			and not (ctx.store:containsNil(declared) and ctx.store:containsNil(value)) then
-			emitMismatch(ctx, valueNode, declStart, isDeclaration and declLabel or slot.name, declared,
+			emitMismatch(ctx, valueNode, declStart, declStop, isDeclaration and declLabel or slot.name, declared,
 				value, reason)
 		elseif reason ~= nil and reason.kind == types.REASON.excess
 			and declaredKind ~= KIND.class then
 			-- A class value may carry fields its declaration does not list: the table literal's
 			-- own keys are the value's, and a later `s.token = "t"` makes them just the same.
-			emitMismatch(ctx, valueNode, declStart, isDeclaration and declLabel or slot.name, declared,
+			emitMismatch(ctx, valueNode, declStart, declStop, isDeclaration and declLabel or slot.name, declared,
 				value, reason)
 		end
 		calls.noteUnsafeAny(ctx, declared, value, valueNode)
@@ -3891,8 +3955,15 @@ local function transferArith(ctx, instruction)
 	local rightExactNil = store:kindOf(right) == KIND["nil"]
 	if (ctx.store:containsNil(left) or ctx.store:containsNil(right))
 		and not leftExactNil and not rightExactNil then
-		local bad = ctx.store:containsNil(left) and left or right
-		diag.emit(ctx, CODE["nil-read"], node, 0, diag.nodeText(ctx, node))
+		-- The operand that may be nil is what the reader has to fix, not the expression around it:
+		-- `user.name .. user.age` points at `user.age`.
+		local tree = ctx.tree
+		local operandNode
+		if tree ~= nil then
+			operandNode = ctx.store:containsNil(right) and tree:right(node) or tree:left(node)
+		end
+		if operandNode == nil then operandNode = node end
+		diag.emit(ctx, CODE["nil-read"], operandNode, 0, diag.nodeText(ctx, operandNode))
 		left = store:nonNil(left) or store:numberType()
 		right = store:nonNil(right) or store:numberType()
 	end
@@ -4211,7 +4282,9 @@ local function transferUnary(ctx, instruction)
 	end
 	local operandExactNil = store:kindOf(operand) == KIND["nil"]
 	if ctx.store:containsNil(operand) and not operandExactNil then
-		diag.emit(ctx, CODE["nil-read"], node, 0, diag.nodeText(ctx, node))
+		local tree = ctx.tree
+		local operandNode = tree ~= nil and tree:operand(node) or node
+		diag.emit(ctx, CODE["nil-read"], operandNode, 0, diag.nodeText(ctx, operandNode))
 		operand = store:nonNil(operand) or store:anyType()
 	end
 	if operandExactNil and (op == "#" or op == "-" or op == "~") then
@@ -5753,7 +5826,11 @@ TRANSFER[ops.OP_SELF] = function(ctx, instruction)
 				and fieldOfType(ctx, base, name) == 0 then
 				local sourceFile, classIndex = sigFields.sourceOf(ctx.ws, base, ctx.store)
 				local classRecord = sourceFile ~= 0 and (ctx.ws.files[sourceFile] --[[@as lye.sig.File]]).skeleton.classes[classIndex]
-				if classRecord and #classRecord.fields > 0 then
+				-- A class this file builds as a metatable (`A.__index = A`) has its whole method
+				-- table in view here: a colon call it does not carry names no method.
+				local builtHere = classRecord and classRecord.declaredBy == "setmetatable"
+					and sourceFile == ctx.file and #sigFields.classFieldNames(ctx.ws, sourceFile, classIndex) > 0
+				if classRecord and (#classRecord.fields > 0 or builtHere) then
 					diag.emit(ctx, CODE["missing-field"], node, 0, ir.b[instruction], base)
 					id = ctx.store:errorType()
 				end

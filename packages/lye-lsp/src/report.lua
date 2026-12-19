@@ -70,6 +70,7 @@ end
 ---@field codes boolean
 ---@field pretty boolean
 ---@field failed integer files that could not be read or answered
+---@field crashed integer? files the checker itself failed on
 ---@field collect lye.Report.Finding[]? findings kept instead of printed, for a worker process
 
 --- One diagnostic as a worker hands it over: the place it belongs to and what it says.
@@ -240,6 +241,17 @@ function report.error(self, path, message)
 		return
 	end
 	io.stderr:write(paint(self, "error", "error") .. ": " .. message .. "\n")
+end
+
+--- A file the checker failed on: a fault in lye, not in the file. It is reported like a file
+--- that could not be read, and counted so the run exits with the crash status.
+---@param self lye.Report
+---@param path string
+---@param message string
+---@return nil
+function report.crash(self, path, message)
+	self.crashed = (self.crashed or 0) + 1
+	report.error(self, path, "internal error while checking " .. path .. " (a bug in lye; please report it): " .. message)
 end
 
 --- What was checked and what came of it, where a reader looks for it: last.

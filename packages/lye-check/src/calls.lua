@@ -1227,6 +1227,7 @@ end
 ---@return table<string, integer>
 ---@return table<integer, boolean>?
 ---@return table<string, boolean>?
+---@return table<string, boolean>? omitted names bound to nil by an omitted optional argument
 local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 	local store = ctx.store
 	-- Binding a call is on the hot path: the three tables a binding pass needs are kept per
@@ -1238,7 +1239,7 @@ local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 	end
 	local pool = pools[ctx.depth]
 	if pool == nil then
-		pool = { result = {}, names = {}, preferred = {}, conflicts = {}, exact = {}, members = {} }
+		pool = { result = {}, names = {}, preferred = {}, conflicts = {}, exact = {}, omitted = {}, members = {} }
 		pools[ctx.depth] = pool
 	end
 	---@type table<string, integer>
@@ -1251,12 +1252,15 @@ local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 	local conflicts = pool.conflicts
 	---@type table<string, boolean>
 	local exact = pool.exact
+	---@type table<string, boolean>
+	local omitted = pool.omitted
 	-- Clear in C rather than walking pairs-delete loops that abort trace recording.
 	clearTable(result)
 	clearTable(names)
 	clearTable(preferred)
 	clearTable(conflicts)
 	clearTable(exact)
+	clearTable(omitted)
 	local nameIds = store:genericNamesOf(fn)
 	if not nameIds then return result, nil end
 	for index = 1, #nameIds do names[store:nameTextOf(nameIds[index])] = true end
@@ -1317,7 +1321,39 @@ local function bindGenerics(ctx, fn, argTypes, argCount, skipMask, evolvingMask)
 			end
 		end
 	end
-	return result, next(conflicts) ~= nil and conflicts or nil, next(exact) ~= nil and exact or nil
+	-- An omitted optional parameter (`opts?: O`) passes nil: a generic only it names is bound
+	-- to nil, not left open to match every branch of a conditional return.
+	for index = argCount + 1, params do
+		local pattern = store:vecAt(1, fn, index)
+		if store:kindOf(pattern) == KIND.union then
+			for memberIndex = 1, store:vecCount(1, pattern) do
+				local member = store:vecAt(1, pattern, memberIndex)
+				local name = store:kindOf(member) == KIND.generic and store:textOf(member) or nil
+				if name ~= nil and names[name] and result[name] == nil then
+					-- A name a passed parameter also mentions is that argument's to bind, even
+					-- when its argument did not (`next(t)` with an unreadable `t` keeps `K` open).
+					local passed = false
+					local only = { [name] = true }
+					for argIndex = 1, limit do
+						local passedPattern = store:vecAt(1, fn, argIndex)
+						-- `mentions` does not read an index signature's key (`table<K, V>`).
+						local signature = store:indexOf(passedPattern)
+						local keyType = signature ~= nil and signature.keyType or 0
+						if store:mentions(passedPattern, only) or (keyType ~= 0 and store:mentions(keyType, only)) then
+							passed = true
+							break
+						end
+					end
+					if not passed then
+						result[name] = store:nilType()
+						omitted[name] = true
+					end
+				end
+			end
+		end
+	end
+	return result, next(conflicts) ~= nil and conflicts or nil, next(exact) ~= nil and exact or nil,
+		next(omitted) ~= nil and omitted or nil
 end
 
 --- Contextual parameter types of a function type, or nil. A union carrying exactly one callable
@@ -1542,7 +1578,7 @@ end
 ---@param paramType integer
 ---@param override integer[]? exact contextual parameters, a pattern's captures
 ---@param signatureOverride integer?
----@param deferChild boolean?
+---@param deferChild boolean|"unlessGiven"|nil leave the body to its own check; `"unlessGiven"` does when the context gives no parameter type
 ---@return integer
 local function typeInline(ctx, closureInstr, position, paramType, override, signatureOverride, deferChild)
 	local store = ctx.store
@@ -1556,6 +1592,9 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 	local params = {}
 	local paramCount = store:vecCount(1, childSig)
 	local childRecord = (ctx.ws.files[ctx.file]).skeleton.functions[childFn]
+	-- Whether the context gives the literal a parameter type its own signature lacks. When it does
+	-- not, the literal's body under this context is the body its own check already reads.
+	local paramsGiven = false
 	for index = 1, paramCount do
 		local written = store:vecAt(1, childSig, index)
 		local given
@@ -1566,6 +1605,7 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 		end
 		if calls.isImplicitAny(ctx, written) and given ~= nil and given ~= 0 then
 			params[index] = given
+			paramsGiven = true
 		else
 			params[index] = written
 		end
@@ -1597,6 +1637,11 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 				end
 			end
 		end
+	end
+	if deferChild == "unlessGiven" then
+		-- Nothing to learn from the body under this context: no parameter the context types, and
+		-- no promised return the body's inferred one has to be held to.
+		deferChild = not paramsGiven and signatureOverride == nil and contextualReturns == nil
 	end
 	if deferChild then
 		recordChildContext(ctx, childFn, params, signatureOverride)
@@ -1775,7 +1820,10 @@ end
 function calls.contextualInline(ctx, closureInstr, wanted)
 	if closureInstr == 0 or wanted == 0 then return 0 end
 	if callableOf(ctx, wanted) == 0 then return 0 end
-	return typeInline(ctx, closureInstr, 0, wanted, nil, nil, false)
+	-- A literal whose parameters the declaration does not change (`function Parser:get()` assigned
+	-- to the class's own method field) is the body its own check reads: checking it again inside
+	-- the enclosing body cost every module-level edit a second check of every method.
+	return typeInline(ctx, closureInstr, 0, wanted, nil, nil, "unlessGiven")
 end
 
 --- The `OP_CLOSURE` instruction a function node lowered to.
@@ -2743,6 +2791,35 @@ local function fillGenericDefaults(ctx, instruction, chosen, bindings, preserve)
 	end
 end
 
+--- Whether a signature is the implementation its overloads narrow: every overload has its
+--- arity and each parameter of the signature is exactly the union of the overloads' parameters
+--- there. Such a signature is the widened union of the call forms, so it is never itself one of
+--- them. A main form wider than that (`assert(v: any)` beside `fun(v: nil): never`) is a call
+--- form of its own.
+---@param ctx lye.check.Context
+---@param fn integer
+---@param overloadCount integer
+---@return boolean
+local function widensOverloads(ctx, fn, overloadCount)
+	local store = ctx.store
+	if store:genericNamesOf(fn) ~= nil then return false end
+	local params = store:vecCount(1, fn)
+	for overIndex = 1, overloadCount do
+		local candidate = store:vecAt(3, fn, overIndex)
+		if candidate == 0 or store:vecCount(1, candidate) ~= params or store:genericNamesOf(candidate) ~= nil then
+			return false
+		end
+	end
+	local members = {}
+	for index = 1, params do
+		for overIndex = 1, overloadCount do
+			members[overIndex] = store:vecAt(1, store:vecAt(3, fn, overIndex), index)
+		end
+		if not store:equal(store:union(members, overloadCount), store:vecAt(1, fn, index)) then return false end
+	end
+	return true
+end
+
 --- Whether a signature can take `argc` arguments.
 ---@param ctx lye.check.Context
 ---@param candidate integer
@@ -3112,7 +3189,8 @@ local function typeSetmetatableCall(ctx, instruction, callee, node, argc, result
 							ctx.inCallArg = false
 						end
 					elseif heldKind == KIND.fn then
-						local first = store:vecAt(1, held, 1)
+						-- A metamethod without parameters ignores its receiver; there is none to check.
+						local first = store:vecCount(1, held) > 0 and store:vecAt(1, held, 1) or 0
 						local firstKindArg = first ~= 0 and store:kindOf(first) or KIND.any
 						if first ~= 0 and firstKindArg ~= KIND.any and firstKindArg ~= KIND.unknown and not store:isAssignable(
 							argTypes[1],
@@ -3135,6 +3213,11 @@ local function typeSetmetatableCall(ctx, instruction, callee, node, argc, result
 		argTypes[2],
 		"__index"
 	) or 0
+	-- `A.__index = A` is a field written after the table's literal, so it reads as `A?`; the
+	-- instance still answers through `A`.
+	if inherited ~= 0 and store:kindOf(inherited) == KIND.union then
+		inherited = store:nonNil(inherited) or inherited
+	end
 	local explicitIndex = inherited ~= 0
 	local metaFields = 0
 	for index = 1, store:fieldCount(argTypes[2]) do
@@ -3293,6 +3376,15 @@ local function typeSetmetatableCall(ctx, instruction, callee, node, argc, result
 			-- removed, so the value is a function to a `fun` alias and has no `__call` field.
 			local signature = store:stripReceiver(call, argTypes[1])
 			merged = store:intersect(merged, signature ~= 0 and signature or call)
+		end
+		-- `setmetatable(t, mt)` changes `t` itself: a statement call that drops the result
+		-- still makes the local callable and answers through `__index`.
+		local tableSlot = argSlots ~= nil and argSlots[1] or 0
+		if tableSlot ~= 0 and firstKind == KIND.object and ctx.cur[tableSlot] == argTypes[1] then
+			local root = ctx.localOrigin[tableSlot]
+			if root == 0 then root = tableSlot end
+			if ctx.cur[root] == argTypes[1] then ctx.cur[root] = merged end
+			ctx.cur[tableSlot] = merged
 		end
 		local count = resultCount > 0 and resultCount or 1
 		writeResults(ctx, dst, count, merged)
@@ -3502,6 +3594,16 @@ local function earlyCallHooks(ctx, instruction, callee, calleeIsType, annotation
 	-- captures, `gmatch` an iterator of them, and `gsub` the function a replacement callback gets.
 	-- The pattern library's scanner is the one the checker uses, not a second reading of it.
 	local patternSubject, patternInfo, patternArgIndex = pattern.call(ctx, instruction, callee, argc, flags)
+	-- A literal format's numeric conversions raise on an argument Lua cannot make a number.
+	local formatPositions, formatNodes = pattern.formatMismatches(ctx, instruction, callee, argc, argTypes)
+	if formatPositions ~= nil and formatNodes ~= nil then
+		for index = 1, #formatPositions do
+			local at = formatNodes[index]
+			ctx.inCallArg = true
+			diag.emit(ctx, diag.CODE.type, at ~= 0 and at or node, 0, diag.pushString(ctx, "string.format"), store:numberType(), argTypes[formatPositions[index]])
+			ctx.inCallArg = false
+		end
+	end
 	local patternReplacement = patternArgIndex ~= nil and patternArgIndex + 1 or 0
 	local patternParams
 	if patternSubject == "gsub" then
@@ -3768,7 +3870,7 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 			end
 		end
 	end
-	local bindings, conflicts, exactNames = bindGenerics(ctx, chosen, finalTypes, argc, 0, evolvingMask)
+	local bindings, conflicts, exactNames, omittedNames = bindGenerics(ctx, chosen, finalTypes, argc, 0, evolvingMask)
 	-- A method's built-in Self may not appear in its written parameters when `---@param self T`
 	-- names the receiver's contract instead. The receiver argument still fixes the actual type,
 	-- so bind Self from argument 1 before defaults and the constraint check.
@@ -3805,20 +3907,26 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 			local name = store:nameTextOf(genericNames[nameIndex])
 			local bound = bindings[name]
 			local constraint = constraintOf(store, chosen, name)
-			if bound and bound ~= 0 and constraint and constraint ~= 0 then
+			-- An omitted optional argument passes nothing the constraint could reject.
+			local omittedName = omittedNames ~= nil and omittedNames[name]
+			if bound and bound ~= 0 and constraint and constraint ~= 0 and not omittedName then
 				-- A generic bound to another generic is only as specific as that variable's own
 				-- promise; a class constraint is a real constraint, not an escape from checking.
 				local compare = bound
 				if store:kindOf(bound) == KIND.generic then
 					compare = genericConstraint(ctx, bound)
 				end
-				local fitsConstraint
-				if exactNames and exactNames[name] then
-					fitsConstraint = exactConstraintFits(store, compare, constraint, 0)
-				else
-					fitsConstraint = unionFits(store, compare, constraint, 0)
+				-- A generic with no constraint of its own (`C` in `Box<C>`, read inside a method)
+				-- promises nothing to compare; there is no type to test against the constraint.
+				local fitsConstraint = true
+				if compare ~= 0 then
+					if exactNames and exactNames[name] then
+						fitsConstraint = exactConstraintFits(store, compare, constraint, 0)
+					else
+						fitsConstraint = unionFits(store, compare, constraint, 0)
+					end
 				end
-				if compare ~= 0 and not fitsConstraint then
+				if not fitsConstraint then
 					local label = diag.calleeName(ctx, instruction)
 					ctx.inCallArg = true
 					diag.emit(ctx, diag.CODE.type, ir.node[instruction], 0, label, constraint, bound)
@@ -3946,6 +4054,22 @@ local function checkCallArguments(ctx, instruction, calleeRecord, signature, cho
 	local overloadReported = false
 	local argFailed = false
 	local argReported = 0
+	-- A body whose signature only widens its overloads is the implementation, not a call form
+	-- (TypeScript's rule): a call it accepts but no overload does matches nothing written.
+	if chosen == signature and overloadCount > 0 and widensOverloads(ctx, signature, overloadCount) then
+		local matched = false
+		for overIndex = 1, overloadCount do
+			local candidate = store:vecAt(3, signature, overIndex)
+			if candidate ~= 0 and accepts(ctx, candidate, argc, finalTypes) then
+				matched = true
+				break
+			end
+		end
+		if not matched and calls.reportNoOverload(ctx, instruction, signature, overloadCount) then
+			overloadReported = true
+			argFailed = true
+		end
+	end
 	for index = 1, argc do
 		if overloadReported then break end
 		local wanted

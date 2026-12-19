@@ -17,9 +17,14 @@ local docPattern = require("lye-doc.pattern")
 
 local pattern = {}
 
-local FIND, MATCH, GSUB, GMATCH = 1, 2, 3, 4
-local STRING_NAMES = { "find", "match", "gsub", "gmatch" }
-local STRING_COUNT = 4
+local FIND, MATCH, GSUB, GMATCH, FORMAT = 1, 2, 3, 4, 5
+local STRING_NAMES = { "find", "match", "gsub", "gmatch", "format" }
+local STRING_COUNT = 5
+--- The conversions that read their argument as a number; `string.format` raises on any other.
+local NUMERIC_CONVERSIONS = {
+	d = true, i = true, o = true, u = true, x = true, X = true, c = true,
+	e = true, E = true, f = true, F = true, g = true, G = true, a = true, A = true
+}
 
 ---@class lye.check.StringProbe
 ---@field ids integer[] kernel id of each string-library function, 0 when absent
@@ -174,6 +179,61 @@ local function callPattern(ctx, instruction, callee, argc, flags)
 end
 
 pattern.call = callPattern
+
+--- The arguments of a `string.format` call with a literal format that a numeric conversion
+--- (`%d`, `%.2f`) cannot read: one that is neither a number nor a string Lua converts to one.
+--- A string whose text is not known converts at run time or not, so only literals are judged.
+---@param ctx lye.check.Context
+---@param instruction integer
+---@param callee integer
+---@param argc integer
+---@param argTypes ffi.array<ffi.uint32_t>
+---@return integer[]? positions argument positions that cannot be converted
+---@return integer[]? nodes the written argument of each position
+function pattern.formatMismatches(ctx, instruction, callee, argc, argTypes)
+	if callee == 0 or argc < 2 then return nil end
+	local probe = stringProbe(ctx)
+	if probe == nil or probe.ids[FORMAT] == 0 or callee ~= probe.ids[FORMAT] then return nil end
+	local store = ctx.store
+	local KIND = types.KIND
+	-- The format's literal type is its text, in either spelling (`s:format(...)` too).
+	if store:kindOf(argTypes[1]) ~= KIND.stringLiteral then return nil end
+	local text = store:textOf(argTypes[1])
+	if text == nil then return nil end
+	local positions, nodes
+	local at = 1
+	local position = 1
+	while true do
+		local start = text:find("%", at, true)
+		if start == nil then break end
+		local whole, spec = text:match("^(%%[-+ #0]*%d*%.?%d*(.))", start)
+		if whole == nil then break end
+		local stop = start + #whole
+		if spec ~= "%" then
+			position = position + 1
+			if position > argc then break end
+			local held = argTypes[position]
+			if NUMERIC_CONVERSIONS[spec] and held ~= 0 then
+				local kind = store:kindOf(held)
+				local bad
+				if kind == KIND.stringLiteral then
+					bad = tonumber(store:textOf(held) or "") == nil
+				else
+					bad = (kind == KIND.boolean or kind == KIND.booleanLiteral or kind == KIND["nil"]
+						or kind == KIND.object or kind == KIND.array or kind == KIND.table or kind == KIND.fn)
+				end
+				if bad then
+					positions = positions or {}
+					nodes = nodes or {}
+					positions[#positions + 1] = position
+					nodes[#nodes + 1] = argumentNode(ctx, instruction, position)
+				end
+			end
+		end
+		at = stop
+	end
+	return positions, nodes
+end
 
 --- The values a pattern call gives. `find` reports its two positions before the captures,
 --- `match` the captures (or the whole match), `gmatch` one iterator returning them, and `gsub`

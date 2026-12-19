@@ -352,6 +352,8 @@ local function indexedAccess(st, object, key)
 		return internIndexed(st, object, key)
 	end
 	if keyKind == KIND.keyof then
+		-- `C[keyof C]` in a generic body has no fields to read yet; substitution answers it.
+		if Methods.isSymbolic(st, object) then return internIndexed(st, object, key) end
 		local values = {}
 		local members
 		if objectKind == KIND.union then
@@ -410,7 +412,11 @@ local function mapped(st, key, source, value)
 		end
 		if name then
 			local bindings = { [key] = one }
-			fields[name] = Methods.substitute(st, value, bindings)
+			local fieldType = Methods.substitute(st, value, bindings)
+			-- A mapped type is evaluated here; an application whose arguments the key made
+			-- concrete is its result (`Unwrap<S[K]>` reads as what it unwraps), not a deferral.
+			if not Methods.isSymbolic(st, fieldType) then fieldType = st:aliasResolve(fieldType) end
+			fields[name] = fieldType
 		end
 	end
 	return st:object(fields)

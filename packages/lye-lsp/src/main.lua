@@ -290,8 +290,12 @@ elseif args[1] == "init" then
 			append:close()
 		end
 	end
-	print(string.format("wrote %s: `plugins` is a list of the plugins this workspace reads with, "
-		.. "`requirePaths` where its modules are, and `.lye/` to .gitignore", path))
+	print(
+		string.format(
+			"wrote %s: `plugins` is a list of the plugins this workspace reads with, " .. "`requirePaths` where its modules are, and `.lye/` to .gitignore",
+			path
+		)
+	)
 	return
 end
 local excludes = {}
@@ -331,7 +335,7 @@ while args[index] do
 		-- measure itself, or to distrust what was kept, asks for.
 		loadedCache().setEnabled(false)
 	elseif value == "--version" or value == "-v" then
-		print("lye " .. "0.2.0")
+		print("lye " .. "0.2.1")
 		return
 	elseif value == "--help" or value == "-h" then
 		io.stdout:write(usageText(currentReporter().color))
@@ -366,14 +370,12 @@ if not isCheck and #paths > 0 then
 		local suggestion = suggestCommand(first)
 		local color = currentReporter().color
 		local ansi = require("lye-lsp.ansi")
-		local head = color and (ansi.colorize("bold", "lye:") .. " "
-			.. ansi.colorize("red", "unknown command")) or "lye: unknown command"
+		local head = color and (ansi.colorize("bold", "lye:") .. " " .. ansi.colorize("red", "unknown command")) or "lye: unknown command"
 		local word = color and ansi.colorize("yellow", "'" .. first .. "'") or ("'" .. first .. "'")
 		io.stderr:write(head .. " " .. word .. "\n")
 		if suggestion then
 			local lead = color and ansi.colorize("gray", "did you mean") or "did you mean"
-			local name = color and ansi.colorize("green", "`" .. suggestion .. "`")
-				or ("`" .. suggestion .. "`")
+			local name = color and ansi.colorize("green", "`" .. suggestion .. "`") or ("`" .. suggestion .. "`")
 			io.stderr:write(lead .. " " .. name .. "?\n")
 		end
 		local shortUsage = usageText(color):match("^[^\n]*") or USAGE:match("^[^\n]*")
@@ -421,10 +423,7 @@ if isCheck or #paths > 0 then
 	-- the directory, so a cache is never more than one budget even when a check is interrupted.
 	cache.startupSweep()
 	-- The process exits after this check: its worker states have nothing to say to anyone else.
-	local ok, isOk = xpcall(function() return check.files(named, reporter) end,
-		function(err)
-			return debug.traceback(tostring(err), 2)
-		end)
+	local ok, isOk = xpcall(|| -> check.files(named, reporter), err -> debug.traceback(tostring(err), 2))
 	if not ok then
 		io.stderr:write("lye: check failed: " .. tostring(isOk) .. "\n")
 		os.exit(2)
@@ -433,6 +432,9 @@ if isCheck or #paths > 0 then
 	if checked < 0 then checked = 0 end
 	reportModule.summary(reporter, checked)
 	trace.printJit(25)
+	-- A file the checker failed on is lye's fault: the documented crash status, so a build step
+	-- can tell a broken checker from findings in the code.
+	if (reporter.crashed or 0) > 0 then os.exit(2) end
 	local isClean = isOk and reporter.counts.error == 0
 	os.exit(isClean and 0 or 1)
 end

@@ -37,9 +37,8 @@ local ok, jit = pcall(require, "jit")
 if ok and jit and jit.opt then
 	jit.opt.start("maxtrace=65535", "maxmcode=65536", "hotloop=150", "hotexit=250",
 		"maxrecord=2000", "tryside=2")
-	-- The engine asserts this flag: an entry point that skipped this module has already started
-	-- compiling with the defaults, and raising the limits then would not undo the first flush.
-	jit._lyeTraceLimits = true
 end
 
+-- The engine asserts this module was loaded first: an entry point that skipped it has already
+-- started compiling with the defaults, and raising the limits then would not undo the first flush.
 return true

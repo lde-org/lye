@@ -271,7 +271,12 @@ function parse.parse(st, text, resolve)
 
 	local first = trimmed:sub(1, 1)
 	if first == '"' or first == "'" then
-		if #trimmed >= 2 and trimmed:sub(-1) == first then
+		-- The literal's own closing quote must end the text: `"a" == "b"` is two literals.
+		local close = 2
+		while close <= #trimmed and trimmed:sub(close, close) ~= first do
+			close = close + (trimmed:sub(close, close) == "\\" and 2 or 1)
+		end
+		if #trimmed >= 2 and close == #trimmed then
 			local inner = trimmed:sub(2, -2)
 			inner = inner:gsub("\\n", "\n"):gsub("\\t", "\t"):gsub("\\r", "\r")
 				:gsub("\\\"", '"'):gsub("\\'", "'"):gsub("\\\\", "\\")
@@ -292,7 +297,7 @@ function parse.parse(st, text, resolve)
 	end
 
 	local opAt, op
-	if trimmed:find("[%+%-%*/%%%^]") or trimmed:find("%.%.") then
+	if trimmed:find("[%+%-%*/%%%^]") or trimmed:find("%.%.") or trimmed:find(" [=~<>]=? ") then
 		opAt, op = expressionParts(trimmed)
 	end
 	if opAt and op then
@@ -447,13 +452,8 @@ function parse.parse(st, text, resolve)
 				end
 			end
 			if count == #parts then
-				if appliedName == "Partial" or appliedName == "Required"
-					or appliedName == "Pick" or appliedName == "Omit" then
-					local wanted = (appliedName == "Partial" or appliedName == "Required") and 1 or 2
-					if count == wanted then
-						return st:operation(appliedName, args[1] --[[@as integer]], (args[2] or 0) --[[@as integer]])
-					end
-				end
+				-- The resolver answers the built-in utilities too, after the workspace's own
+				-- declarations: a file's `Pick<P, F>` alias shadows the shape utility.
 				local declared = resolve(trimmed, args)
 				if declared then return declared end
 			end

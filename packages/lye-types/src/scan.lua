@@ -101,6 +101,22 @@ local CONTINUES = {
 	["<"] = true, ["["] = true, ["{"] = true,
 }
 
+local COMPARISONS = { ["=="] = true, ["~="] = true, ["<="] = true, [">="] = true, ["<"] = true, [">"] = true }
+
+--- The comparison operator at `at`, written with a space on each side: `A < B` is a comparison,
+--- while `Box<A>` and `Map<K, V> | X` are brackets.
+---@param text string
+---@param at integer
+---@return string?
+local function comparisonAt(text, at)
+	if text:byte(at - 1) ~= 32 then return nil end
+	local two = text:sub(at, at + 1)
+	if COMPARISONS[two] and text:byte(at + 2) == 32 then return two end
+	local one = text:sub(at, at)
+	if (one == "<" or one == ">") and text:byte(at + 1) == 32 then return one end
+	return nil
+end
+
 ---@param text string
 ---@return integer?
 local function typeEndScan(text)
@@ -118,7 +134,11 @@ local function typeEndScan(text)
 		elseif byte == 34 or byte == 39 then quote = byte
 		else
 			if byte == 45 and text:byte(at + 1) == 45 then return at - 1 end
-			if byte == 60 or byte == 123 or byte == 40 or byte == 91 then depth = depth + 1
+			local comparison = comparisonAt(text, at)
+			if comparison then
+				-- The operator and its right operand belong to this type.
+				at = at + #comparison
+			elseif byte == 60 or byte == 123 or byte == 40 or byte == 91 then depth = depth + 1
 			elseif byte == 62 then
 				if text:byte(at - 1) ~= 45 then depth = depth - 1 end
 			elseif byte == 125 or byte == 41 or byte == 93 then depth = depth - 1
@@ -129,6 +149,8 @@ local function typeEndScan(text)
 				local left = text:sub(1, at - 1)
 				local expression = rest:match("^%.%.%s") ~= nil or rest:match("^[%+%-%*/%%%^]%s") ~= nil
 					or left:match("%s%.%.$") ~= nil or left:match("%s[%+%-%*/%%%^]$") ~= nil
+					or comparisonAt(text, at + 1) ~= nil or left:match("%s[=~<>]=$") ~= nil
+					or left:match("%s[<>]$") ~= nil
 				local arrow = before == ">" and text:sub(at - 2, at - 1) == "->"
 				-- A prefix operator's operand is part of the same type: `keyof T` is one type, not
 				-- the bare name `keyof` followed by prose.
@@ -332,6 +354,7 @@ local function expressionParts(text)
 	local at = 1
 	while at <= #text do
 		local char = text:sub(at, at)
+		local comparison = depth == 0 and comparisonAt(text, at) or nil
 		if char == '"' or char == "'" then
 			local quote = char
 			at = at + 1
@@ -345,6 +368,12 @@ local function expressionParts(text)
 			at = at + 1
 			while at <= #text and text:sub(at, at) ~= "`" do at = at + 1 end
 			at = at + 1
+		elseif comparison then
+			local precedence = EXPRESSION_PRECEDENCE[comparison]
+			if bestAt == nil or precedence < bestPrecedence or (precedence == bestPrecedence and at > bestAt) then
+				bestAt, bestOp, bestPrecedence = at, comparison, precedence
+			end
+			at = at + #comparison
 		elseif char == "<" or char == "{" or char == "(" or char == "[" then
 			depth = depth + 1
 			at = at + 1

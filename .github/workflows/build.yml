@@ -90,13 +90,23 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ runner.temp }}/${{ matrix.asset }}
 
+  # One VSIX per platform with that platform's server in `server/`, so the extension works with
+  # nothing else installed, plus a universal one without a server for every other platform, which
+  # falls back to `lye` on PATH. The Marketplace hands each editor the VSIX for its platform.
   vsix:
+    needs: binaries
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: editors/vscode
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lye-*
+          path: ${{ runner.temp }}/binaries
+          merge-multiple: true
 
       - uses: actions/setup-node@v4
         with:
@@ -132,9 +142,28 @@ jobs:
       - name: Package the extension
         env:
           PRERELEASE: ${{ inputs.prerelease && '--pre-release' || '' }}
-        run: npx vsce package $PRERELEASE --out "$RUNNER_TEMP/lye-$(node -p 'require("./package.json").version').vsix"
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          mkdir -p "$RUNNER_TEMP/vsix"
+          package() {
+            local target=$1 asset=$2 server=$3
+            rm -rf server
+            mkdir server
+            cp "$RUNNER_TEMP/binaries/$asset" "server/$server"
+            chmod +x "server/$server"
+            npx vsce package $PRERELEASE --target "$target" --out "$RUNNER_TEMP/vsix/lye-$target-$version.vsix"
+          }
+          package linux-x64 lye-linux-x86-64 lye
+          package linux-arm64 lye-linux-aarch64 lye
+          package darwin-x64 lye-macos-x86-64 lye
+          package darwin-arm64 lye-macos-aarch64 lye
+          package win32-x64 lye-windows-x86-64.exe lye.exe
+          package win32-arm64 lye-windows-aarch64.exe lye.exe
+          rm -rf server
+          npx vsce package $PRERELEASE --out "$RUNNER_TEMP/vsix/lye-universal-$version.vsix"
 
       - uses: actions/upload-artifact@v4
         with:
           name: vsix
-          path: ${{ runner.temp }}/lye-*.vsix
+          path: ${{ runner.temp }}/vsix/*.vsix

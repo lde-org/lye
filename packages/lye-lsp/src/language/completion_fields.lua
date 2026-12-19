@@ -87,7 +87,7 @@ function completionFields.accessAt(result, source, offset)
 		local target = tree:target(node)
 		if target and isAccess then
 			-- The field starts after the `.` or `:` that follows the value it is read on.
-			local targetStop = syntax.valueStop(result, target)
+			local targetStop = syntax.valueStop(tree, target)
 			local fieldStart = syntax.fieldStartAt(source, targetStop)
 			local upToCursor = source:sub(targetStop, offset - 1)
 			if fieldStart <= offset and not upToCursor:find("\n", 1, true) then
@@ -105,7 +105,7 @@ function completionFields.accessAt(result, source, offset)
 			-- `t["…` being typed: the parser has no field name for it, so what has been written
 			-- of the key is the text between the bracket and the cursor. Only a quoted key is a
 			-- field name — `t[i]` reads one the writer named elsewhere.
-			local keyStart = syntax.fieldStartAt(source, syntax.valueStop(result, target))
+			local keyStart = syntax.fieldStartAt(source, syntax.valueStop(tree, target))
 			if keyStart <= offset and (not found or keyStart > found.start) then
 				local typed = source:sub(keyStart, offset - 1)
 				local opening = typed:sub(1, 1)

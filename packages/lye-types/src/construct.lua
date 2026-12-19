@@ -298,9 +298,11 @@ local function fn(st, params, values, opts)
 	if genericOrderIds then
 		for position = 1, genericCount do
 			local genericId = genericOrderIds[position] --[[@as integer]]
-			fnWords[at] = store.wordAt(st, genericId, 1)
+			local nameIndex = store.wordAt(st, genericId, 1)
+			fnWords[at] = nameIndex
 			fnWords[at + 1] = store.wordAt(st, genericId, 0)
-			fnWords[at + 2] = 0
+			-- `---@generic const T` arrives as a variable row; its name is what `consts` keys.
+			fnWords[at + 2] = consts and consts[store.nameTextOf(st, nameIndex)] and 1 or 0
 			at = at + 3
 		end
 	else
@@ -529,6 +531,24 @@ local function aliasReapply(st, id, args)
 		ALIAS_FIRST_NAME + count * 2)
 end
 
+--- How far alias evaluation may go. A tail chain (`Count<N - 1>` as a body) is followed in a loop,
+--- so its limit bounds work, not the Lua stack. A body that needs another application's value in
+--- the middle of its own (an operand, a tested type) nests a substitution per level, which is
+--- what the nesting limit keeps below the stack's depth.
+local MAX_ALIAS_STEPS = 1000
+local MAX_ALIAS_NESTING = 150
+local aliasNesting = 0
+-- Whether an evaluation stopped at a limit since the reader last asked.
+local depthLimitHit = false
+
+--- Whether an alias evaluation stopped at its depth limit since the last call, and clear it.
+---@return boolean
+function construct.takeDepthLimit()
+	local hit = depthLimitHit
+	depthLimitHit = false
+	return hit
+end
+
 --- The body of an alias reference or application. A plain reference is the declaration's body.
 --- An application substitutes its arguments into that body, by the parameter names the row keeps,
 --- and memoizes the answer for that (alias, arguments) pair.
@@ -548,6 +568,11 @@ local function aliasBody(st, id)
 	-- is the one being worked out, so that one edge is unknown and the rest of the cycle stands.
 	local active = st.aliasActive
 	if active[id] then return st:unknownType() end
+	if aliasNesting >= MAX_ALIAS_NESTING then
+		depthLimitHit = true
+		return st:unknownType()
+	end
+	aliasNesting = aliasNesting + 1
 	active[id] = true
 	local bindings = {}
 	for index = 1, count do
@@ -556,6 +581,7 @@ local function aliasBody(st, id)
 		if name and arg ~= 0 then bindings[name] = arg end
 	end
 	local result = store.Methods.substitute(st, body, bindings)
+	aliasNesting = aliasNesting - 1
 	active[id] = nil
 	cache[id] = result
 	return result
@@ -573,7 +599,7 @@ local function aliasResolve(st, id)
 	end
 	local generation = aliasResolveGeneration
 	local depth = 0
-	while depth < 64 do
+	while depth < MAX_ALIAS_STEPS do
 		if store.kindOf(st, id) ~= KIND.alias then return id end
 		if store.wordAt(st, id, ALIAS_COUNT) == 0 then return id end
 		if aliasResolveSeen[id] == generation then return st:unknownType() end
@@ -584,6 +610,7 @@ local function aliasResolve(st, id)
 		id = body
 		depth = depth + 1
 	end
+	depthLimitHit = true
 	return st:unknownType()
 end
 
@@ -594,7 +621,7 @@ end
 ---@return integer
 local function resolveValue(st, id)
 	local depth = 0
-	while depth < 16 and store.kindOf(st, id) == KIND.alias
+	while depth < MAX_ALIAS_STEPS and store.kindOf(st, id) == KIND.alias
 		and store.wordAt(st, id, ALIAS_COUNT) > 0 do
 		local body = aliasBody(st, id)
 		if body == nil or body == id then break end

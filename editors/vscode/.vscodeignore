@@ -6,3 +6,4 @@ tsconfig.json
 *.vsix
 package-lock.json
 **/*.map
+.lye/**

@@ -108,6 +108,10 @@ local function entriesIn(tree, text, built, file, ws, options, source, map, path
 			local parentResult = results[parent]
 			local override = parentResult and parentResult.overrideParams
 				and parentResult.overrideParams[fn] or nil
+			-- An `ffi.cast` callback is checked against the header's callable, returns included,
+			-- as the engine's on-demand check does.
+			local signatures = parentResult and parentResult.overrideSignature
+			local signatureOverride = signatures and signatures[fn] and signatures[fn][1] or nil
 			local upvalueTypes
 			if fn ~= 0 and parent ~= 0 and parentResult ~= nil and irByFn[parent] ~= nil then
 				-- A nested body reads its captures through the parent's columns, exactly as the
@@ -124,7 +128,7 @@ local function entriesIn(tree, text, built, file, ws, options, source, map, path
 			local result = checkRun.body({
 				ws = ws, file = file.index, fn = fn, ir = record,
 				store = store, options = options, tree = tree,
-				paramOverride = override, upvalueTypes = upvalueTypes,
+				paramOverride = override, signatureOverride = signatureOverride, upvalueTypes = upvalueTypes,
 				positivePaths = positivePaths,
 				-- A check publishes findings and never resumes a body from a checkpoint.
 				checkpoints = false,

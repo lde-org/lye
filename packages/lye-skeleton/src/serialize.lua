@@ -438,7 +438,8 @@ local function putGenerics(buffer_, state, list)
 		putVar(buffer_, stringId(state, generic.name))
 		putVar(buffer_, stringId(state, generic.constraintText))
 		putVar(buffer_, stringId(state, generic.defaultText))
-		putU8(buffer_, generic.pack and 1 or 0)
+		-- One byte of flags: 1 a pack (`A...`), 2 a `const` parameter.
+		putU8(buffer_, (generic.pack and 1 or 0) + (generic.const and 2 or 0))
 	end
 end
 
@@ -478,11 +479,11 @@ local function putAnnotations(buffer_, state, record)
 	local genericCount = columns.annotationGenericCount(record)
 	putU16(buffer_, genericCount)
 	for index = 1, genericCount do
-		local name, constraintText, defaultText, pack = columns.annotationGeneric(record, index)
+		local name, constraintText, defaultText, pack, isConst = columns.annotationGeneric(record, index)
 		putVar(buffer_, stringId(state, name))
 		putVar(buffer_, stringId(state, constraintText))
 		putVar(buffer_, stringId(state, defaultText))
-		putU8(buffer_, pack and 1 or 0)
+		putU8(buffer_, (pack and 1 or 0) + (isConst and 2 or 0))
 	end
 	local overloadCount = columns.annotationOverloadCount(record)
 	putU16(buffer_, overloadCount)
@@ -1109,11 +1110,16 @@ local function getGenerics(reader, strings)
 	if count == 0 then return shared.EMPTY_LIST end
 	local list = {}
 	for index = 1, count do
+		local name = requiredString(reader, strings)
+		local constraintText = optString(reader, strings)
+		local defaultText = optString(reader, strings)
+		local flags = getU8(reader)
 		list[index] = {
-			name = requiredString(reader, strings),
-			constraintText = optString(reader, strings),
-			defaultText = optString(reader, strings),
-			pack = getU8(reader) ~= 0 or nil,
+			name = name,
+			constraintText = constraintText,
+			defaultText = defaultText,
+			pack = flags % 2 == 1 or nil,
+			const = math.floor(flags / 2) % 2 == 1 or nil,
 		}
 	end
 	return list

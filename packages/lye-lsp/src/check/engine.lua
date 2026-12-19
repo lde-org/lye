@@ -441,7 +441,7 @@ local function checkLocal(paths, reporter, batch, groups, byPath)
 				entries = entriesFor(found.entry, found.group, path)
 			end)
 			if not ok then
-				require("lye-lsp.report").error(reporter, path, path .. ": " .. tostring(err))
+				require("lye-lsp.report").crash(reporter, path, tostring(err))
 				isOk = false
 			else
 				if entries == nil then error("engine: entries were not captured") end
@@ -625,10 +625,10 @@ local function checkParallel(paths, reporter, jobs, batch, groups, byPath, allow
 				require("lye-lsp.report").error(reporter, path, readError(path))
 				isOk = false
 			elseif row == nil then
-				require("lye-lsp.report").error(reporter, path, path .. ": the worker did not answer")
+				require("lye-lsp.report").crash(reporter, path, "the worker did not answer")
 				isOk = false
 			elseif row.error ~= nil then
-				require("lye-lsp.report").error(reporter, path, path .. ": " .. tostring(row.error))
+				require("lye-lsp.report").crash(reporter, path, tostring(row.error))
 				isOk = false
 			else
 				local found = byPath[path]

@@ -162,13 +162,19 @@ function declarations.parseLocal(self, start)
 		if name and token then
 			local declaration = declare(self, name, "local", token, nil, count + 1)
 			declared[#declared + 1] = declaration
-			-- `local held: number = 1` writes the type where the name is.
+			-- `local held: number = 1` writes the type where the name is, which only a
+			-- definition file accepts; in ordinary code the colon is a syntax error naming the
+			-- annotation that writes the type instead.
+			if self.kinds[self.index] == T.comment then skipComments(self) end
 			if self.definition then
-				if self.kinds[self.index] == T.comment then skipComments(self) end
 				if accept(self, ":") then
 					local text, from, to = skipInlineType(self)
 					tree:setDeclarationInlineType(declaration, text, from, to)
 				end
+			elseif self.texts[self.index] == ":" then
+				tokens.report(self, self.index,
+					"unexpected `:`; a type after a local name is only allowed in definition files — use `---@type` here")
+				self.index += 1
 			end
 			first = first or self.lastDeclaration
 			count += 1

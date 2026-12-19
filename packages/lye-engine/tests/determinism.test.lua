@@ -291,7 +291,7 @@ test.it("keeps two workspaces with the same relative layout and different classe
 	-- Interleave diagnostics and type queries while both workspaces stay live.
 	test.equal(findings(wsA, uriA), "", "root A is clean")
 	test.equal(findings(wsB, uriB), "", "root B is clean")
-	test.equal(hovered(openedA, mainA, "alpha"), "number")
+	test.equal(hovered(openedA, mainA, "alpha"), "integer")
 	test.equal(hovered(openedB, mainB, "beta"), "string")
 	test.equal(findings(wsA, uriA), "", "root A stays clean after root B checks")
 	test.equal(findings(wsB, uriB), "", "root B stays clean after root A checks")
@@ -321,7 +321,7 @@ test.it("keeps two workspaces with the same relative layout and different classe
 	finish(warmB)
 	test.equal(findings(warmA, uriA), "", "warm root A is clean")
 	test.equal(findings(warmB, uriB), "", "warm root B is clean")
-	test.equal(hovered(warmOpenedA, mainA, "alpha"), "number")
+	test.equal(hovered(warmOpenedA, mainA, "alpha"), "integer")
 	test.equal(hovered(warmOpenedB, mainB, "beta"), "string")
 	test.equal(findings(warmA, uriA), "", "warm root A stays clean after root B checks")
 	test.equal(findings(warmB, uriB), "", "warm root B stays clean after root A checks")

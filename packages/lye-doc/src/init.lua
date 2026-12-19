@@ -35,6 +35,7 @@ local doc = {}
 ---@field guard boolean? whether a `---@guard` parameter must be truthy for its registrar callback
 ---@field interface boolean? `---@interface`: a class-shaped declaration fitted structurally
 ---@field total boolean? an index signature whose every key is present
+---@field classModifier string? the parenthesized word before a class name, as `(exact)`
 ---@field start integer byte offset of the comment
 ---@field stop integer
 ---@field nameStart integer? byte offset of the name, so an editor can mark it as one
@@ -165,6 +166,10 @@ local function cutType(text)
 		elseif char == 34 or char == 39 then
 			quote = char
 			at = at + 1
+		elseif depth == 0 and char ~= 32 and char ~= 9 and docText.comparisonAt(text, at) ~= nil then
+			-- `A < B` compares; its `<` opens no bracket.
+			-- Every two-character comparison ends in `=`.
+			at = at + (byte(text, at + 1) == 61 and 2 or 1)
 		elseif char == 40 or char == 123 or char == 91 or char == 60 then
 			depth = depth + 1
 			at = at + 1
@@ -188,6 +193,8 @@ local function cutType(text)
 			local right = text:sub(stop)
 			local expression = left:match("%s%.%.$") ~= nil or left:match("%s[%+%-%*/%%%^]$") ~= nil
 			or right:match("^%.%.%s") ~= nil or right:match("^[%+%-%*/%%%^]%s") ~= nil
+			or docText.comparisonAt(text, stop) ~= nil or left:match("%s[=~<>]=$") ~= nil
+			or left:match("%s[<>]$") ~= nil
 			-- A leading `?` is the optional name marker (`field x? T`), not the optional type
 			-- suffix (`field x T?`), so only that marker binds the word after the space.
 			local optionalLead = at == 2 and text:sub(1, 1) == "?"
@@ -352,6 +359,16 @@ local function parse(comment, start, stop)
 	-- The modifier words written before the name, in order, so an editor can mark them.
 	---@type string[]
 	local modifiers = {}
+	-- LuaLS writes a class modifier ahead of the name: `---@class (exact) Point`. Keep the
+	-- word on the annotation and drop it from what names the class, so the class still parses.
+	if tag == "class" then
+		local modifier, after = rest:match("^%(%s*([^%)%s]+)%s*%)%s*(.*)$")
+		if modifier then
+			annotation.classModifier = modifier
+			modifiers[#modifiers + 1] = modifier
+			rest = after
+		end
+	end
 
 	if tag == "param" then
 		-- `---@param noescape callback fun(): T` says the callee invokes the callback before it
@@ -416,6 +433,16 @@ local function parse(comment, start, stop)
 		annotation.type = cutType(written)
 		annotation.typeText = annotation.type
 	elseif tag == "alias" or tag == "generic" or tag == "class" or tag == "opaque" then
+		-- `---@generic const T` keeps the literal a call binds to `T`, the way `<const T>` does
+		-- in a signature. The word is a modifier of the parameter, not its name.
+		if tag == "generic" then
+			local after = rest:match("^const%s+(.*)$")
+			if after ~= nil then
+				annotation.const = true
+				modifiers[#modifiers + 1] = "const"
+				rest = after
+			end
+		end
 		local name, remaining = rest:match("^([%w_%.%-]+)(.*)$")
 		annotation.name = name
 		local written = trim((remaining or ""):gsub("^=", ""))

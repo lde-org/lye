@@ -235,6 +235,7 @@ local globalCount = 0
 ---@field describe fun(self: lye.types.Store, id: integer): string
 ---@field discriminate fun(self: lye.types.Store, id: integer, fieldNameId: integer, literal: integer, keep: boolean): integer?
 ---@field display fun(self: lye.types.Store, id: integer): string
+---@field displayEvaluated fun(self: lye.types.Store, id: integer): string
 ---@field drop fun(self: lye.types.Store): nil
 ---@field errorType fun(self: lye.types.Store): lye.TypeId
 ---@field exclude fun(self: lye.types.Store, id: integer, text: string): integer

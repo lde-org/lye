@@ -103,7 +103,7 @@ local function aliasWritesPath(h, other)
 	if h.w and h.w.x then
 		local alias = h
 		alias.w = other
-		return h.w.x + 1 --! error[nil-read]: h.w` is possibly nil --! error[nil-read]: h.w.x + 1` is possibly nil
+		return h.w.x + 1 --! error[nil-read]: h.w` is possibly nil --! error[nil-read]@10: `h.w.x` is possibly nil
 	end
 end
 ---@class R.Reporter

@@ -2,8 +2,13 @@
 	"name": "lye",
 	"displayName": "lye — LuaJIT language server",
 	"description": "Types, narrowing, diagnostics and completion for LuaJIT, from the lye language server.",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"publisher": "lde-org",
+	"icon": "icon.png",
+	"galleryBanner": {
+		"color": "#0d1117",
+		"theme": "dark"
+	},
 	"repository": {
 		"type": "git",
 		"url": "https://github.com/lde-org/lye.git",
@@ -35,13 +40,19 @@
 				"configuration": "./language-configuration.json"
 			}
 		],
+		"commands": [
+			{
+				"command": "lye.restartServer",
+				"title": "lye: Restart Server"
+			}
+		],
 		"configuration": {
 			"title": "lye",
 			"properties": {
 				"lye.serverPath": {
 					"type": "string",
-					"default": "lye",
-					"markdownDescription": "Path to the `lye` executable. The default looks it up on `PATH`."
+					"default": "",
+					"markdownDescription": "Path to a `lye` executable to run instead of the one the extension ships with. Empty uses the bundled server, or `lye` on `PATH` where the extension has none for this platform."
 				},
 				"lye.trace.server": {
 					"type": "string",
@@ -57,8 +68,8 @@
 		}
 	},
 	"scripts": {
-		"compile": "tsc -p .",
-		"watch": "tsc -p . --watch",
+		"compile": "tsc -p . --noEmit && esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node18 --external:vscode --outfile=dist/extension.js --sourcemap",
+		"watch": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node18 --external:vscode --outfile=dist/extension.js --sourcemap --watch",
 		"test": "node tests/smoke.mjs",
 		"benchmark": "node tests/benchmark.mjs",
 		"compare": "node tests/compare.mjs",
@@ -71,6 +82,7 @@
 		"@types/node": "^20.11.0",
 		"@types/vscode": "^1.82.0",
 		"@vscode/vsce": "^4.1.0",
+		"esbuild": "^0.24.2",
 		"typescript": "^5.4.0"
 	}
 }

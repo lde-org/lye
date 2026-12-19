@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- The extension ships the `lye` server for Linux, macOS and Windows (x86-64 and ARM64); nothing
+  else needs installing. `lye.serverPath` now overrides the bundled server and defaults to empty.
+- Fixed: the extension did nothing when installed, because its language client library was left
+  out of the package. The extension is now bundled into one file.
+- `lye: Restart Server` command, and an icon.
+
 ## 0.1.0
 
 - Starts the `lye` language server over stdio and attaches it to Lua documents.

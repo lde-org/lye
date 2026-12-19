@@ -154,6 +154,7 @@ local MSG = {
 	helpUnknown = "narrow it with a type check first",
 	helpMetamethod = "did you mean %s?",
 	noteUnionMissing = "%s has no field %s",
+	noteWritten = "the %s type as written: `%s`",
 	returnValue = "return value",
 	returnValueN = "return value %d",
 }
@@ -1458,6 +1459,25 @@ local function appendNote(notes, kind, text)
 	return notes
 end
 
+-- The longest written type a note carries. A type-level program's application can run to pages;
+-- past this the note is a pointer, not the type.
+local MAX_WRITTEN_NOTE = 2000
+
+--- A note with the type as written, when the message showed what a computed alias evaluates to:
+--- the answer is what a reader compares, the application is how it was reached.
+---@param notes { kind: string, text: string }[]?
+---@param store lye.types.Store
+---@param id integer
+---@param role string
+---@return { kind: string, text: string }[]?
+local function appendWritten(notes, store, id, role)
+	if id == 0 then return notes end
+	local written = store:display(id)
+	if written == store:displayEvaluated(id) then return notes end
+	if #written > MAX_WRITTEN_NOTE then written = written:sub(1, MAX_WRITTEN_NOTE - 1) .. "…" end
+	return appendNote(notes, "note", string.format(MSG.noteWritten, role, written))
+end
+
 --- The help and note lines a diagnostic carries, or nil when it has none. Computed lazily the
 --- same way the message is.
 ---@param res lye.check.Result
@@ -1474,6 +1494,10 @@ function diag.notes(res, index)
 	local notes
 	if code == CODES.type then
 		local reason = res.reasons and res.reasons[index]
+		if tag == 0 or tag == 1 then
+			notes = appendWritten(notes, store, second, "expected")
+			notes = appendWritten(notes, store, third, "found")
+		end
 		if tag == 0 then
 			if reason ~= nil then
 				notes = appendNote(notes, "note", fmt.mismatch(fmt.type(store, second), fmt.type(store, third)))

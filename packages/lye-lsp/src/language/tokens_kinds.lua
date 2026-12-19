@@ -13,6 +13,7 @@
 local ast = require("lye-parser.ast")
 local select = require("lye-engine")
 local AST_KIND, AST_FLAG = ast.KIND, ast.FLAG
+local TYPE_KIND = require("lye-types").KIND
 local syntax = require("lye-lsp.language.semantic_map")
 local tokensLegend = require("lye-lsp.language.tokens_legend")
 
@@ -162,6 +163,17 @@ function tokenKinds.types(server, uri, result, kinds, from, to)
 			local current = kinds[start]
 			if current == nil or current == "variable" or current == "parameter" then
 				local read = syntax.readAsName(names, assert(result:callee(node)), start, start)
+				if read == nil then
+					-- A global the definitions declare, like `print` or `getmetatable`, has no
+					-- variable in the document and no signature of its own; the type the checker
+					-- gave the reference still says it holds a function or a library table.
+					local held = syntax.typeOfExpression(names, node, start)
+					if held and select.isFn(held) then
+						read = "function"
+					elseif held and select.isKind(held, TYPE_KIND.class) then
+						read = "namespace"
+					end
+				end
 				-- A parameter whose type is a function keeps the colour it had before the split;
 				-- the other upgrades are for a name that is not a parameter at all.
 				local isUpgrade = read == "function" or read == "class" or read == "namespace"
