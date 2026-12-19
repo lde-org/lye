@@ -43,7 +43,8 @@ local function parseFixture(path)
 	local source = harness.read(path)
 	---@type lye.test.Section[]
 	local sections = { { name = "main.lua", lines = {} } }
-	for line in (source .. "\n"):gmatch("(.-)\n") do
+	-- A Windows checkout writes `\r\n`; the `\r` is not part of a query's expected text.
+	for line in (source .. "\n"):gmatch("(.-)\r?\n") do
 		local file = line:match("^%-%-%- file:%s*(.+)$")
 		if file then
 			sections[#sections + 1] = { name = assert(file:match("^%s*(.-)%s*$")), lines = {} }
