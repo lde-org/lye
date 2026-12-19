@@ -27,14 +27,22 @@ test.it("checks the core checker sources and a few inferred types", function()
 	local previousRoot, previousEnabled = cache.root(), cache.enabled()
 	cache.setRoot(SCRATCH .. "/self-check-cache")
 	cache.setEnabled(true)
+	-- A package reads its dependencies through its own target/, which a fresh checkout has not
+	-- made yet; `lye check` would sync it first, so the test does too.
+	local autosync = require("lye-lsp.autosync")
+	autosync.force(true)
 	for _, pkg in ipairs({ "lye-types", "lye-check", "lye-skeleton" }) do
+		autosync.ensure(ROOT .. "/packages/" .. pkg)
 		local files = sourceFiles(pkg)
 		test.greater(#files, 0, "sources found for " .. pkg)
 		local collector = report.collect()
 		local isOk = check.files(files, collector)
-		test.equal(#collector.collect, 0, pkg .. " has findings")
+		local found = {}
+		for _, entry in ipairs(collector.collect) do found[#found + 1] = tostring(entry.message or entry) end
+		test.equal(#collector.collect, 0, pkg .. " has findings: " .. table.concat(found, "; "))
 		test.equal(isOk, true, pkg .. " checks clean")
 	end
+	autosync.force(false)
 	cache.setEnabled(previousEnabled)
 	cache.setRoot(previousRoot)
 	local source = "local count = 1\nlocal label = \"x\"\nlocal total = count + 1\nreturn label, total\n"
