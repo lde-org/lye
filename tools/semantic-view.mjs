@@ -11,8 +11,8 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const file = resolve(process.argv[2] ?? "packages/lye-lsp/src/language.lua");
-const binary = process.argv[3] ?? process.env.LYE_BINARY ?? "./packages/lye-lsp/lye-lsp";
+const file = resolve(process.argv[2] ?? "packages/lye/src/language.lua");
+const binary = process.argv[3] ?? process.env.LYE_BINARY ?? "./packages/lye/lye";
 const source = readFileSync(file, "utf8");
 const URI = `file://${file}`;
 

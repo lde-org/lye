@@ -1,6 +1,6 @@
 # lye for Neovim
 
-LuaJIT language support in Neovim, from the `lye-lsp` language server: types, narrowing,
+LuaJIT language support in Neovim, from the `lye` language server: types, narrowing,
 diagnostics, hover, completion, navigation, semantic tokens and the rest of the protocol.
 
 The plugin is a thin wrapper around Neovim's built-in LSP client. There is no language logic here:
@@ -9,25 +9,22 @@ the server answers, and Neovim draws what it says.
 ## Requirements
 
 - Neovim 0.11 or newer, for `vim.lsp.config()` and `vim.lsp.enable()`.
-- A `lye` or `lye-lsp` executable on `PATH`, or a path in `server_path`.
+- A `lye` executable on `PATH`, or a path in `server_path`.
 
 Build the server from this repository:
 
 ```sh
-tools/compile.sh   # writes packages/lye-lsp/lye-lsp
+tools/compile.sh   # writes packages/lye/lye
 ```
 
 It compiles a snapshot of the working tree in a temporary directory, so generated test fixtures
-under `packages/lye-lsp/target/` do not end up in the binary.
+under `packages/lye/target/` do not end up in the binary.
 
 Then either put that directory on `PATH`, or name the file when setting the plugin up:
 
 ```lua
-require("lye").setup({ server_path = "/path/to/lye/packages/lye-lsp/lye-lsp" })
+require("lye").setup({ server_path = "/path/to/lye/packages/lye/lye" })
 ```
-
-The plugin looks for `lye-lsp` first, then `lye`: the lde package builds the former, while the
-standalone release and the command line are called the latter.
 
 ## Install
 
@@ -149,5 +146,5 @@ vim.lsp.enable("lua_ls", false)
 The smoke test needs a built binary and no display:
 
 ```sh
-LYE_BINARY="$PWD/packages/lye-lsp/lye-lsp" nvim --headless --clean -l editors/neovim/tests/smoke.lua
+LYE_BINARY="$PWD/packages/lye/lye" nvim --headless --clean -l editors/neovim/tests/smoke.lua
 ```

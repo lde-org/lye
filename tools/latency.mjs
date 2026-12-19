@@ -32,7 +32,7 @@ import { rmSync } from "node:fs";
 const tree = process.argv[2] ?? "/home/once/Projects/Personal/lye";
 // The largest source file is the worst case; `FILE` names another one, which is what a typical
 // keystroke looks like rather than the ceiling.
-const file = process.env.FILE ?? `${tree}/packages/lye-lsp/src/language.lua`;
+const file = process.env.FILE ?? `${tree}/packages/lye/src/language.lua`;
 const text = await Bun.file(file).text();
 const uri = `file://${file}`;
 const rounds = Number(process.env.ROUNDS ?? 5);
@@ -55,7 +55,7 @@ const request = (id, method, params) => ({ jsonrpc: "2.0", id, method, params })
 
 async function once() {
 	if (cold) rmSync(cache, { recursive: true, force: true });
-	const child = spawn("lde", ["run", "-C", `${tree}/packages/lye-lsp`, "tests/fixtures/server.lua"], {
+	const child = spawn("lde", ["run", "-C", `${tree}/packages/lye`, "tests/fixtures/server.lua"], {
 		cwd: tree,
 		env: { ...process.env, LYE_CACHE_DIR: cache, LYE_TRACE: process.env.LYE_TRACE ?? "timing" },
 		stdio: ["pipe", "pipe", "pipe"],

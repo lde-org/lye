@@ -18,8 +18,8 @@ function M.check()
 	-- may have named a path, and reporting a different executable as "found" would hide that.
 	local program = type(cmd) == "table" and cmd[1] or lye.executable()
 	local advice = {
-		"Build it: lde compile -C packages/lye-lsp",
-		"Or name it: require('lye').setup({ server_path = '/path/to/lye-lsp' })",
+		"Build it: lde compile -C packages/lye",
+		"Or name it: require('lye').setup({ server_path = '/path/to/lye' })",
 	}
 
 	if not program then

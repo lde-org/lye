@@ -11,9 +11,9 @@
 	fail at runtime — the false-negative oracle writes programs that do — but then the line that
 	failed is what the solver should have refused.
 
-		lde run -C packages/lye-lsp ../../tools/fuzz.lua
-		lde run -C packages/lye-lsp ../../tools/fuzz.lua --seeds 3000 --start 1
-		lde run -C packages/lye-lsp ../../tools/fuzz.lua --seeds 200 --no-minimize
+		lde run -C packages/lye ../../tools/fuzz.lua
+		lde run -C packages/lye ../../tools/fuzz.lua --seeds 3000 --start 1
+		lde run -C packages/lye ../../tools/fuzz.lua --seeds 200 --no-minimize
 
 	Findings land under /tmp/lye-fuzz (or --out): one minimized repro per distinct signature under
 	findings/, and report.md grouping them, with the seed, the oracle and expected against got.

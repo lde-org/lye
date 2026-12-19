@@ -1,0 +1,65 @@
+{
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
+	"name": "lye",
+	"version": "0.2.1",
+	"description": "A language server for LuaJIT",
+	"bin": "main.lua",
+	"dependencies": {
+		"lye-framework": {
+			"path": "../lye-framework"
+		},
+		"lye-resolve": {
+			"path": "../lye-resolve"
+		},
+		"lye-json": {
+			"path": "../lye-json"
+		},
+		"lye-lexer": {
+			"path": "../lye-lexer"
+		},
+		"lye-types": {
+			"path": "../lye-types"
+		},
+		"lye-parser": {
+			"path": "../lye-parser"
+		},
+		"lye-rpc": {
+			"path": "../lye-rpc"
+		},
+		"lye-doc": {
+			"path": "../lye-doc"
+		},
+		"lye-defs": {
+			"path": "../lye-defs"
+		},
+		"lye-plugin": {
+			"path": "../lye-plugin"
+		},
+		"lye-cdef": {
+			"path": "../lye-cdef"
+		},
+		"fs": {
+			"version": "^0.3.0"
+		},
+		"rapidhash": {
+			"version": "^0.1.0"
+		},
+		"env": {
+			"version": "^0.1.0"
+		},
+		"lye-plugin-require": {
+			"path": "../lye-plugin-require"
+		},
+		"threading": {
+			"git": "https://github.com/lde-org/threading"
+		},
+		"lye-engine": {
+			"path": "../lye-engine"
+		}
+	},
+	"devDependencies": {
+		"lde-test": {
+			"git": "https://github.com/lde-org/lde"
+		}
+	}
+}

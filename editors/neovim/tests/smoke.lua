@@ -5,7 +5,7 @@
 	`setup()` starts a client on a Lua buffer, that diagnostics and a request travel, and that the
 	restart command replaces the client rather than leaving the buffer attached to a dead one.
 
-	    LYE_BINARY=/path/to/lye-lsp nvim --headless --clean -l tests/smoke.lua
+	    LYE_BINARY=/path/to/lye nvim --headless --clean -l tests/smoke.lua
 
 	`LYE_BINARY` is required: a test that silently passes because no server was found would pass
 	on a machine where the plugin does not work at all.

@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          lde run -C packages/lye-lsp src/main.lua check "$PWD" --cache "$RUNNER_TEMP/lye-cache" --no-color 2>&1 | tee "$RUNNER_TEMP/lye-cold.out"
+          lde run -C packages/lye src/main.lua check "$PWD" --cache "$RUNNER_TEMP/lye-cache" --no-color 2>&1 | tee "$RUNNER_TEMP/lye-cold.out"
 
       - name: Persisted cache parity
         if: matrix.os == 'ubuntu-22.04'

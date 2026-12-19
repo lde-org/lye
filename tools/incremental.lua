@@ -14,9 +14,9 @@
 	from the text itself, so a whole-text change exercises it as well as a ranged one. Set `LSP=0`
 	to skip it.
 
-		lde run -C packages/lye-lsp ../../tools/incremental.lua
-		STEPS=8 SEED=7 lde run -C packages/lye-lsp ../../tools/incremental.lua
-		LSP=0 lde run -C packages/lye-lsp ../../tools/incremental.lua
+		lde run -C packages/lye ../../tools/incremental.lua
+		STEPS=8 SEED=7 lde run -C packages/lye ../../tools/incremental.lua
+		LSP=0 lde run -C packages/lye ../../tools/incremental.lua
 
 	A mismatch is written under `/tmp/lye-incremental-failures/` (or the directory named by
 	`LYE_INCREMENTAL_FAILURES`) as the source after the edit, the edit that produced it, both
@@ -89,7 +89,7 @@ if ROOT:sub(1, 1) ~= "/" then
 	end
 end
 local FAILURES = os.getenv("LYE_INCREMENTAL_FAILURES") or "/tmp/lye-incremental-failures"
-local LSP_PACKAGE = ROOT .. "/packages/lye-lsp"
+local LSP_PACKAGE = ROOT .. "/packages/lye"
 local LSP_FIXTURE = LSP_PACKAGE .. "/tests/fixtures/server.lua"
 -- Paths the LSP sessions write while the run is in flight. A pid segment keeps two runs on the
 -- same machine from writing each other's frames and cache: a shared file makes one session read

@@ -1,7 +1,7 @@
 # Diagnostic catalogue
 
 Every `code` the live pipeline emits: `lye-check` for body findings, `lye-signature` for
-annotations and declarations, `lye-lsp` for modules and the CLI, and `lye-lexer`/`lye-parser`/
+annotations and declarations, `lye` for modules and the CLI, and `lye-lexer`/`lye-parser`/
 `lye-cdef` for syntax.
 
 Default severity is what the emitter passes before a workspace policy runs. `no-any`,
@@ -25,7 +25,7 @@ otherwise they are appended to the message after a newline.
 Each fixture can be run with:
 
 ```
-lde run -C packages/lye-lsp src/main.lua -- check spec/fixtures/diagnostics --no-color --codes
+lde run -C packages/lye src/main.lua -- check spec/fixtures/diagnostics --no-color --codes
 ```
 
 ## Body findings (`lye-check/src/diag.lua`)
@@ -73,7 +73,7 @@ lde run -C packages/lye-lsp src/main.lua -- check spec/fixtures/diagnostics --no
 
 | Code | Emitter | Templates |
 |---|---|---|
-| `missing-module` | `lye-lsp` | ``cannot find module `x` `` + ``help: did you mean `pkg.x`?``; ``module `x` requires feature `f` `` / ``module `x` requires features `a`, `b` `` |
+| `missing-module` | `lye` | ``cannot find module `x` `` + ``help: did you mean `pkg.x`?``; ``module `x` requires feature `f` `` / ``module `x` requires features `a`, `b` `` |
 | `syntax` | lexer/parser | ``unexpected `:` ``, ``invalid byte 0x7f in source``, ``unterminated string``, ``unterminated long string or comment``, ``unterminated label``, ``malformed number``, ``expected `end`, found `x` ``, ``expected identifier, found `x` ``, ``expected expression, found `x` `` |
 | `cdef` | `lye-cdef`, `lye-plugin` | ``expected `int`, found `x` ``, ``expected identifier, found `x` ``, ``cannot find C type `x` ``, plus LuaJIT's own wording with ``, near `x` `` (no line number) |
 

@@ -1,8 +1,8 @@
 {
 	"$schema": "https://raw.githubusercontent.com/lde-org/lye/master/schemas/lye.schema.json",
 	"requirePaths": [
-		"packages/lye-lsp/target/?.lua",
-		"packages/lye-lsp/target/?/init.lua",
+		"packages/lye/target/?.lua",
+		"packages/lye/target/?/init.lua",
 		"editors/neovim/lua/?.lua",
 		"editors/neovim/lua/?/init.lua",
 		"corpus/third-party/?.lua",

@@ -45,13 +45,13 @@ If there is none and this skill lives in the lye checkout, build it or run the p
 ```bash
 # from the lye repository
 tools/compile.sh
-./packages/lye-lsp/lye-lsp --version
+./packages/lye/lye --version
 
 # or without compiling
-lde run -C /path/to/lye/packages/lye-lsp -- check --cold /absolute/path/to/project
+lde run -C /path/to/lye/packages/lye -- check --cold /absolute/path/to/project
 ```
 
-When `lye` is run through `lde run -C <lye-lsp>`, pass absolute project paths. Relative paths resolve against `packages/lye-lsp`.
+When `lye` is run through `lde run -C packages/lye`, pass absolute project paths. Relative paths resolve against `packages/lye`.
 
 For an lde package, build first so `target/` holds current dependency sources:
 

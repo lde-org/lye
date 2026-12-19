@@ -6,7 +6,7 @@
  * it takes. Every answer is summarised, so a row of dashes means the server did not answer rather
  * than that it answered quickly.
  *
- *     node tests/compare.mjs --lye ../lye-lsp/lye-lsp --luals ~/Tools/lua-language-server \
+ *     node tests/compare.mjs --lye ../../packages/lye/lye --luals ~/Tools/lua-language-server \
  *         --emmylua ~/.local/bin/emmylua_ls [--iterations 20] [--json out.json]
  *
  * The three rows are the servers; the columns are the rounds of requests. A server whose binary is

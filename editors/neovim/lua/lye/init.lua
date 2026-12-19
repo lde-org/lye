@@ -21,9 +21,9 @@ local M = {}
 ---@field restart fun()
 
 
---- The names the server is installed under: `lye-lsp` is what the lde package builds, and `lye`
---- is what the standalone release and the command line are called. An explicit path wins over both.
-M.names = { "lye-lsp", "lye" }
+--- The name the server is installed under, by the lde package and the standalone release alike.
+--- An explicit path wins over it.
+M.names = { "lye" }
 
 --- The server on `PATH`, or nil when neither name resolves.
 ---@return string?
@@ -61,7 +61,7 @@ function M.extensions(root, path)
 end
 
 ---@class lye.NeovimConfig
----@field server_path string? path to the executable, looked up as `lye-lsp`/`lye` when absent
+---@field server_path string? path to the executable, looked up as `lye` when absent
 ---@field discover_extensions boolean? read plugin extensions and add their filetypes; default true
 ---@field filetypes string[]? the filetypes the client starts on, filled in from the plugins when
 --- not given here

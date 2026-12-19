@@ -8,11 +8,11 @@ impl LyeExtension {
     /// Where the server is. A binary the user installed is used as it is; the extension does not
     /// bundle one, so the version of lye that runs is the one the user has.
     fn server_path(worktree: &Worktree) -> Result<String> {
-        match worktree.which("lye-lsp") {
+        match worktree.which("lye") {
             Some(path) => Ok(path),
             None => Err(
-                "lye-lsp was not found on PATH. Install lye so that `lye-lsp` is on your PATH, \
-                 or point Zed at it with `lsp.lye-lsp.binary.path` in your settings."
+                "lye was not found on PATH. Install lye so that `lye` is on your PATH, \
+                 or point Zed at it with `lsp.lye.binary.path` in your settings."
                     .to_string(),
             ),
         }

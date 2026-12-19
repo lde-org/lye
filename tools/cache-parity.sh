@@ -14,7 +14,7 @@
 set -uo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-LSP="$ROOT/packages/lye-lsp"
+LSP="$ROOT/packages/lye"
 cacheDir=""
 coldOutput=""
 while [ "$#" -gt 0 ]; do

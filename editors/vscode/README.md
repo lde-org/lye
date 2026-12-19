@@ -51,8 +51,8 @@ npm run package
 framing, an open document and the requests an editor makes — and prints the round trip for each:
 
 ```sh
-LYE_BINARY=../lye-lsp/lye-lsp npm run benchmark -- --iterations 50
-LYE_BINARY=../lye-lsp/lye-lsp npm run benchmark -- --source ../some/big.lua
+LYE_BINARY=../../packages/lye/lye npm run benchmark -- --iterations 50
+LYE_BINARY=../../packages/lye/lye npm run benchmark -- --source ../some/big.lua
 ```
 
 Each row also prints what the request answered, so a number is never about an empty reply. For the
@@ -67,7 +67,7 @@ answered and how long it took — plus the capabilities each advertises, which i
 client can rely on:
 
 ```sh
-npm run compare -- --lye ../lye-lsp/lye-lsp --luals ~/Tools/lua-language-server \
+npm run compare -- --lye ../../packages/lye/lye --luals ~/Tools/lua-language-server \
 	--emmylua ~/.local/bin/emmylua_ls --iterations 10 --json /tmp/compare.json
 ```
 

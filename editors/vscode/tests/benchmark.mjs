@@ -6,7 +6,7 @@
  * call, completion after a dot, completion of a name, go-to-definition, document symbols,
  * semantic tokens, and the round trip from a keystroke to the diagnostics the editor draws.
  *
- *     LYE_BINARY=../lye-lsp/lye-lsp node tests/benchmark.mjs [--iterations 50] [--json out.json]
+ *     LYE_BINARY=../../packages/lye/lye node tests/benchmark.mjs [--iterations 50] [--json out.json]
  */
 
 import { spawn } from "node:child_process";

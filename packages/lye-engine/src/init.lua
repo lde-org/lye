@@ -1487,7 +1487,7 @@ function engine.analyzeDocument(source, options)
 	local uri = options and options.uri
 	if type(uri) ~= "string" or uri == "" then
 		oneShot = oneShot + 1
-		uri = root .. "/.lye-lsp-" .. oneShot .. ".lua"
+		uri = root .. "/.lye-" .. oneShot .. ".lua"
 	end
 	local ws = workspaceFor(root, options)
 	local result

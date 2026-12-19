@@ -32,27 +32,27 @@ fixed from here — they are grammar-level, not query-level:
 ## What it does
 
 Zed already highlights Lua, so this extension is only a way to run the server: it looks up
-`lye-lsp` on your `PATH` and starts it over stdio for Lua buffers. Nothing is bundled, so the
+`lye` on your `PATH` and starts it over stdio for Lua buffers. Nothing is bundled, so the
 version that runs is the one you installed.
 
 ## Requirements
 
-`lye-lsp` on your `PATH`:
+`lye` on your `PATH`:
 
 ```
-lde install lye-lsp      # or, from the repository root: tools/compile.sh
+lde install lye      # or, from the repository root: tools/compile.sh
 ```
 
-`tools/compile.sh` builds `packages/lye-lsp/lye-lsp` from a clean snapshot of the working tree;
-`lde compile -C packages/lye-lsp` only works in a checkout whose `target/` holds no test fixtures.
+`tools/compile.sh` builds `packages/lye/lye` from a clean snapshot of the working tree;
+`lde compile -C packages/lye` only works in a checkout whose `target/` holds no test fixtures.
 
 If it lives somewhere else, point Zed at it rather than moving it:
 
 ```json
 {
   "lsp": {
-    "lye-lsp": {
-      "binary": { "path": "/full/path/to/lye-lsp" }
+    "lye": {
+      "binary": { "path": "/full/path/to/lye" }
     }
   }
 }

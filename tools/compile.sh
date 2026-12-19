@@ -1,8 +1,8 @@
 #!/bin/sh
-# Compile lye-lsp from a snapshot of this checkout, not from the checkout itself.
+# Compile lye from a snapshot of this checkout, not from the checkout itself.
 #
-# `lde compile -C packages/lye-lsp` walks the package's source, and a checkout that
-# has run the test suite has generated fixtures under packages/lye-lsp/target/ that
+# `lde compile -C packages/lye` walks the package's source, and a checkout that
+# has run the test suite has generated fixtures under packages/lye/target/ that
 # are not valid sources. This copies the tracked working tree (local edits and new
 # files included, ignored build output excluded) to a temporary directory and
 # compiles there, leaving the caller's target/ untouched.
@@ -14,7 +14,7 @@ usage() {
 usage: tools/compile.sh [--target <target>] [--outfile <path>] [--ensure-mingw] [--allow-no-threading]
 
   --target <target>   cross-compile for an lde release target
-  --outfile <path>    where to write the binary (default: packages/lye-lsp/lye-lsp)
+  --outfile <path>    where to write the binary (default: packages/lye/lye)
   --ensure-mingw      ask lde to install its Windows toolchain too
   --allow-no-threading  build even when the lde cannot export lde_preload
 
@@ -75,7 +75,7 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || {
 }
 
 if [ -z "$outfile" ]; then
-	outfile=$root/packages/lye-lsp/lye-lsp
+	outfile=$root/packages/lye/lye
 else
 	case "$outfile" in
 		/* | [A-Za-z]:*) ;;
@@ -150,7 +150,7 @@ check_preload() {
 	# working directory to both -C and --outfile. Work from the snapshot with
 	# relative paths, then move the result to the caller's path.
 	cd "$tmp"
-	set -- compile -C packages/lye-lsp --outfile ../../lye-lsp
+	set -- compile -C packages/lye --outfile ../../lye
 	[ -n "$target" ] && set -- "$@" --target "$target"
 
 	lde "$@"
@@ -158,5 +158,5 @@ check_preload() {
 
 # The check runs before the move: a binary that failed it is thrown away with the snapshot rather
 # than left where a caller would run it.
-check_preload "$tmp/lye-lsp" || exit 1
-mv "$tmp/lye-lsp" "$outfile"
+check_preload "$tmp/lye" || exit 1
+mv "$tmp/lye" "$outfile"

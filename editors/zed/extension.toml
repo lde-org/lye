@@ -15,6 +15,6 @@ commit = "10fe0054734eec83049514ea2e718b2a56acd0c9"                    # v0.5.0
 repository = "https://github.com/EmmyLuaLs/tree-sitter-emmyluadoc"
 commit = "ea755c0fd34c07e16597bd62a404d6eba2a3891e"
 
-[language_servers.lye-lsp]
+[language_servers.lye]
 name = "lye"
 languages = ["Lua"]

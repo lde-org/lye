@@ -7,7 +7,7 @@
  * without the arguments is what let a server that rejected `--stdio` look healthy. Run it
  * against a built binary:
  *
- *     LYE_BINARY=../lye-lsp/lye-lsp node tests/smoke.mjs
+ *     LYE_BINARY=../../packages/lye/lye node tests/smoke.mjs
  */
 
 import { spawn } from "node:child_process";
