@@ -54,6 +54,22 @@ test.it("reads bitfields, qualifiers and unnamed members", function()
 	local nested = parse("struct Outer { struct { int x; } inner; };")
 	test.equal(memberType(nested, "Outer", "inner"), "{ x: number }")
 end)
+test.it("reads a plain char with the target ABI's signedness", function()
+	-- 0xFF in a plain `char` is -1 where `char` is signed (x86, Apple) and 255 where it is
+	-- unsigned (ARM and PowerPC Linux): an array of that size is an error only on the first.
+	---@param sample string
+	---@param unsignedChar boolean
+	---@return string
+	local function strictError(sample, unsignedChar)
+		local namespace = cdef.parse(sample, nil, { strict = true, unsignedChar = unsignedChar })
+		return namespace.error and namespace.error.message or ""
+	end
+	local plain = "static const char c = 0xFF; int x[c];"
+	test.equal(strictError(plain, false), "size of C type is unknown or too large")
+	test.equal(strictError(plain, true), "")
+	test.equal(strictError("static const signed char c = 0xFF; int x[c];", true),
+		"size of C type is unknown or too large", "`signed char` is signed on every target")
+end)
 test.it("reads a type written as a string", function()
 	local namespace = parse("typedef struct { double x, y; } Vec;")
 	local vecType = cdef.typeOf(namespace, "Vec")

@@ -119,6 +119,7 @@ local strict = {}
 ---@field externalNames table<string, lye.cdef.strict.Symbol>
 ---@field externalConstants table<string, { value: integer, unsigned: boolean? }>
 ---@field externalTags table<string, lye.cdef.strict.CType>
+---@field unsignedChar boolean whether a plain `char` is unsigned on the target
 ---@field externalLookup (fun(name: string): table<string, unknown>?)?
 ---@field externalTagLookup (fun(name: string): table<string, unknown>?)|nil
 ---@field tags table<string, lye.cdef.strict.CType>
@@ -1821,8 +1822,9 @@ function Parser:declSpec(decl, allowed)
 			fp = true
 			if cds.LONG then size = 16 end
 		elseif cds.CHAR then
-			-- A plain `char` is one signed byte on the targets LuaJIT runs here; `unsigned char`
-			-- keeps the unsigned flag the specifier wrote.
+			-- A plain `char` takes the ABI's signedness, as LuaJIT's `CTF_UCHAR` does: unsigned on
+			-- ARM and PowerPC Linux, signed on x86 and Apple. `signed`/`unsigned char` say theirs.
+			if not cds.SIGNED and not cds.UNSIGNED then unsigned = self.unsignedChar end
 		elseif cds.SHORT then
 			size = 2
 		elseif cds.LONGLONG then
@@ -2222,6 +2224,10 @@ end
 
 -- ---------------------------------------------------------------------------
 
+--- Whether a plain `char` is unsigned for the LuaJIT running this: the same `(char)-1 > 0` test
+--- LuaJIT's own `CTF_UCHAR` makes when it is compiled.
+local HOST_UNSIGNED_CHAR = tonumber(require("ffi").new("char", -1)) > 0
+
 --- Parse a cdef text strictly.
 ---
 ---@class lye.cdef.strict.Options
@@ -2230,6 +2236,7 @@ end
 ---@field constants table<string, { value: integer, unsigned: boolean? }>?
 ---@field tags table<string, { kind: string?, union: boolean?, size: integer?, align: integer?, fields: lye.cdef.strict.Field[]?, vla: boolean? }>?
 ---@field external { name: fun(name: string): table<string, unknown>?, tag: fun(name: string): table<string, unknown>? }?
+---@field unsignedChar boolean? whether a plain `char` is unsigned; the running LuaJIT's ABI when absent
 
 ---@param text string
 ---@param options lye.cdef.strict.Options?
@@ -2237,6 +2244,8 @@ end
 ---@return unknown[]? tokens the same stream in the tolerant parser's token shape, when it can be reused (no `#` line, string or character literal)
 function strict.parse(text, options)
 	options = options or {}
+	local unsignedChar = options.unsignedChar
+	if unsignedChar == nil then unsignedChar = HOST_UNSIGNED_CHAR end
 	local external = options.external
 	local parser = setmetatable({
 		text = text, i = 1, line = 1, c = 1, tok = { kind = "eof", start = 1, stop = 0, spell = "" },
@@ -2245,6 +2254,7 @@ function strict.parse(text, options)
 		externalTagLookup = external and external.tag or nil,
 		tags = {}, tmask = "default", tokenList = {},
 		packstack = { [0] = 255 }, curpack = 0, depth = 0, sb = {},
+		unsignedChar = unsignedChar,
 	}, Parser)
 	for name in pairs(BUILTIN_TYPEDEF) do
 		parser.names[name] = { kind = "typedef", type = parser:typedefType(name) }
