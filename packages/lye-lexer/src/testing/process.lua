@@ -48,7 +48,10 @@ return function(options)
 		end
 	end
 	if options.input then
-		parts[#parts + 1] = "lde run " .. quote(FEED) .. " -- " .. quote(options.input)
+		-- Plain LuaJIT (`lde --lua`), not `lde run`: the feeder needs no package, and a second
+		-- `lde run` in the same directory syncs `target/` while the child is loading from it. On
+		-- Windows that re-creates the package's own link, and the child fails to find its modules.
+		parts[#parts + 1] = "lde --lua " .. quote(FEED) .. " " .. quote(options.input)
 		if options.chunk then parts[#parts + 1] = " " .. options.chunk end
 		parts[#parts + 1] = " 2>" .. discard .. " | "
 	end

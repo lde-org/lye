@@ -29,7 +29,6 @@ local resolver = {}
 ---@field canonical table<string, string>
 ---@field libraryRoots string[]
 ---@field exclude string[]
----@field ldeTest table<string, string|false>
 ---@field generation integer
 ---@field error string?
 ---@field modules (fun(name: string): string?, string?)?
@@ -313,36 +312,50 @@ local function ownerOf(config, fromFile)
 	return answer
 end
 
---- The newest installed lde-test checkout, as v2's `installedLdeTest` reads it.
----@param config lye.resolve.Config
+--- Where lde keeps its installs, by lde's own rule: `LDE_HOME`, else `.lde` under the first set of
+--- `HOME` and `USERPROFILE`. Windows has no `HOME` unless a shell like Git Bash sets one, so
+--- reading `HOME` alone finds no harness and no dependency tier there. Nil when neither is set.
 ---@return string?
-local function installedLdeTest(config)
+function resolver.ldeHome()
 	local home = os.getenv("LDE_HOME")
-	if home == nil or home == "" then
-		local user = os.getenv("HOME")
-		if user == nil then return nil end
-		home = user .. "/.lde"
-	end
-	home = normalize(home)
-	local held = config.ldeTest[home]
+	if home ~= nil and home ~= "" then return normalize(home) end
+	local user = os.getenv("HOME")
+	if user == nil or user == "" then user = os.getenv("USERPROFILE") end
+	if user == nil or user == "" then return nil end
+	return normalize(user .. "/.lde")
+end
+
+---@type table<string, string|false>
+local ldeTestByHome = {}
+
+--- The harness `lde test` preloads, from the newest lde checkout lde installed: the one the runner
+--- was built from. Checkouts sit one level under `<home>/git` (`lde-<rev>`, `lde-test-<rev>`), so
+--- only that level is read; walking every checkout's tree for one file costs seconds.
+---@return string?
+function resolver.installedLdeTest()
+	local home = resolver.ldeHome()
+	if home == nil then return nil end
+	local held = ldeTestByHome[home]
 	if held ~= nil then return held or nil end
 	local found, foundTime = nil, -1
 	local git = home .. "/git"
-	if fs.isdir(git) then
-		-- `fs` matches the glob against the platform's separator and leaves the pattern's as written.
-		for path in fs.scan(git, ("lde-*/packages/lde-test/src/init.lua"):gsub("/", string.sub(package.config, 1, 1)), {
-			absolute = true, followSymlinks = true,
-		}) do
-			local stat = fs.stat(path)
-			local time = stat and stat.modifyTime or 0
-			-- The walk yields the platform's separator; the tie-break compares the `/` spelling kept.
-			path = path:gsub("\\", "/")
-			if found == nil or time > foundTime or (time == foundTime and path < found) then
-				found, foundTime = path, time
+	local entries = fs.isdir(git) and fs.readdir(git) or nil
+	if entries ~= nil then
+		for entry in entries do
+			local name = entry.name
+			if name:sub(1, 4) == "lde-" then
+				local candidate = git .. "/" .. name .. "/packages/lde-test/src/init.lua"
+				local stat = fs.stat(candidate)
+				if stat ~= nil then
+					local time = stat.modifyTime or 0
+					if found == nil or time > foundTime or (time == foundTime and candidate < found) then
+						found, foundTime = candidate, time
+					end
+				end
 			end
 		end
 	end
-	config.ldeTest[home] = found or false
+	ldeTestByHome[home] = found or false
 	return found
 end
 
@@ -405,7 +418,9 @@ end
 function resolver.config(root)
 	assert(type(root) == "string" and root ~= "", "resolve.config expects a root directory")
 	assert(Uri.isAbsolute(root), "resolve.config expects an absolute root")
-	root = normalize(root)
+	-- Canonical, like every file it owns: a root reached through a symlink (macOS's `/var`, `/tmp`)
+	-- or a Windows short name (`RUNNER~1`) must still contain the canonical files under it.
+	root = realpath(normalize(root))
 	---@type lye.resolve.Config
 	local config = {
 		root = root,
@@ -420,7 +435,6 @@ function resolver.config(root)
 		canonical = {},
 		libraryRoots = {},
 		exclude = {},
-		ldeTest = {},
 		generation = 0,
 	}
 	loadSettings(config)
@@ -437,12 +451,7 @@ local tierEnvCache = setmetatable({}, { __mode = "k" })
 local function tierOf(config, path)
 	local held = tierEnvCache[config]
 	if held == nil then
-		local home = os.getenv("LDE_HOME")
-		if home == nil or home == "" then
-			local user = os.getenv("HOME")
-			home = user and (user .. "/.lde") or nil
-		end
-		held = { home = home and normalize(home) or false }
+		held = { home = resolver.ldeHome() or false }
 		tierEnvCache[config] = held
 	end
 	if held.home and under(path, held.home) then return "dependency" end
@@ -722,7 +731,7 @@ local function resolveModule(config, name, fromFile, host)
 
 	-- 6. The test harness lde installs, even when the package does not list it.
 	if not answer and (name == "lde-test" or name == "lpm-test") then
-		local harness = installedLdeTest(config)
+		local harness = resolver.installedLdeTest()
 		if harness then answer = { path = canonical(config, harness), tier = tierOf(config, canonical(config, harness)) } end
 	end
 

@@ -1,17 +1,7 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local cdef = require("lye-cdef")
-local LUAJIT = os.getenv("LUAJIT") or "luajit"
-local function luajitAvailable()
-	if os.getenv("LYE_NO_LUAJIT") == "1" then return false end
-	local handle = io.popen("command -v " .. LUAJIT .. " 2>/dev/null")
-	if handle == nil then return false end
-	local path = handle:read("*l")
-	handle:close()
-	return path ~= nil and path ~= ""
-end
-local available = luajitAvailable()
-local it = available and test.it or test.skipIf(true)
+local luajitError = require("tests.luajit")
 local BLOCKS = {
 	[[
 	typedef void*    HANDLE;
@@ -45,29 +35,11 @@ local BLOCKS = {
 }
 ---@param text string
 ---@return string
-local function luajitError(text)
-	local input = os.tmpname()
-	local file = assert(io.open(input, "wb"))
-	file:write(text)
-	file:close()
-	local command = string.format(
-		"%s -e 'local ok,e=pcall(require(\"ffi\").cdef, io.read(\"a\")); " .. "io.write(ok and \"\" or e)' < %s 2>&1",
-		LUAJIT,
-		input
-	)
-	local handle = assert(io.popen(command))
-	local output = handle:read("*a")
-	handle:close()
-	os.remove(input)
-	return (output:gsub(" at line %d+$", ""):gsub(" near '([^']*)'", ", near `%1`"))
-end
----@param text string
----@return string
 local function strictError(text)
 	local namespace = cdef.parse(text, nil, { strict = true })
 	return namespace.error and namespace.error.message or ""
 end
-it("answers mutated headers like the real LuaJIT parser", function()
+test.it("answers mutated headers like the real LuaJIT parser", function()
 	local state = 2463534242
 	---@param limit integer
 	---@return integer

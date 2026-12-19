@@ -139,8 +139,16 @@ local function safeCut(tokens, source, position, rand)
 	return #candidates > 0 and candidates[rand(#candidates)] or 1
 end
 test.it("resumes lexer and parser edits over in-repo sources", function()
-	for fileIndex, path in ipairs(FILES) do
-		local base = read(path)
+	-- Both line endings, whatever the checkout wrote: a Windows editor saves `\r\n`, and it moves
+	-- every offset an edit lands on.
+	local sources = {}
+	for _, path in ipairs(FILES) do
+		local text = read(path):gsub("\r\n", "\n")
+		sources[#sources + 1] = { path = path, text = text }
+		sources[#sources + 1] = { path = path .. " (crlf)", text = (text:gsub("\n", "\r\n")) }
+	end
+	for fileIndex, source in ipairs(sources) do
+		local path, base = source.path, source.text
 		for seed = 1, 8 do
 			local rand = random(fileIndex * 100003 + seed * 7919)
 			local position = rand(#base + 1)

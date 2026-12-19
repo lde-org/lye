@@ -139,39 +139,13 @@ end
 --- `lpm-test`). It is not one of the package's dependencies, so a test file's `require` is valid
 --- even when nothing in the workspace declares it. A package that does list it resolves through
 --- its `target/` first, as any dependency does; otherwise the harness comes from the lde
---- installation — `LDE_HOME`, or `~/.lde` — and the newest installed checkout is the one the
+--- installation (`resolve.ldeHome`), and the newest installed checkout is the one the
 --- runner was built from.
-local ldeTestByHome = {}
 ---@param name string
 ---@return string?
 function shared.installedLdeTest(name)
 	if name ~= "lde-test" and name ~= "lpm-test" then return nil end
-	local home = os.getenv("LDE_HOME")
-	if home == nil or home == "" then
-		local user = os.getenv("HOME")
-		if user == nil then return nil end
-		home = user .. "/.lde"
-	end
-	local cached = ldeTestByHome[home]
-	if cached ~= nil then return cached ~= false and cached or nil end
-	local found, foundTime = nil, -1
-	local git = home .. "/git"
-	if fs.isdir(git) then
-		-- `fs` matches the glob against the platform's separator and leaves the pattern's as written.
-		for path in fs.scan(git, ("**/lde-*/packages/lde-test/src/init.lua"):gsub("/", string.sub(package.config, 1, 1)), {
-			absolute = true, followSymlinks = true,
-		}) do
-			local stat = fs.stat(path)
-			local time = stat and stat.modifyTime or 0
-			-- The walk yields the platform's separator; the tie-break compares the `/` spelling kept.
-			path = path:gsub("\\", "/")
-			if found == nil or time > foundTime or (time == foundTime and path < found) then
-				found, foundTime = path, time
-			end
-		end
-	end
-	ldeTestByHome[home] = found or false
-	return found
+	return require("lye-resolve").installedLdeTest()
 end
 
 --- Directories that never hold source to check: a build output and a fetched dependency tree.

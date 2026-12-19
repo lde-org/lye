@@ -1,35 +1,7 @@
 require("lye-lexer.testing.setup")
 local test = require("lde-test")
 local cdef = require("lye-cdef")
-local LUAJIT = os.getenv("LUAJIT") or "luajit"
-local function luajitAvailable()
-	if os.getenv("LYE_NO_LUAJIT") == "1" then return false end
-	local handle = io.popen("command -v " .. LUAJIT .. " 2>/dev/null")
-	if handle == nil then return false end
-	local path = handle:read("*l")
-	handle:close()
-	return path ~= nil and path ~= ""
-end
-local available = luajitAvailable()
-local it = available and test.it or test.skipIf(true)
----@param text string
----@return string
-local function luajitError(text)
-	local input = os.tmpname()
-	local file = assert(io.open(input, "wb"))
-	file:write(text)
-	file:close()
-	local command = string.format(
-		"%s -e 'local ok,e=pcall(require(\"ffi\").cdef, io.read(\"a\")); " .. "io.write(ok and \"\" or e)' < %s 2>&1",
-		LUAJIT,
-		input
-	)
-	local handle = assert(io.popen(command))
-	local output = handle:read("*a")
-	handle:close()
-	os.remove(input)
-	return (output:gsub(" at line %d+$", ""):gsub(" near '([^']*)'", ", near `%1`"))
-end
+local luajitError = require("tests.luajit")
 ---@param text string
 ---@return string
 local function strictError(text)
@@ -190,14 +162,14 @@ local SAMPLES = {
 	"static const short s = 0x1234; int x[s];",
 	"static const unsigned char u = 0x1FF; int x[u];"
 }
-it("answers every sample like the real LuaJIT parser", function()
+test.it("answers every sample like the real LuaJIT parser", function()
 	for _, sample in ipairs(SAMPLES) do
 		local expected = luajitError(sample)
 		local actual = strictError(sample)
 		test.equal(actual, expected, string.format("cdef(%q)", sample))
 	end
 end)
-it("points an error at the token its message names", function()
+test.it("points an error at the token its message names", function()
 	for _, sample in ipairs(SAMPLES) do
 		local namespace = cdef.parse(sample, nil, { strict = true })
 		local errorInfo = namespace.error

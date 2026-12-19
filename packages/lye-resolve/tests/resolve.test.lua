@@ -126,6 +126,69 @@ test.it("invalidates a path and its answer", function()
 	fs.delete(path)
 	fs.rmdir(scratch)
 end)
+test.it("owns the files under a root reached through a link", function()
+	-- macOS's `/tmp` and `/var` are links into `/private`; Windows CI's temp dir is spelled with a
+	-- short name. The files lye answers are canonical, so the root they live under must be too.
+	local real = SCRATCH .. "/linked-real"
+	local link = SCRATCH .. "/linked-alias"
+	fs.rmdir(real)
+	fs.mkdirAll(real)
+	fs.write(real .. "/lde.json", "{ \"name\": \"linked\" }\n")
+	fs.write(real .. "/mod.lua", "return {}\n")
+	if jit.os == "Windows" then
+		-- A junction needs no privilege, where a symbolic link does.
+		os.execute('mklink /J "' .. link:gsub("/", "\\") .. '" "' .. real:gsub("/", "\\") .. '" >nul')
+	else
+		os.execute("ln -s '" .. real .. "' '" .. link .. "'")
+	end
+	test.truthy(fs.exists(link .. "/mod.lua"), "the link names the directory")
+	local config = resolve.config(link)
+	test.equal(config.root, real)
+	test.equal(resolve.module(config, "mod"), real .. "/mod.lua")
+	-- `rmdir` takes a junction away without entering it; `remove` cannot delete a directory.
+	if jit.os == "Windows" then
+		os.execute('rmdir "' .. link:gsub("/", "\\") .. '"')
+	else
+		os.remove(link)
+	end
+	fs.rmdir(real)
+end)
+local ffi = require("ffi")
+ffi.cdef([[
+	int lye_resolve_test_setenv(const char *name, const char *value, int overwrite) __asm__("setenv");
+	int lye_resolve_test_putenv_s(const char *name, const char *value) __asm__("_putenv_s");
+]])
+--- Set a variable `os.getenv` reads; the empty string stands for unset, which is how both
+--- `HOME=` and a Windows shell without one read.
+---@param name string
+---@param value string
+local function setEnv(name, value)
+	if jit.os == "Windows" then
+		ffi.C.lye_resolve_test_putenv_s(name, value)
+	else
+		ffi.C.lye_resolve_test_setenv(name, value, 1)
+	end
+end
+test.it("finds lde's installs under USERPROFILE when HOME is not set", function()
+	-- GitHub's Windows runners and a plain `cmd.exe` set no HOME; lde then lives in
+	-- `%USERPROFILE%\.lde`, and the test harness is installed there.
+	local profile = SCRATCH .. "/profile"
+	local harness = profile .. "/.lde/git/lde-abc/packages/lde-test/src/init.lua"
+	fs.rmdir(profile)
+	fs.mkdirAll(assert(harness:match("^(.*)/[^/]+$")))
+	fs.write(harness, "return {}\n")
+	fs.mkdirAll(profile .. "/project")
+	local saved = { LDE_HOME = os.getenv("LDE_HOME") or "", HOME = os.getenv("HOME") or "", USERPROFILE = os.getenv("USERPROFILE") or "" }
+	setEnv("LDE_HOME", "")
+	setEnv("HOME", "")
+	setEnv("USERPROFILE", profile)
+	local home = resolve.ldeHome()
+	local found = resolve.module(resolve.config(profile .. "/project"), "lde-test")
+	for name, value in pairs(saved) do setEnv(name, value) end
+	test.equal(home, profile .. "/.lde")
+	test.equal(found, harness)
+	fs.rmdir(profile)
+end)
 test.it("reloads lye.json when it is invalidated", function()
 	local scratch = SCRATCH .. "/settings"
 	fs.rmdir(scratch)

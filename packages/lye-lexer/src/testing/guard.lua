@@ -20,13 +20,16 @@ local ffi = require("ffi")
 
 local guard = {}
 
+-- The protection unit; POSIX systems say theirs below (macOS on Apple silicon uses 16 KiB pages,
+-- and `mprotect` refuses an address that is not on a page boundary).
 local PAGE = 4096
 -- A byte no valid array use writes, so a read past an array's used bytes is visible even when
 -- the allocator's own memory happens to be zero.
 local POISON = 0xA5
 local PROT_READ_WRITE = 3
 local PROT_NONE = 0
-local MAP_PRIVATE_ANONYMOUS = 0x22
+-- MAP_PRIVATE | MAP_ANONYMOUS: Linux numbers the anonymous flag 0x20, macOS and the BSDs 0x1000.
+local MAP_PRIVATE_ANONYMOUS = ffi.os == "Linux" and 0x22 or 0x1002
 
 -- Map a read-write region, turn one page of it into a no-access guard, give it back.
 ---@type fun(length: integer): ffi.ptr<unknown>
@@ -61,8 +64,10 @@ else
 	void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
 	int mprotect(void *addr, size_t len, int prot);
 	int munmap(void *addr, size_t length);
+	int lye_guard_getpagesize(void) __asm__("getpagesize");
 ]])
 	assert(declared, "guarded-ffi: mmap/mprotect are already declared with another signature")
+	PAGE = tonumber(ffi.C.lye_guard_getpagesize()) or PAGE
 	mapRegion = function(length)
 		local region = ffi.C.mmap(nil, length, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)
 		if region == ffi.cast("void*", -1) then error("guarded-ffi: mmap failed") end

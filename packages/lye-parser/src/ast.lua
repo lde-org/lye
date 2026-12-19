@@ -2681,7 +2681,7 @@ function Tree:spliceSuffix(old, oldChunk, markIndex, boundary, delta, tokenDelta
 	---@type table<integer, integer>?
 	local remap
 	if not sameInterner then
-	---@type { position: integer, value: integer }[]
+	---@type { position: integer, value: integer, order: integer? }[]
 	local references = {}
 	---@param position integer?
 	---@param value integer
@@ -2690,18 +2690,22 @@ function Tree:spliceSuffix(old, oldChunk, markIndex, boundary, delta, tokenDelta
 			references[#references + 1] = { position = position or 0, value = value }
 		end
 	end
+	-- A node's strings are interned when it is emitted, which is when the parse finishes it: a
+	-- call's callee after its arguments, a function's name after its body. Its last byte is that
+	-- moment; a declaration's name is interned where it is written.
 	for id = boundary + 1, count do
 		local base = id * STRIDE
 		local kind = columns[base + C_KIND]
 		local column = NODE_STRING_COLUMN[kind]
-		if column ~= nil then addReference(columns[base + C_START], columns[base + column]) end
-		if kind == KIND.call then addReference(columns[base + C_START], columns[base + C_C]) end
+		local emitted = columns[base + C_STOP]
+		if column ~= nil then addReference(emitted, columns[base + column]) end
+		if kind == KIND.call then addReference(emitted, columns[base + C_C]) end
 		if kind == KIND.forLoop then
 			local slice = columns[base + C_H]
 			if slice ~= 0 then
 				local head = self.sliceHeads[slice]
 				local length = self.sliceLengths[slice]
-				for at = head, head + length - 1 do addReference(columns[base + C_START], self.ids[at]) end
+				for at = head, head + length - 1 do addReference(emitted, self.ids[at]) end
 			end
 		end
 	end
@@ -2729,6 +2733,14 @@ function Tree:spliceSuffix(old, oldChunk, markIndex, boundary, delta, tokenDelta
 		addReference(row.start, row.initializer)
 		addReference(row.start, row.inlineType)
 	end
+	-- The rows above are gathered pool by pool, so a node's name comes before a declaration that is
+	-- written ahead of it. Sorted by byte, the carried strings are interned in the order a fresh
+	-- parse meets them; references at one byte keep the order they were gathered in.
+	for referenceIndex = 1, #references do references[referenceIndex].order = referenceIndex end
+	table.sort(references, function(a, b)
+		if a.position ~= b.position then return a.position < b.position end
+		return a.order < b.order
+	end)
 	remap = {}
 	for referenceIndex = 1, #references do
 		local reference = references[referenceIndex]
