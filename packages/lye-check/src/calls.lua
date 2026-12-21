@@ -1079,6 +1079,64 @@ local function widenBindings(ctx, fn, bindings, preserve)
 	end
 end
 
+--- Whether every position of a tuple fits the element of a `T[]` constraint. A tuple type names its
+--- positions only, so it is not assignable to a list; what a constraint asks is what is in it.
+---@param store lye.types.Store
+---@param bound integer
+---@param constraint integer
+---@return boolean
+function calls.positionsFit(store, bound, constraint)
+	if store:kindOf(constraint) ~= KIND.array or store:kindOf(bound) ~= KIND.object then return false end
+	local element = store:aOf(constraint)
+	local count = store:fieldCount(bound)
+	for position = 1, count do
+		local held = store:fieldOf(bound, tostring(position))
+		if held == nil or held == 0 or not store:isAssignable(held, element) then return false end
+	end
+	return true
+end
+
+--- A list written where a `const` generic takes the whole argument is the tuple of what was written:
+--- `f({ "a", "b" })` binds `{ "a", "b" }`, as `f("a")` binds `"a"`, rather than `string[]`.
+---@param ctx lye.check.Context
+---@param instruction integer
+---@param fn integer
+---@param argc integer
+---@param argSlots table<integer, integer>
+---@param finalTypes table<integer, integer>
+---@return nil
+function calls.keepConstLists(ctx, instruction, fn, argc, argSlots, finalTypes)
+	local store = ctx.store
+	local consts = store:constsOf(fn)
+	if consts == nil then return end
+	for index = 1, math.min(argc, store:vecCount(1, fn)) do
+		local pattern = store:vecAt(1, fn, index)
+		local slot = argSlots[index] or 0
+		if slot ~= 0 and store:kindOf(pattern) == KIND.generic and consts[store:textOf(pattern) or ""] then
+			local root = ctx.localOrigin[slot]
+			if root == 0 then root = slot end
+			local node = calls.argumentNode(ctx, instruction, index)
+			local count = ctx.arrayCount[root]
+			-- Only a constructor written in the call: a name may be written to again. One with keys
+			-- beside its positions, or more positions than are kept, stays the list it was.
+			local held = finalTypes[index] or 0
+			local isList = held ~= 0 and (store:kindOf(held) == KIND.array
+				or (store:kindOf(held) == KIND.object and count > 0 and store:fieldCount(held) == count))
+			if ctx.tree ~= nil and node ~= 0 and ctx.tree:kind(node) == ast.KIND.table and isList and count > 0
+				and ctx.tuplePosCount[root] == count then
+				local start = ctx.tuplePosStart[root]
+				local fields = {}
+				for position = 1, count do
+					local written = ctx.tuplePosPool[start + position - 1]
+					if written == 0 then return end
+					fields[tostring(position)] = written
+				end
+				finalTypes[index] = store:object(fields, nil, 0)
+			end
+		end
+	end
+end
+
 --- Whether a written parameter is a container (or a union carrying one). A container's element
 --- claim is what fixes a generic for the rest of the call; a scalar argument that also mentions
 --- the name must not widen it afterwards.
@@ -3870,6 +3928,7 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 			end
 		end
 	end
+	calls.keepConstLists(ctx, instruction, chosen, argc, argSlots, finalTypes)
 	local bindings, conflicts, exactNames, omittedNames = bindGenerics(ctx, chosen, finalTypes, argc, 0, evolvingMask)
 	-- A method's built-in Self may not appear in its written parameters when `---@param self T`
 	-- names the receiver's contract instead. The receiver argument still fixes the actual type,
@@ -3923,7 +3982,7 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 					if exactNames and exactNames[name] then
 						fitsConstraint = exactConstraintFits(store, compare, constraint, 0)
 					else
-						fitsConstraint = unionFits(store, compare, constraint, 0)
+						fitsConstraint = unionFits(store, compare, constraint, 0) or calls.positionsFit(store, compare, constraint)
 					end
 				end
 				if not fitsConstraint then
