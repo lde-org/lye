@@ -4,7 +4,7 @@ version = "0.2.1"
 schema_version = 1
 authors = ["lye contributors"]
 description = "LuaJIT: the lye language server, and the Lua language it attaches to."
-repository = "https://github.com/lye-lang/lye"
+repository = "https://github.com/lye-org/lye"
 languages = ["languages/lua", "languages/emmyluadoc"]
 
 [grammars.lua]
