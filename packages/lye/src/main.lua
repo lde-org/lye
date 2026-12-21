@@ -335,7 +335,7 @@ while args[index] do
 		-- measure itself, or to distrust what was kept, asks for.
 		loadedCache().setEnabled(false)
 	elseif value == "--version" or value == "-v" then
-		print("lye " .. "0.2.1")
+		print("lye " .. "0.2.2")
 		return
 	elseif value == "--help" or value == "-h" then
 		io.stdout:write(usageText(currentReporter().color))
