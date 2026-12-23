@@ -186,7 +186,6 @@
 ---@field errorUnknown integer
 ---@field errorCapped integer
 ---@field implicitAny integer
----@field softWork integer?
 ---@field strata lye.sig.StrataBuild?
 ---@field activeGenericApplications table<number, boolean>? applications being substituted
 ---@field holders lye.types.Holder[]
@@ -317,6 +316,7 @@ local ffiModule = require("lye-signature.ffi")
 local fields = require("lye-signature.fields")
 local lint = require("lye-signature.lint")
 local module = require("lye-signature.module")
+local operators = require("lye-signature.operators")
 local pattern = require("lye-signature.pattern")
 local persist = require("lye-signature.persist")
 local prelude = require("lye-signature.prelude")
@@ -911,109 +911,6 @@ end
 
 ---@param ws lye.sig.Workspace
 ---@param file integer
----@param class integer
----@param name string
----@return integer
-function sig.classOperatorOf(ws, file, class, name)
-	local record = ws.files[file]
-	if not record then return 0 end
-	local classIndex = class
-	local ownerFile = file
-	local sourceFile, sourceClass = fields.sourceOf(ws, class, ws.store)
-	if sourceFile ~= 0 then ownerFile, classIndex = sourceFile, sourceClass end
-	local source = ws.files[ownerFile]
-	if not source then return 0 end
-	local classRecord = source.skeleton.classes[classIndex]
-	if not classRecord then return 0 end
-	local operators = classRecord.operators or {}
-	for index = 1, #operators do
-		if operators[index].op == name then
-			return sig.typeOfText(ws, ownerFile, operators[index].typeText, 0,
-				classRecord.start, classRecord.stop)
-		end
-	end
-	-- A method is a field of the class table too: `Dog.woof` and `cue.C.m` are values an editor
-	-- and a checker resolve through the same class binding.
-	local method = fields.fieldOf(ws, ownerFile, classIndex, name)
-	return method ~= 0 and method or 0
-end
-
---- The function signature a class's `---@operator call` declares, or 0 when it has none. The
---- operand list and result are the parts the skeleton stored, read as one `fun(...)` type in the
---- class's own declaration context. A non-call operator's answer is its result type instead
---- (`classOperatorOf`).
----@param ws lye.sig.Workspace
----@param file integer
----@param class integer
----@return integer
-function sig.classCallSignatureOf(ws, file, class)
-	local classIndex = class
-	local ownerFile = file
-	local sourceFile, sourceClass = fields.sourceOf(ws, class, ws.store)
-	if sourceFile ~= 0 then ownerFile, classIndex = sourceFile, sourceClass end
-	local source = ws.files[ownerFile]
-	if not source then return 0 end
-	local classRecord = source.skeleton.classes[classIndex]
-	if not classRecord then return 0 end
-	local operators = classRecord.operators or {}
-	for index = 1, #operators do
-		local operator = operators[index]
-		if operator.op == "call" then
-			local params = operator.paramText or ""
-			local result = operator.typeText or ""
-			if result == "" then result = "unknown" end
-			local text = "fun(" .. params .. "): " .. result
-			return sig.typeOfText(ws, ownerFile, text, 0, classRecord.start, classRecord.stop)
-		end
-	end
-	return 0
-end
-
---- The first operand a class's `---@operator` declares, or 0 when it declares none. The operand
---- is what the other side of the expression is checked against.
----@param ws lye.sig.Workspace
----@param file integer
----@param class integer
----@param name string
----@return integer
-function sig.classOperatorParamOf(ws, file, class, name)
-	local classIndex = class
-	local ownerFile = file
-	local sourceFile, sourceClass = fields.sourceOf(ws, class, ws.store)
-	if sourceFile ~= 0 then ownerFile, classIndex = sourceFile, sourceClass end
-	local source = ws.files[ownerFile]
-	if not source then return 0 end
-	local classRecord = source.skeleton.classes[classIndex]
-	if not classRecord then return 0 end
-	local operators = classRecord.operators or {}
-	for index = 1, #operators do
-		local operator = operators[index]
-		if operator.op == name then
-			local text = operator.paramText or ""
-			local first = text:match("^%s*([^,]+)")
-			if not first then return 0 end
-			return sig.typeOfText(ws, ownerFile, first, 0, classRecord.start, classRecord.stop)
-		end
-	end
-	return 0
-end
-
---- Function or class operator result by owner index/id.
----@param ws lye.sig.Workspace
----@param file integer
----@param owner integer
----@param name string
----@return integer
-function sig.operatorOf(ws, file, owner, name)
-	local record = ws.files[file]
-	if record and owner >= 1 and owner <= #record.skeleton.functions then
-		return sig.functionOperatorOf(ws, file, owner, name)
-	end
-	return sig.classOperatorOf(ws, file, owner, name)
-end
-
----@param ws lye.sig.Workspace
----@param file integer
 ---@param fn integer
 ---@return integer
 local function pushFunctionGenerics(ws, file, fn)
@@ -1375,6 +1272,7 @@ signatureState.register("ffi", ffiModule)
 signatureState.register("fields", fields)
 signatureState.register("lint", lint)
 signatureState.register("module", module)
+signatureState.register("operators", operators)
 signatureState.register("pattern", pattern)
 signatureState.register("persist", persist)
 signatureState.register("prelude", prelude)

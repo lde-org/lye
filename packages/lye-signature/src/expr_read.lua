@@ -58,6 +58,28 @@ function reads.listLength(skeleton, root, node)
 	return skeleton.pool.listLen[root + node - 1]
 end
 
+--- How many of a table literal's entries were written with an integer key. They come first.
+---@param skeleton lye.skeleton.Skeleton
+---@param root integer
+---@param node integer
+---@return integer
+function reads.keyedCount(skeleton, root, node)
+	return skeleton.pool.refIndex[root + node - 1]
+end
+
+--- The field name of a table literal's entry, or "" for a position. An integer key's name is its
+--- decimal text, as a shape spells it.
+---@param skeleton lye.skeleton.Skeleton
+---@param root integer
+---@param node integer
+---@param index integer
+---@return string
+function reads.entryName(skeleton, root, node, index)
+	local pool = skeleton.pool
+	local id = pool.listNames[pool.namesStart[root + node - 1] + index - 1]
+	return id ~= 0 and skeleton.strings[id] or ""
+end
+
 ---@param ws lye.sig.Workspace
 ---@param file integer
 ---@param skeleton lye.skeleton.Skeleton

@@ -63,7 +63,7 @@ function getfenv(f?: integer|function): table<string, any> end
 ---If object does not have a metatable, returns nil. Otherwise, if the object's metatable has a __metatable field, returns the associated value. Otherwise, returns the metatable of the given object.
 ---@generic T
 ---@param object T
----@return T["__metatable"]?
+---@return T["__metatable"]
 ---@nodiscard
 function getmetatable(object) end
 

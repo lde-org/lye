@@ -45,6 +45,17 @@ Everything lye does, in detail. The [README](../README.md) is the short version.
   early returns
 - generic classes and functions with constraints; overloads are checked at the call site and
   narrowed in signature help
+- `const` generics (`---@generic const T`) keep the literal types of an argument, including its
+  integer keys: `{ [0] = "a" }` is `{ 0: "a" }`
+- `---@operator mul(T): U` declarations: as in Lua, the left operand's operator answers, and the
+  right operand's answers only when the left one has none. Several declarations of one operator are
+  overloads, chosen by the other operand
+- closed types: a write to a field that a written shape does not have reports `missing-field`, and so
+  does a write from another file to a class that is only `---@class` and its fields. A table that the
+  code builds, a value that a function returns and a class with its own table stay open
+- `integer` accepts a `number`, but not a literal with a fraction such as `1.5`
+- callbacks in a table argument, at any depth, get their parameter types from the call, and each
+  `return` in a callback is checked against the type that the callee expects
 - built-in `Self` in class methods and method-shaped class fields: `---@return Self` is the
   receiver's actual type, so a base method returns the subclass when called on one and hover shows
   the substituted class; `Self` outside a class method is an annotation error

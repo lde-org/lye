@@ -178,7 +178,7 @@ function workspace.new(config, preludeBytes, cacheDir)
 	local instance = nextInstance()
 	-- The target decides which platform arms are folded away, so two analyses of one root under
 	-- different targets must not share a persisted signature cache.
-	local targetDigest = require("lye-doc.platform").digest((config --[[@as { platformTarget: lye.Target? }]]).platformTarget)
+	local targetDigest = require("lye-doc.platform").digest(config.platformTarget)
 	local persistedNamespace = "@lye-sig-workspace:" .. targetDigest
 	local ws = {
 		config = config,

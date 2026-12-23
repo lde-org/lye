@@ -999,6 +999,21 @@ local function fitsArray(st, source, target, sourceKind, targetKind, depth, seen
 	return fits(st, aOf(st, source), aOf(st, target), depth + 1, seen)
 end
 
+--- Whether a callable field takes the class that holds it as its first parameter: a method, whose
+--- receiver is the value itself however the shape it is fitted to spells `self`.
+---@param st lye.types.Store
+---@param field integer
+---@param owner integer
+---@param depth integer
+---@param seen table<number, boolean|integer>
+---@return boolean
+local function takesOwner(st, field, owner, depth, seen)
+	local callable = st:nonNil(field) or field
+	if kindOf(st, callable) ~= KIND.fn or vecCount(st, 1, callable) == 0 then return false end
+	local receiver = vecAt(st, 1, callable, 1)
+	return kindOf(st, receiver) == KIND.class and fits(st, owner, receiver, depth + 1, seen)
+end
+
 ---@param st lye.types.Store
 ---@param source integer
 ---@param target integer
@@ -1024,7 +1039,10 @@ local function fitsObject(st, source, target, sourceKind, targetKind, depth, see
 		local count = fieldCount(st, target)
 		for index = 1, count do
 			local have = fieldFind(st, source, fieldNameAt(st, target, index))
-			if have and not fits(st, have, fieldTypeAt(st, target, index), depth + 1, seen) then
+			local wanted = fieldTypeAt(st, target, index)
+			if have and not fits(st, have, wanted, depth + 1, seen)
+				and not (takesOwner(st, have, source, depth, seen)
+					and methodFits(st, have, wanted, source, depth + 1, seen, true)) then
 				return false
 			end
 		end
@@ -1131,8 +1149,9 @@ end
 ---@param seen table<number, boolean|integer>
 ---@return boolean
 local function fitsInteger(st, source, target, sourceKind, targetKind, depth, seen)
+	-- `number` is accepted because most arithmetic answers it; a written fraction is no integer.
+	if sourceKind == KIND.numberLiteral then return store.valueOf(st, source) % 1 == 0 end
 	return sourceKind == KIND.integer or sourceKind == KIND.number
-		or sourceKind == KIND.numberLiteral
 end
 
 ---@type table<integer, fun(st: lye.types.Store, source: integer, target: integer, sourceKind: integer, targetKind: integer, depth: integer, seen: table<number, boolean|integer>): boolean>

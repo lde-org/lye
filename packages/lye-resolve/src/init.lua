@@ -30,6 +30,7 @@ local resolver = {}
 ---@field libraryRoots string[]
 ---@field exclude string[]
 ---@field generation integer
+---@field platformTarget { os: string?, arch: string? }? the platform whose arms the workspace checks
 ---@field error string?
 ---@field modules (fun(name: string): string?, string?)?
 ---@field modulePaths table<string, string>?

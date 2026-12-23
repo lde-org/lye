@@ -237,6 +237,24 @@ local function declaresField(ctx, base, name)
 	return false
 end
 
+--- What a shape holds under a key that is one of several numbers (`t[flag and 1 or 2]`), when it
+--- has every one of those positions.
+---@param store lye.types.Store
+---@param shape integer
+---@param key integer a union
+---@return integer?
+local function exactPositions(store, shape, key)
+	local held = 0
+	for index = 1, store:vecCount(1, key) do
+		local member = store:vecAt(1, key, index)
+		if store:kindOf(member) ~= KIND.numberLiteral then return nil end
+		local one = store:fieldOf(shape, tostring(store:valueOf(member) or 0))
+		if one == nil then return nil end
+		held = held == 0 and one or store:combine(held, one)
+	end
+	return held ~= 0 and held or nil
+end
+
 ---@param ctx lye.check.Context
 ---@param base integer
 ---@param key integer
@@ -266,6 +284,8 @@ local function optionalIndexRead(ctx, base, key, result)
 		if keyKind == KIND.numberLiteral and baseKind == KIND.object then
 			local text = tostring(store:valueOf(key) or "")
 			if declaresField(ctx, base, text) then return result end
+		elseif keyKind == KIND.union and baseKind == KIND.object then
+			if exactPositions(store, base, key) ~= nil then return result end
 		elseif keyKind == KIND.stringLiteral then
 			local text = store:textOf(key) or ""
 			if declaresField(ctx, base, text) then return result end
@@ -346,6 +366,7 @@ indexOps.opaqueAliasType = opaqueAliasType
 indexOps.indexIsTotal = indexIsTotal
 indexOps.declaresField = declaresField
 indexOps.optionalIndexRead = optionalIndexRead
+indexOps.exactPositions = exactPositions
 indexOps.fieldReadMayBeMissing = fieldReadMayBeMissing
 indexOps.tupleCovers = tupleCovers
 

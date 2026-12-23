@@ -8,8 +8,8 @@ local sigPersist = require("lye-signature.persist")
 local sigFields = require("lye-signature.fields")
 local hash = require("lye-skeleton.hash")
 local util = require("tests.util")
-test.it("does not persist a capped result", function()
-	local root = util.SCRATCH .. "/persist-cap"
+test.it("answers and persists a body of any size", function()
+	local root = util.SCRATCH .. "/persist-long"
 	fs.rmdir(root)
 	fs.mkdirAll(root .. "/cache")
 	local parts = { "local function f()\n" }
@@ -20,14 +20,14 @@ test.it("does not persist a capped result", function()
 	local config = require("lye-resolve").config(root)
 	local ws = sigWorkspace.new(config, util.preludeBytes(), root .. "/cache")
 	local file = assert(sigPersist.ensureFile(ws, root .. "/a.lua"))
-	local capped = sig.returnOf(ws,  (file.index) --[[@as integer]],  1,  1 )
-	test.equal(capped, types.global:cappedError())
+	local returned = sig.returnOf(ws,  (file.index) --[[@as integer]],  1,  1 )
+	test.equal(types.global:display(returned), "1")
 	test.truthy(sigPersist.persist(ws,  (file.index) --[[@as integer]] ))
 	local cache = sigPersist.entryPath(ws, hash.hash52(source))
 	local handle = assert(io.open(cache, "rb"))
 	local bytes = handle:read("*a")
 	handle:close()
-	test.truthy(bytes:byte(13) == 1, "flags record that a capped result was omitted")
+	test.equal(bytes:byte(13), 0, "a long body's answer is settled, so the entry is reused")
 end)
 ---@param root string
 ---@param source string

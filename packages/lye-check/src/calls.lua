@@ -1079,25 +1079,106 @@ local function widenBindings(ctx, fn, bindings, preserve)
 	end
 end
 
---- Whether every position of a tuple fits the element of a `T[]` constraint. A tuple type names its
---- positions only, so it is not assignable to a list; what a constraint asks is what is in it.
+--- Whether every position of a tuple fits the element of a `T[]` or `table<integer, T>` constraint.
+--- A tuple type names its positions only, so it is not assignable to a list; what a constraint asks
+--- is what is in it.
 ---@param store lye.types.Store
 ---@param bound integer
 ---@param constraint integer
 ---@return boolean
 function calls.positionsFit(store, bound, constraint)
-	if store:kindOf(constraint) ~= KIND.array or store:kindOf(bound) ~= KIND.object then return false end
-	local element = store:aOf(constraint)
-	local count = store:fieldCount(bound)
-	for position = 1, count do
-		local held = store:fieldOf(bound, tostring(position))
-		if held == nil or held == 0 or not store:isAssignable(held, element) then return false end
+	if store:kindOf(bound) ~= KIND.object then return false end
+	local element
+	if store:kindOf(constraint) == KIND.array then
+		element = store:aOf(constraint)
+	else
+		local signature = store:fieldCount(constraint) == 0 and store:indexOf(constraint) or nil
+		local keyType = signature and store:indexKeyTypeOf(constraint, signature) or nil
+		if signature == nil or keyType == nil or not store:isAssignable(types.INTEGER, keyType) then return false end
+		element = signature.type
+	end
+	for index = 1, store:fieldCount(bound) do
+		if not store:fieldNameAt(bound, index):match("^%-?%d+$")
+			or not store:isAssignable(store:fieldTypeAt(bound, index), element) then return false end
 	end
 	return true
 end
 
---- A list written where a `const` generic takes the whole argument is the tuple of what was written:
---- `f({ "a", "b" })` binds `{ "a", "b" }`, as `f("a")` binds `"a"`, rather than `string[]`.
+--- A table's type with the integer keys its constructor wrote: `{ [0] = "a", [4] = 1 }` is held as
+--- a map of numbers, which is what a table in general is, and a `const` generic keeps the keys. The
+--- held type answers alone when the constructor also wrote keys no literal names.
+---@param store lye.types.Store
+---@param held integer
+---@param literal integer the shape the constructor wrote
+---@return integer
+local function withWrittenKeys(store, held, literal)
+	local heldKind = store:kindOf(held)
+	if (heldKind ~= KIND.object and heldKind ~= KIND.array) or store:kindOf(literal) ~= KIND.object
+		or store:indexOf(literal) ~= nil then return held end
+	local named = {}
+	for index = 1, heldKind == KIND.object and store:fieldCount(held) or 0 do
+		named[store:fieldNameAt(held, index)] = store:fieldTypeAt(held, index)
+	end
+	local fields, isChanged = {}, false
+	for index = 1, store:fieldCount(literal) do
+		local name = store:fieldNameAt(literal, index)
+		local written = store:fieldTypeAt(literal, index)
+		if name:match("^%-?%d+$") then
+			fields[name] = written
+			if named[name] ~= written then isChanged = true end
+		elseif named[name] ~= nil then
+			fields[name] = withWrittenKeys(store, named[name], written)
+			if fields[name] ~= named[name] then isChanged = true end
+		else
+			return held
+		end
+	end
+	if not isChanged then return held end
+	for name in pairs(named) do
+		if fields[name] == nil then return held end
+	end
+	return store:object(fields, nil, 0)
+end
+
+--- An argument's type with the written keys kept wherever the parameter names a `const` generic,
+--- at the top (`value: T`) or inside a shape (`spec: { inputs: T }`).
+---@param store lye.types.Store
+---@param pattern integer
+---@param held integer
+---@param literal integer
+---@param consts table<string, boolean>
+---@return integer
+local function constArgument(store, pattern, held, literal, consts)
+	if held == 0 or literal == 0 then return held end
+	local kind = store:kindOf(pattern)
+	if kind == KIND.generic then
+		return consts[store:textOf(pattern) or ""] and withWrittenKeys(store, held, literal) or held
+	end
+	if kind == KIND.union then
+		for index = 1, store:vecCount(1, pattern) do
+			local kept = constArgument(store, store:vecAt(1, pattern, index), held, literal, consts)
+			if kept ~= held then return kept end
+		end
+		return held
+	end
+	if kind ~= KIND.object or store:kindOf(held) ~= KIND.object or store:kindOf(literal) ~= KIND.object then
+		return held
+	end
+	local kept = held
+	for index = 1, store:fieldCount(pattern) do
+		local name = store:fieldNameAt(pattern, index)
+		local field, written = store:fieldOf(held, name), store:fieldOf(literal, name)
+		if field ~= nil and written ~= nil then
+			local one = constArgument(store, store:fieldTypeAt(pattern, index), field, written, consts)
+			if one ~= field then kept = store:withField(kept, store:nameId(name), one) end
+		end
+	end
+	return kept
+end
+
+--- A table written where a `const` generic takes it keeps what was written. A list is the tuple of
+--- its elements: `f({ "a", "b" })` binds `{ "a", "b" }`, as `f("a")` binds `"a"`, rather than
+--- `string[]`; a table with integer keys keeps the keys.
 ---@param ctx lye.check.Context
 ---@param instruction integer
 ---@param fn integer
@@ -1105,24 +1186,25 @@ end
 ---@param argSlots table<integer, integer>
 ---@param finalTypes table<integer, integer>
 ---@return nil
-function calls.keepConstLists(ctx, instruction, fn, argc, argSlots, finalTypes)
+function calls.keepConstShapes(ctx, instruction, fn, argc, argSlots, finalTypes)
 	local store = ctx.store
 	local consts = store:constsOf(fn)
 	if consts == nil then return end
 	for index = 1, math.min(argc, store:vecCount(1, fn)) do
 		local pattern = store:vecAt(1, fn, index)
 		local slot = argSlots[index] or 0
-		if slot ~= 0 and store:kindOf(pattern) == KIND.generic and consts[store:textOf(pattern) or ""] then
+		local node = slot ~= 0 and calls.argumentNode(ctx, instruction, index) or 0
+		-- Only a constructor written in the call: a name may be written to again.
+		if ctx.tree ~= nil and node ~= 0 and ctx.tree:kind(node) == ast.KIND.table then
 			local root = ctx.localOrigin[slot]
 			if root == 0 then root = slot end
-			local node = calls.argumentNode(ctx, instruction, index)
 			local count = ctx.arrayCount[root]
-			-- Only a constructor written in the call: a name may be written to again. One with keys
-			-- beside its positions, or more positions than are kept, stays the list it was.
-			local held = finalTypes[index] or 0
-			local isList = held ~= 0 and (store:kindOf(held) == KIND.array
-				or (store:kindOf(held) == KIND.object and count > 0 and store:fieldCount(held) == count))
-			if ctx.tree ~= nil and node ~= 0 and ctx.tree:kind(node) == ast.KIND.table and isList and count > 0
+			-- One with keys beside its positions, or more positions than are kept, is no tuple.
+			local held, literal = finalTypes[index] or 0, ctx.literalShape[root]
+			local isList = held ~= 0 and literal ~= 0 and (store:kindOf(literal) == KIND.array
+				or (store:kindOf(literal) == KIND.object and store:fieldCount(literal) == count
+					and store:kindOf(held) ~= KIND.array))
+			if store:kindOf(pattern) == KIND.generic and consts[store:textOf(pattern) or ""] and isList and count > 0
 				and ctx.tuplePosCount[root] == count then
 				local start = ctx.tuplePosStart[root]
 				local fields = {}
@@ -1132,6 +1214,8 @@ function calls.keepConstLists(ctx, instruction, fn, argc, argSlots, finalTypes)
 					fields[tostring(position)] = written
 				end
 				finalTypes[index] = store:object(fields, nil, 0)
+			else
+				finalTypes[index] = constArgument(store, pattern, held, literal, consts)
 			end
 		end
 	end
@@ -1582,14 +1666,80 @@ local function recordChildContext(ctx, childFn, params, signatureOverride)
 		for index = count + 1, #copy do copy[index] = nil end
 		ctx.res.overrideRevision = ctx.ws.revision
 	end
+	local signatures = ctx.res.overrideSignature
 	if signatureOverride ~= nil and signatureOverride ~= 0 then
-		local signatures = ctx.res.overrideSignature
 		if signatures == nil then
 			signatures = {}
 			ctx.res.overrideSignature = signatures
 		end
 		signatures[childFn] = { signatureOverride }
+	elseif signatures ~= nil then
+		signatures[childFn] = nil
 	end
+end
+
+--- Whether a type names a generic of the callee where binding an argument can fix it. A return
+--- such as `T` or `{ value: T }` is what the call learns from the callback; one the call only
+--- computes from its generics (`Values<T>`, `T["value"]`) is a promise like a written type.
+---@param store lye.types.Store
+---@param id integer
+---@param names table<string, boolean>
+---@param depth integer
+---@return boolean
+local function bindsGeneric(store, id, names, depth)
+	if id == 0 or depth > 8 then return false end
+	local kind = store:kindOf(id)
+	if kind == KIND.generic or kind == KIND.extern then return names[store:textOf(id) or ""] == true end
+	if kind == KIND.array then return bindsGeneric(store, store:aOf(id), names, depth + 1) end
+	if kind == KIND.union or kind == KIND.intersection or kind == KIND.class then
+		for index = 1, store:vecCount(1, id) do
+			if bindsGeneric(store, store:vecAt(1, id, index), names, depth + 1) then return true end
+		end
+	elseif kind == KIND.object then
+		for index = 1, store:fieldCount(id) do
+			if bindsGeneric(store, store:fieldTypeAt(id, index), names, depth + 1) then return true end
+		end
+		local signature = store:indexOf(id)
+		return signature ~= nil and bindsGeneric(store, signature.type, names, depth + 1)
+	elseif kind == KIND.fn then
+		for index = 1, store:vecCount(2, id) do
+			if bindsGeneric(store, store:vecAt(2, id, index), names, depth + 1) then return true end
+		end
+	end
+	return false
+end
+
+--- The generics a call binds, by name, or nil when the callee declares none.
+---@param store lye.types.Store
+---@param chosen integer
+---@return table<string, boolean>?
+local function genericNameSet(store, chosen)
+	local nameIds = store:genericNamesOf(chosen)
+	if nameIds == nil then return nil end
+	local names = {}
+	for index = 1, #nameIds do names[store:nameTextOf(nameIds[index])] = true end
+	return names
+end
+
+--- The type a callee writes for an argument, before the call's generics are replaced.
+---@param store lye.types.Store
+---@param chosen integer
+---@param position integer
+---@return integer
+local function parameterPattern(store, chosen, position)
+	if position <= store:vecCount(1, chosen) then return store:vecAt(1, chosen, position) end
+	return store:wordAt(chosen, 3)
+end
+
+--- Whether the call binds one of its generics from what the callback written for `pattern` returns.
+---@param ctx lye.check.Context
+---@param pattern integer
+---@param names table<string, boolean>?
+---@return boolean
+local function learnsReturn(ctx, pattern, names)
+	if names == nil or pattern == 0 then return false end
+	local callback = callableOf(ctx, pattern)
+	return callback ~= 0 and bindsGeneric(ctx.store, callback, names, 0)
 end
 
 --- Whether a parameter's type promises its callee invokes the callable before returning.
@@ -1637,8 +1787,10 @@ end
 ---@param override integer[]? exact contextual parameters, a pattern's captures
 ---@param signatureOverride integer?
 ---@param deferChild boolean|"unlessGiven"|nil leave the body to its own check; `"unlessGiven"` does when the context gives no parameter type
+---@param pattern integer? the type the callee writes for the literal, before its generics are replaced
+---@param names table<string, boolean>? the generics the call binds
 ---@return integer
-local function typeInline(ctx, closureInstr, position, paramType, override, signatureOverride, deferChild)
+local function typeInline(ctx, closureInstr, position, paramType, override, signatureOverride, deferChild, pattern, names)
 	local store = ctx.store
 	local ir = ctx.ir
 	local childFn = ctx.childFnOf(ctx, closureInstr)
@@ -1650,6 +1802,21 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 	local params = {}
 	local paramCount = store:vecCount(1, childSig)
 	local childRecord = (ctx.ws.files[ctx.file]).skeleton.functions[childFn]
+	-- What the call learned from its arguments may be a table the program is still building, unlike
+	-- a type the callee writes: a field added to such a parameter is not a mistake.
+	local patternCallable = names ~= nil and callableOf(ctx, pattern or 0) or 0
+	local open = 0
+	for index = 1, patternCallable ~= 0 and names ~= nil and math.min(paramCount, 31) or 0 do
+		local written = index <= store:vecCount(1, patternCallable) and store:vecAt(1, patternCallable, index)
+			or store:wordAt(patternCallable, 3)
+		if bindsGeneric(store, written, names --[[@as table<string, boolean>]], 0) then
+			open = open | bit.lshift(1, index - 1)
+		end
+	end
+	if open ~= 0 or ctx.res.openParams ~= nil then
+		ctx.res.openParams = ctx.res.openParams or {}
+		ctx.res.openParams[childFn] = open
+	end
 	-- Whether the context gives the literal a parameter type its own signature lacks. When it does
 	-- not, the literal's body under this context is the body its own check already reads.
 	local paramsGiven = false
@@ -1696,6 +1863,22 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 			end
 		end
 	end
+	-- The body answers for the promised return the way it does for a written `---@return`: each
+	-- `return` is checked with the parameters the context gives, where it is written.
+	-- A function statement (`function C.f()`) declares its member: what the member holds was read
+	-- from this very body unless it is annotated, so the two types are compared as a whole.
+	local isStatement = ctx.tree ~= nil and ctx.tree:is(ir.c[closureInstr], ast.FLAG.FUNCTION_STATEMENT)
+	local isChecked = signatureOverride == nil and contextualReturns ~= nil and not isStatement
+		and not hasGeneric(store, contextualReturns[1], 0)
+		and not learnsReturn(ctx, pattern or 0, names)
+		and store:kindOf(contextualReturns[1]) ~= KIND.void
+	if isChecked then
+		signatureOverride = store:fn(params, contextualReturns, {
+			isVariadic = store:hasFlag(childSig, FLAG.VARIADIC),
+			isSpread = store:hasFlag(contextualCallable, FLAG.SPREAD),
+			variadic = store:wordAt(childSig, 3),
+		})
+	end
 	if deferChild == "unlessGiven" then
 		-- Nothing to learn from the body under this context: no parameter the context types, and
 		-- no promised return the body's inferred one has to be held to.
@@ -1714,7 +1897,7 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 		-- argument check reports the same mismatch the eager path reports.
 		local promisedReturns = contextualReturns
 		local useContextual = promisedReturns ~= nil
-		if promisedReturns ~= nil then
+		if promisedReturns ~= nil and not isChecked then
 			local writtenCount = store:vecCount(2, childSig)
 			for index = 1, #promisedReturns do
 				local want = promisedReturns[index]
@@ -1835,10 +2018,14 @@ local function typeInline(ctx, closureInstr, position, paramType, override, sign
 	local returns = {}
 	local count = child.returnCount
 	local childReturns = child.returnTypes --[[@as integer[] ]]
-	local promisedReturns = contextualReturns
-	if promisedReturns ~= nil then
-		for index = 1, #promisedReturns do returns[index] = promisedReturns[index] end
-		count = #promisedReturns
+	if isChecked and contextualReturns ~= nil then
+		return store:fn(params, contextualReturns, {
+			isVariadic = childRecord ~= nil and childRecord.isVararg,
+			isSpread = store:hasFlag(contextualCallable, FLAG.SPREAD),
+			variadic = store:wordAt(childSig, 3),
+		})
+	elseif contextualReturns ~= nil then
+		count = #contextualReturns
 	elseif count == -1 then
 		local fixed = #childReturns
 		for index = 1, fixed do returns[index] = childReturns[index] end
@@ -1874,102 +2061,160 @@ end
 ---@param ctx lye.check.Context
 ---@param closureInstr integer
 ---@param wanted integer
+---@param pattern integer? the type the callee writes for the literal, when it is part of an argument
+---@param names table<string, boolean>? the generics the call binds
 ---@return integer
-function calls.contextualInline(ctx, closureInstr, wanted)
+function calls.contextualInline(ctx, closureInstr, wanted, pattern, names)
 	if closureInstr == 0 or wanted == 0 then return 0 end
 	if callableOf(ctx, wanted) == 0 then return 0 end
 	-- A literal whose parameters the declaration does not change (`function Parser:get()` assigned
 	-- to the class's own method field) is the body its own check reads: checking it again inside
 	-- the enclosing body cost every module-level edit a second check of every method.
-	return typeInline(ctx, closureInstr, 0, wanted, nil, nil, "unlessGiven")
+	return typeInline(ctx, closureInstr, 0, wanted, nil, nil, "unlessGiven", pattern, names)
 end
 
---- The `OP_CLOSURE` instruction a function node lowered to.
+---@type fun(ctx: lye.check.Context, node: integer, held: integer, wanted: integer, pattern: integer, names: table<string, boolean>?): integer
+local contextualShape
+
+--- The slot a table or function literal was built in, or 0. A statement's temporaries stay live
+--- until it ends, so the slot still holds the literal when the call around it is typed.
 ---@param ctx lye.check.Context
 ---@param node integer
----@return integer
-local function closureInstructionForNode(ctx, node)
-	if ctx.tree == nil or node == 0 then return 0 end
-	local start = ctx.tree:start(node)
+---@return integer slot
+---@return integer instruction
+local function literalSlot(ctx, node)
 	local ir = ctx.ir
-	for instruction = 1, ir.instrCount do
-		if ir.op[instruction] == ops.OP_CLOSURE then
-			local closureStart = ir.closureStart and ir.closureStart[instruction] or 0
-			if closureStart == 0 and ir.c[instruction] ~= 0 then
-				closureStart = ctx.tree:start(ir.c[instruction])
-			end
-			if closureStart == start then return instruction end
-		end
+	local index = node - ir.nodeFirst
+	local instruction = index >= 0 and index < ir.nodeCount and ir.instrOfNode[index] or 0
+	if instruction == 0 or (ir.op[instruction] ~= ops.OP_NEWTABLE and ir.op[instruction] ~= ops.OP_CLOSURE) then
+		return 0, 0
 	end
+	return ir.dst[instruction], instruction
+end
+
+--- The type one written value takes where `wanted` is expected: a function literal the callable
+--- it is written for, a table literal its shape with every literal inside it contextualized.
+---@param ctx lye.check.Context
+---@param node integer
+---@param held integer
+---@param wanted integer
+---@param pattern integer the type the callee writes there, 0 outside of a call
+---@param names table<string, boolean>? the generics the call binds
+---@return integer type `held` when the context says nothing about the value
+local function contextualValue(ctx, node, held, wanted, pattern, names)
+	local store = ctx.store
+	if wanted == 0 then return held end
+	if (ctx.tree --[[@as lye.Tree]]):kind(node) == ast.KIND["function"] then
+		local _, closure = literalSlot(ctx, node)
+		local contextual = calls.contextualInline(ctx, closure, wanted, pattern, names)
+		return contextual ~= 0 and contextual or held
+	end
+	if (ctx.tree --[[@as lye.Tree]]):fieldCount(node) > 0 then
+		return contextualShape(ctx, node, held, wanted, pattern, names)
+	end
+	-- An empty literal written into a declared map/array/table field takes that field's type
+	-- instead of keeping an empty shape that would union with it.
+	local present = store:containsNil(wanted) and store:nonNil(wanted) or wanted
+	local kind = store:kindOf(store:unalias(present))
+	if kind == KIND.object or kind == KIND.array or kind == KIND.class or kind == KIND.table then return present end
+	return held
+end
+
+--- What a target expects at a position of a list: its tuple's field, or its element.
+---@param ctx lye.check.Context
+---@param target integer
+---@param position integer
+---@return integer
+local function wantedPosition(ctx, target, position)
+	local store = ctx.store
+	if store:kindOf(target) == KIND.array then return store:aOf(target) end
+	local field = store:fieldOf(target, tostring(position))
+	if field ~= nil and field ~= 0 then return field end
+	local signature = store:indexOf(target)
+	local keyType = signature and store:indexKeyTypeOf(target, signature) or nil
+	if signature and keyType and store:isAssignable(types.INTEGER, keyType) then return signature.type end
 	return 0
 end
 
---- Contextualize the function fields a table constructor writes where the table is expected to
---- be a declared class or shape. A callback field (`onClick = function() ... end`) otherwise keeps
---- its widened inferred return and fails the field's callable declaration.
+--- The type of a table literal written where `wanted` is expected, with the function and table
+--- literals inside it, at any depth, typed by the fields they are written for.
+---@param ctx lye.check.Context
+---@param node integer
+---@param held integer
+---@param wanted integer
+---@param pattern integer
+---@param names table<string, boolean>?
+---@return integer type `held` when nothing in the literal took a type from the context
+contextualShape = function(ctx, node, held, wanted, pattern, names)
+	local store = ctx.store
+	local target = store:containsNil(wanted) and (store:nonNil(wanted) or 0) or wanted
+	target = target ~= 0 and store:unalias(target) or 0
+	if target == 0 or held == 0 then return held end
+	local targetKind = store:kindOf(target)
+	if targetKind ~= KIND.class and targetKind ~= KIND.object and targetKind ~= KIND.array
+		and targetKind ~= KIND.intersection then return held end
+	-- A literal written with a cast (`{ ... } --[[@as T]]`) is a `T` whatever it was written for.
+	local heldKind = store:kindOf(held)
+	if heldKind ~= KIND.object and heldKind ~= KIND.array and heldKind ~= KIND.table then return held end
+	pattern = names ~= nil and pattern ~= 0 and store:unalias(store:nonNil(pattern) or pattern) or 0
+	local tree = ctx.tree --[[@as lye.Tree]]
+	local shape, position = held, 0
+	-- The elements of a list, as long as each is a literal whose own type is known.
+	---@type integer[]?
+	local elements = heldKind == KIND.array and {} or nil
+	local isListChanged = false
+	for index = 1, tree:fieldCount(node) do
+		local valueNode = tree:fieldValue(node, index) --[[@as integer]]
+		local valueKind = tree:kind(valueNode)
+		local name = tree:fieldName(node, index)
+		local isLiteral = valueKind == ast.KIND["function"] or valueKind == ast.KIND.table
+		local isPosition = name == nil and tree:fieldKey(node, index) == nil
+		if isPosition then position = position + 1 end
+		if not isLiteral then
+			if isPosition then elements = nil end
+		elseif name ~= nil then
+			local fieldType = ctx.fieldOfName(ctx, target, name)
+			local before = store:fieldOf(shape, name) or 0
+			local after = contextualValue(ctx, valueNode, before, fieldType,
+				pattern ~= 0 and store:fieldOf(pattern, name) or 0, names)
+			if after ~= 0 and after ~= before then shape = store:withField(shape, store:nameId(name), after) end
+		elseif isPosition then
+			local slot = literalSlot(ctx, valueNode)
+			local before = slot ~= 0 and ctx.cur[slot] or 0
+			local after = contextualValue(ctx, valueNode, before, wantedPosition(ctx, target, position),
+				pattern ~= 0 and wantedPosition(ctx, pattern, position) or 0, names)
+			if after ~= before then
+				isListChanged = true
+				if store:kindOf(shape) == KIND.object and store:fieldOf(shape, tostring(position)) ~= nil then
+					shape = store:withField(shape, store:nameId(tostring(position)), after)
+				end
+			end
+			if after == 0 then elements = nil end
+			if elements ~= nil then elements[position] = store:widenLiterals(after) end
+		end
+	end
+	if isListChanged and elements ~= nil and position > 0 then return store:array(store:union(elements)) end
+	return shape
+end
+
+--- Contextualize the function literals a table constructor writes, at any depth, where the table
+--- is expected to be a declared class or shape. A callback field (`onClick = function() ... end`)
+--- otherwise keeps its widened inferred return and fails the field's callable declaration.
 ---@param ctx lye.check.Context
 ---@param slot integer
 ---@param node integer
 ---@param wanted integer?
+---@param pattern integer? the type the callee writes for the argument
+---@param names table<string, boolean>? the generics the call binds
 ---@return integer tableType 0 when no field was contextualized
-function calls.contextualizeTable(ctx, slot, node, wanted)
+function calls.contextualizeTable(ctx, slot, node, wanted, pattern, names)
 	if node == 0 or ctx.tree == nil or ctx.tree:kind(node) ~= ast.KIND.table then return 0 end
-	local store = ctx.store
-	local target = wanted or 0
-	if target ~= 0 and store:containsNil(target) then target = store:nonNil(target) or 0 end
-	while target ~= 0 and store:kindOf(target) == KIND.alias do
-		target = store:aliasBody(target) or 0
-	end
-	if target == 0 then return 0 end
-	local targetKind = store:kindOf(target)
-	if targetKind ~= KIND.class and targetKind ~= KIND.object then return 0 end
-	local tableType = ctx.cur[slot]
-	if tableType == 0 then return 0 end
-	if ctx.fieldOfName == nil then return 0 end
-	local changed = false
-	local tree = ctx.tree --[[@as lye.Tree]]
-	for index = 1, tree:fieldCount(node) do
-		local valueNode = tree:fieldValue(node, index) --[[@as integer]]
-		local valueKind = valueNode ~= nil and tree:kind(valueNode) or nil
-		if valueKind == ast.KIND["function"] or valueKind == ast.KIND.table then
-			local name = tree:fieldName(node, index)
-			if name ~= nil then
-				local wantedField = ctx.fieldOfName(ctx, target, name)
-				if wantedField ~= nil and wantedField ~= 0 then
-					if valueKind == ast.KIND["function"] then
-						local closure = closureInstructionForNode(ctx, valueNode)
-						if closure ~= 0 then
-							local contextual = calls.contextualInline(ctx, closure, wantedField)
-							if contextual ~= 0 then
-								tableType = store:withField(tableType, store:nameId(name), contextual)
-								changed = true
-							end
-						end
-					elseif tree:fieldCount(valueNode) == 0 then
-						-- An empty literal written into a declared map/array/table field takes that
-						-- field's type instead of keeping an empty shape that would union with it.
-						local writtenExpected = wantedField
-						if store:containsNil(writtenExpected) then
-							writtenExpected = store:nonNil(writtenExpected) or 0
-						end
-						local expected = writtenExpected
-						while expected ~= 0 and store:kindOf(expected) == KIND.alias do
-							expected = store:aliasBody(expected) or 0
-						end
-						local expectedKind = expected ~= 0 and store:kindOf(expected) or 0
-						if writtenExpected ~= 0 and (expectedKind == KIND.object or expectedKind == KIND.array
-							or expectedKind == KIND.class or expectedKind == KIND.table) then
-							tableType = store:withField(tableType, store:nameId(name), writtenExpected)
-							changed = true
-						end
-					end
-				end
-			end
-		end
-	end
-	if not changed then return 0 end
-	ctx.cur[slot] = tableType
-	return tableType
+	if wanted == nil or wanted == 0 or ctx.fieldOfName == nil then return 0 end
+	local held = ctx.cur[slot]
+	local shape = contextualShape(ctx, node, held, wanted, pattern or 0, names)
+	if shape == held then return 0 end
+	ctx.cur[slot] = shape
+	return shape
 end
 
 --- Clear any result-row correlation attached to one destination register before it is written.
@@ -3899,6 +4144,7 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 		local partial = store:instantiate(chosen, partialBindings)
 		local partialParams = store:vecCount(1, partial)
 		local partialVariadic = store:wordAt(partial, 3)
+		local genericNames = genericNameSet(store, chosen)
 		for index = 1, argc do
 			local slot = argSlots[index]
 			local closure = slot ~= 0 and ctx.closureOfSlot[slot] or 0
@@ -3919,16 +4165,18 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 					paramType,
 					annotation ~= nil and annotation.forward ~= nil
 				))
-				finalTypes[index] = typeInline(ctx, closure, index, paramType, override, nil, deferChild)
+				finalTypes[index] = typeInline(ctx, closure, index, paramType, override, nil, deferChild,
+					parameterPattern(store, chosen, index), genericNames)
 				ctx.cur[slot] = finalTypes[index]
 			elseif slot ~= nil and slot ~= 0 then
 				local argument = calls.argumentNode(ctx, instruction, index)
-				local contextualTable = calls.contextualizeTable(ctx, slot, argument, paramType)
+				local contextualTable = calls.contextualizeTable(ctx, slot, argument, paramType,
+					parameterPattern(store, chosen, index), genericNames)
 				if contextualTable ~= 0 then finalTypes[index] = contextualTable end
 			end
 		end
 	end
-	calls.keepConstLists(ctx, instruction, chosen, argc, argSlots, finalTypes)
+	calls.keepConstShapes(ctx, instruction, chosen, argc, argSlots, finalTypes)
 	local bindings, conflicts, exactNames, omittedNames = bindGenerics(ctx, chosen, finalTypes, argc, 0, evolvingMask)
 	-- A method's built-in Self may not appear in its written parameters when `---@param self T`
 	-- names the receiver's contract instead. The receiver argument still fixes the actual type,
@@ -4062,12 +4310,14 @@ local function chooseCallOverload(ctx, instruction, callee, annotation, argc, ar
 	-- A table literal argument's callback fields take the parameter's callable types even when
 	-- the table itself is the only literal: the call has no closure argument to make the
 	-- contextual pass above run, so the instantiated parameter is the context here.
+	local genericNames = genericNameSet(store, chosen)
 	for index = 1, argc do
 		local slot = argSlots[index]
 		if slot ~= nil and slot ~= 0 then
 			local argument = calls.argumentNode(ctx, instruction, index)
 			local wanted = index <= instParams and store:vecAt(1, instantiated, index) or instVariadicType
-			local contextualTable = calls.contextualizeTable(ctx, slot, argument, wanted)
+			local contextualTable = calls.contextualizeTable(ctx, slot, argument, wanted,
+				parameterPattern(store, chosen, index), genericNames)
 			if contextualTable ~= 0 then
 				finalTypes[index] = contextualTable
 				ctx.cur[slot] = contextualTable

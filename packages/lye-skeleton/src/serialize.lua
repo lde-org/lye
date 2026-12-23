@@ -372,7 +372,7 @@ local function putRoot(buffer_, state, root)
 	end
 	local base = root - 1
 	local nodes = pool.rootCount[root]
-	putU8(buffer_, nodes)
+	putVar(buffer_, nodes)
 	for at = 1, nodes do
 		local slot = base + at
 		putU8(buffer_, pool.kind[slot] + pool.ref[slot] * 32)
@@ -381,28 +381,28 @@ local function putRoot(buffer_, state, root)
 		if pool.kind[slot] == expr.EXPR.functionLiteral then
 			putVar(buffer_, operand)
 		else
-			putU8(buffer_, operand == 0 and 0 or operand - base)
+			putVar(buffer_, operand == 0 and 0 or operand - base)
 		end
 		operand = pool.b[slot]
-		putU8(buffer_, operand == 0 and 0 or operand - base)
+		putVar(buffer_, operand == 0 and 0 or operand - base)
 		operand = pool.c[slot]
-		putU8(buffer_, operand == 0 and 0 or operand - base)
+		putVar(buffer_, operand == 0 and 0 or operand - base)
 		local text = pool.text[slot]
 		local textId = text == 0 and 0 or state.index[state.source[text]] --[[@as integer? ]]
 		putVar(buffer_, textId or 0)
 		putVar(buffer_, pool.refIndex[slot])
 		putVar(buffer_, pool.refFunc[slot])
 		local listLen = pool.listLen[slot]
-		putU8(buffer_, listLen)
+		putVar(buffer_, listLen)
 		if listLen > 0 then
 			local start = pool.listStart[slot]
 			for index = 1, listLen do
 				local item = pool.listValues[start + index - 1]
-				putU8(buffer_, item == 0 and 0 or item - base)
+				putVar(buffer_, item == 0 and 0 or item - base)
 			end
 		end
 		local namesLen = pool.namesLen[slot]
-		putU8(buffer_, namesLen)
+		putVar(buffer_, namesLen)
 		if namesLen > 0 then
 			local start = pool.namesStart[slot]
 			for index = 1, namesLen do
@@ -1006,10 +1006,10 @@ end
 ---@param strings string[]
 ---@return integer
 local function getRoot(reader, pool, strings)
-	local nodes = getU8(reader)
+	local nodes = getVar(reader)
 	if nodes == 0 then return 0 end
 	local base = pool.count
-	expr.reservePool(pool, nodes, nodes * 32, nodes * 32)
+	expr.reservePool(pool, nodes, 0, 0)
 	for at = 1, nodes do
 		local slot = base + at
 		local packed = getU8(reader)
@@ -1020,32 +1020,34 @@ local function getRoot(reader, pool, strings)
 		if pool.kind[slot] == expr.EXPR.functionLiteral then
 			pool.a[slot] = getVar(reader)
 		else
-			operand = getU8(reader)
+			operand = getVar(reader)
 			pool.a[slot] = operand == 0 and 0 or base + operand
 		end
-		operand = getU8(reader)
+		operand = getVar(reader)
 		pool.b[slot] = operand == 0 and 0 or base + operand
-		operand = getU8(reader)
+		operand = getVar(reader)
 		pool.c[slot] = operand == 0 and 0 or base + operand
 		pool.text[slot] = getVar(reader)
 		pool.refIndex[slot] = getVar(reader)
 		pool.refFunc[slot] = getVar(reader)
-		local listLen = getU8(reader)
+		local listLen = getVar(reader)
 		pool.listLen[slot] = listLen
 		pool.listStart[slot] = 0
 		if listLen > 0 then
+			expr.reservePool(pool, 0, listLen, 0)
 			local start = pool.listCount + 1
 			pool.listStart[slot] = start
 			for index = 1, listLen do
-				local item = getU8(reader)
+				local item = getVar(reader)
 				pool.listValues[start + index - 1] = item == 0 and 0 or base + item
 			end
 			pool.listCount = start + listLen - 1
 		end
-		local namesLen = getU8(reader)
+		local namesLen = getVar(reader)
 		pool.namesLen[slot] = namesLen
 		pool.namesStart[slot] = 0
 		if namesLen > 0 then
+			expr.reservePool(pool, 0, 0, namesLen)
 			local start = pool.listNameCount + 1
 			pool.namesStart[slot] = start
 			for index = 1, namesLen do

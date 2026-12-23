@@ -1866,15 +1866,12 @@ local function evalUnit(ws, members, want)
 				active = entry
 				activeKind, activeFile, activeSub = member.kind, member.file, member.subKey
 				unitFrame(ws, member)
-				-- A member's round is a computation of its own: the soft-evaluation work and
-				-- nesting budgets it opens must not accumulate from earlier members or rounds.
-				local savedWork = ws.softWork
-				ws.softWork = nil
+				-- A member's round is a computation of its own: the soft-evaluation nesting
+				-- budget it opens must not accumulate from earlier members or rounds.
 				local savedBase = softNest.base or 0
 				softNest.base = softNest.depth
 				local result = compute(ws, member.file, member.subKey)
 				softNest.base = savedBase
-				ws.softWork = savedWork
 				unitUnframe()
 				active = savedActive
 				activeKind, activeFile, activeSub = savedKind, savedFile, savedSub
@@ -2135,15 +2132,9 @@ local function getInternal(ws, kind, file, subKey, entry)
 	active = entry
 	activeKind, activeFile, activeSub = kind, file, subKey
 	local compute = COMPUTE[kind]
-	-- The soft-evaluation work budget and nesting limit belong to this computation alone.
-	-- Sharing the caller's counters made a memoized answer (`errorCapped`, or `any` past the
-	-- nesting limit) depend on how much the query that happened to compute it first had already
-	-- spent, i.e. on query order.
-	local savedWork = ws.softWork
-	ws.softWork = nil
-	-- The nesting budget belongs to this computation, like the work budget above. Inheriting the
-	-- caller's budget made an answer memoized at depth 8 already open (`any` past the nesting
-	-- limit) depend on which query happened to compute it first. A query answers as if it were
+	-- The nesting budget belongs to this computation alone. Inheriting the caller's budget made
+	-- an answer memoized at depth 8 already open (`any` past the nesting limit) depend on which
+	-- query happened to compute it first. A query answers as if it were
 	-- the outermost evaluation; its dependencies' answers are memoized, not its caller's stack.
 	local savedBase = softNest.base
 	softNest.base = softNest.depth
@@ -2152,7 +2143,6 @@ local function getInternal(ws, kind, file, subKey, entry)
 	-- the answer depend on the entry point.
 	local value = compute and compute(ws, file, subKey) or ws.held[ws.errorUnknown] or 0
 	softNest.base = savedBase
-	ws.softWork = savedWork
 	-- Tarjan, on the frame stack itself: a frame that reaches an ancestor is on a cycle with it,
 	-- so its low-link rises to the caller and the caller joins the component too. A component is
 	-- settled when its root finishes; the answer of every member is then a function of the

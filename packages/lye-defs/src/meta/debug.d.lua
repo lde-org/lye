@@ -57,7 +57,7 @@ function debug.getlocal(a: thread|integer|function, b?: integer|function, index?
 ---Returns the metatable of the given value.
 ---@generic T
 ---@param object T
----@return T["__metatable"]?
+---@return T["__metatable"]
 ---@nodiscard
 function debug.getmetatable(object) end
 

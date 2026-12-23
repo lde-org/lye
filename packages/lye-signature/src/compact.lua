@@ -250,7 +250,7 @@ local ID_FREE_FIELDS = {
 	typeNameIndexScanned = true, ffiParsed = true, ffiNamespaces = true, ffiDeclared = true, ffiReports = true, ffiReported = true, ffiFindingSet = true, cdefIndex = true, prelude = true,
 	diagnostics = true, memo = true, importWrites = true, removedPaths = true, inputEpoch = true,
 	inputEpochs = true,
-	classSourceValues = true, softWork = true, recorded = true,
+	classSourceValues = true, recorded = true,
 	recordSeen = true, requireClosures = true, classDeclCache = true, private = true, diagVersion = true, diagVersionByFile = true,
 	classTableLookup = true, statOf = true,
 	frozen = true, ffiClosures = true, ffiWorkspaceCdefs = true,

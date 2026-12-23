@@ -44,7 +44,6 @@ local REF = expr.REF
 local skeleton = {}
 
 skeleton.EXPR = EXPR
-skeleton.EXPR_MAX = expr.MAX_NODES
 skeleton.REF = REF
 
 ---@class lye.skeleton.Generic
@@ -1067,7 +1066,7 @@ local function buildFunctions()
 			top = unwindParents(functions, stack, top, start)
 		end
 		if top > 0 and (functions[stack[top]] --[[@as lye.skeleton.FunctionBuild]]).stop >= record.stop then
-			record.parent = stack[top]
+			record.parent = stack[top] --[[@as integer]]
 		end
 		top = top + 1
 		stack[top] = index
@@ -1285,8 +1284,8 @@ local function buildFunctions()
 				end
 			end
 		end
-		record.bodyStart, record.bodyStop = state.tree:functionInterior(record.node)
-		if record.bodyStart == nil then record.bodyStart, record.bodyStop = record.start, record.start - 1 end
+		local bodyStart, bodyStop = state.tree:functionInterior(record.node)
+		record.bodyStart, record.bodyStop = bodyStart or record.start, bodyStop or record.start - 1
 		local offset = hash.length()
 		putSignature(signature, record)
 		record.sigHash = hash.slice(offset, hash.length() - offset)
@@ -3659,8 +3658,7 @@ end
 
 --- Record the field path each module-level table local occupies inside the module's return
 --- value (`return { Methods = Methods }` gives Methods path "Methods"). Imported writes are
---- keyed by that path, so the recording must come from the AST: the expression summary caps a
---- large module table at 32 nodes and would drop the fields past the cap.
+--- keyed by that path.
 --- The initializer node of a module-local declaration with this name.
 ---@param name string
 ---@return integer
@@ -3748,8 +3746,7 @@ local function visitExportValue(node, path, depth, registry)
 end
 
 
---- Record the fields a module's returned table literal holds, without the expression summary's
---- 32-node cap: a `return { a = …, … }` with more fields than that still exports them all.
+--- Record the fields a module's returned table literal holds, each as an export of its own.
 local function recordModuleReturnFields()
 	local node = state.moduleReturnNode or 0
 	if node == 0 or state.tree:columnAt(node, C_KIND) ~= KIND.table then return end

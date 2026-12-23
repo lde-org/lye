@@ -140,7 +140,7 @@ local function indexResultDepth(st, target, field, depth)
 		return st:mutableUnknown()
 	end
 	if typeKind == KIND.unknown then return st:mutableUnknown() end
-	if typeKind == KIND.any then return st:anyType() end
+	if typeKind == KIND.any then return target end
 	if typeKind == KIND.intersection then
 		if field then
 			local parts = {}

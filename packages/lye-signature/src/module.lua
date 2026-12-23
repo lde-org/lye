@@ -308,7 +308,7 @@ local function computeExport(ws, file, subKey)
 			end
 		end
 		-- A returned table's fields come from the skeleton's AST pass, not the expression
-		-- summary, which caps a large literal at 32 nodes and drops the rest of its fields.
+		-- summary, so a field of the module is evaluated on its own.
 		if returned.kind == "table" then
 			local values = {}
 			for _, export in ipairs(record.skeleton.exports or {}) do

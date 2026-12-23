@@ -55,14 +55,10 @@ local function at(needle, occurrence)
 	return { line = line, character = character }
 end
 local function inProcess()
-	local published = {}
 	local connection = rpc.Connection.new()
 	connection.respond = function() end
 	connection.respondError = function() end
-	---@diagnostic disable-next-line: untyped-param
-	connection.notify = function(_, method, params)
-		published[#published + 1] = { method = method, params = params }
-	end
+	connection.notify = function() end
 	connection.request = || -> nil
 	connection.setIdleHandler = function() end
 	connection.setBeforeHandler = function() end
@@ -70,9 +66,7 @@ local function inProcess()
 	server.rootPath, server.rootPaths, server.encoding = ROOT, { ROOT }, "utf-16"
 	server.clientCapabilities = {}
 	server:installDefaults()
-	local lye = language.attachServer(server)
-	lye.published = published
-	return lye
+	return language.attachServer(server)
 end
 ---@param lye lye.Server
 ---@param method string

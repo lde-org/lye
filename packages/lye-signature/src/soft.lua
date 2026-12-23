@@ -2,8 +2,10 @@
 	The shallow evaluator over skeleton expression roots.
 
 	A root is an integer slot into the skeleton's flat expression pool. Evaluation is iterative:
-	root-local node ids are pre-order, so descending ids visits every child before its parent.
-	The only recursion is a name whose value is another expression root, bounded by the same cap.
+	root-local node ids are pre-order, so descending ids visits every child before its parent, and
+	one node's subtree is a contiguous range: asking for one node evaluates that range only. The
+	cost of a root is linear in the source it was written with, so no answer is cut by its size.
+	The only recursion is a name whose value is another expression root, bounded by the nesting cap.
 ]]
 
 local types = require("lye-types")
@@ -15,6 +17,7 @@ local ffiDialect = require("lye-signature.ffi")
 local patternResults = require("lye-signature.pattern")
 local signatureState = require("lye-signature.state")
 local exprRead = require("lye-signature.expr_read")
+local constArgument = require("lye-signature.const_argument")
 
 local kindAt, childAt, textAt, listAt, listLength = exprRead.kindAt, exprRead.childAt, exprRead.textAt, exprRead.listAt, exprRead.listLength
 local requiredNameAt = exprRead.requiredNameAt
@@ -24,7 +27,6 @@ local soft = {}
 local EXPR = exprKinds.EXPR
 local REF = exprKinds.REF
 soft.EXPR, soft.REF = EXPR, REF
-local MAX_WORK = 256
 local MAX_NESTED = 8
 -- Local summaries open their own nesting budget like a query does, so an answer cannot depend
 -- on how deep its caller was already evaluating. Total stack depth still needs its own bound.
@@ -49,6 +51,11 @@ local nest = query.softNest
 -- (`s = s * 2`, `size = size + n`) reaches its own summary; that edge is the cycle's bottom, so
 -- the member is `never` and the initializer decides the name's type instead of `any`.
 local activeLocal = {}
+-- The function-local summaries that `MAX_TOTAL_NESTED` cut inside the outermost one, innermost
+-- first. `held` answers a second read of a cut one, so a chain is walked once.
+---@type { depth: integer, cuts: integer, rounds: integer, held: table<integer, integer>, pending: integer[] }
+local deep = { depth = 0, cuts = 0, rounds = 0, held = {}, pending = {} }
+local MAX_SETTLE_ROUNDS = 64
 
 --- Drop the evaluator's per-depth value tables and nesting after a finished (or aborted) tree.
 --- Every entry is keyed by node index of one skeleton, so a value the previous tree left behind
@@ -66,6 +73,7 @@ end
 ---@return nil
 function soft.resetState()
 	activeLocal = {}
+	deep.depth = 0
 	nest.depth = 0
 	nest.base = 0
 end
@@ -178,17 +186,6 @@ local function patternCallValue(ws, skeletonTable, root, node, position, calleeT
 	end
 	local values = patternResults.values(ws.store, subject, info)
 	return values[position] or ws.store:nilType()
-end
-
----@param skeletonTable lye.skeleton.Skeleton
----@param root integer
----@param node integer
----@param index integer
----@return string
-local function nameAt(skeletonTable, root, node, index)
-	local pool = skeletonTable.pool
-	local id = pool.listNames[pool.namesStart[root + node - 1] + index - 1]
-	return id ~= 0 and skeletonTable.strings[id] or ""
 end
 
 ---@param skeletonTable lye.skeleton.Skeleton
@@ -360,7 +357,7 @@ local function fieldType(ws, file, base, name)
 	local owner, classIndex = fields.sourceOf(ws, base, ws.store)
 	if owner ~= 0 then
 		local found = fields.fieldOf(ws, owner, classIndex, name)
-		if found ~= 0 then return found end
+		if found ~= 0 then return fields.instanceField(ws, base, found, ws.store) end
 		return ws.store:anyType()
 	end
 	bindReachable(ws, base, 0)
@@ -1554,7 +1551,7 @@ local function selectValueAt(ws, file, fn, skeletonTable, root, node, position, 
 				return varargAt(ws, file, fn)
 			else
 				seen = seen + 1
-				if seen == packIndex then return soft.eval(ws, file, fn, argument, guardStart, guardCount) end
+				if seen == packIndex then return soft.evalAt(ws, file, fn, root, guardStart, guardCount, argument) end
 			end
 		end
 		return nil
@@ -1624,7 +1621,7 @@ local function selectValueAt(ws, file, fn, skeletonTable, root, node, position, 
 		elseif argumentKind == EXPR.vararg then
 			values[#values + 1] = varargAt(ws, file, fn)
 		else
-			values[#values + 1] = soft.eval(ws, file, fn, argument, guardStart, guardCount)
+			values[#values + 1] = soft.evalAt(ws, file, fn, root, guardStart, guardCount, argument)
 		end
 	end
 	if #values == 0 then return store:nilType() end
@@ -1757,6 +1754,29 @@ local function evalStringLiteral(state, node)
 	return state.ws.store:stringLiteral(textAt(state.skeleton, state.root, node) or "")
 end
 
+--- The type a list's elements have together. Literals of different shapes stay open to each
+--- other's fields: `{ { a = 1 }, { a = 2, b = "x" } }` answers `b` with nil for the first.
+---@param store lye.types.Store
+---@param elements integer[]
+---@return integer
+local function joinElements(store, elements)
+	local joined = #elements == 1 and elements[1] or store:union(elements, #elements)
+	if store:kindOf(joined) ~= types.KIND.union then return joined end
+	local members = {}
+	for index = 1, store:vecCount(1, joined) do
+		local member = store:vecAt(1, joined, index)
+		if store:kindOf(member) == types.KIND.object and store:fieldCount(member) > 0 then
+			local shape = {}
+			for field = 1, store:fieldCount(member) do
+				shape[store:fieldNameAt(member, field)] = store:fieldTypeAt(member, field)
+			end
+			member = objectFields(store, shape, store:indexOf(member), types.FLAG.INFERRED)
+		end
+		members[index] = member
+	end
+	return store:union(members, #members)
+end
+
 ---@param state lye.sig.SoftState
 ---@param node integer
 ---@return integer
@@ -1765,21 +1785,19 @@ local function evalTable(state, node)
 	local store = ws.store
 	local skeleton, root, value = state.skeleton, state.root, state.value
 	local length = listLength(skeleton, root, node)
+	local keyed = exprRead.keyedCount(skeleton, root, node)
 	local fields, elements = {}, {}
 	for index = 1, length do
 		local child = listAt(skeleton, root, node, index)
 		local childType = child ~= 0 and value[child] or store:anyType()
 		childType = store:widenLiterals(childType)
-		local name = nameAt(skeleton, root, node, index)
-		if name ~= "" then
-			fields[name] = childType
-		else
-			elements[#elements + 1] = childType
-		end
+		local name = exprRead.entryName(skeleton, root, node, index) or ""
+		if name ~= "" then fields[name] = childType end
+		if index <= keyed or name == "" then elements[#elements + 1] = childType end
 	end
 	if #elements > 0 then
-		local element = #elements == 1 and elements[1] or store:union(elements, #(elements))
-		if #elements == length then
+		local element = joinElements(store, elements)
+		if keyed == 0 and #elements == length then
 			return store:array(element)
 		end
 		return objectFields(store, fields, { key = "integer", keyType = store:integerType(), type = element })
@@ -1983,6 +2001,7 @@ local function evalCall(state, node)
 				local countArgs = listLength(skeleton, root, node)
 				local argTypes = {}
 				for index = 1, countArgs do argTypes[index] = value[listAt(skeleton, root, node, index)] or store:anyType() end
+				constArgument.keep(store, skeleton, root, node, value, signature, argTypes, 0)
 				local bindings = store:bind(signature, argTypes, #argTypes)
 				local names = store:genericNamesOf(signature)
 				local constraints = store:constraintsOf(signature)
@@ -2023,6 +2042,7 @@ local function evalCall(state, node)
 					local argNode = listAt(skeleton, root, node, index)
 					argTypes[index] = argNode ~= 0 and value[argNode] or store:anyType()
 				end
+				constArgument.keep(store, skeleton, root, node, value, calleeType, argTypes, 0)
 				result = callFirstReturn(store, calleeType, countArgs, argTypes)
 			elseif store:kindOf(calleeType) == types.KIND.any then
 				-- `any` is a known unconstrained value (an unresolved module, a prelude hole):
@@ -2039,6 +2059,7 @@ local function evalCall(state, node)
 					local countArgs = listLength(skeleton, root, node)
 					local argTypes = {}
 					for index = 1, countArgs do argTypes[index] = value[listAt(skeleton, root, node, index)] or store:anyType() end
+					constArgument.keep(store, skeleton, root, node, value, signature, argTypes, 0)
 					local bindings = store:bind(signature, argTypes, #argTypes)
 					local names = store:genericNamesOf(signature)
 					local constraints = store:constraintsOf(signature)
@@ -2116,6 +2137,7 @@ local function evalMethodCall(state, node)
 				local argNode = listAt(skeleton, root, node, index)
 				argTypes[index + 1] = argNode ~= 0 and value[argNode] or store:anyType()
 			end
+			constArgument.keep(store, skeleton, root, node, value, method, argTypes, 1)
 			local bindings = store:bind(method, argTypes, #argTypes)
 			if bindings.Self == nil and baseValue ~= 0 and store:hasFlag(method, types.FLAG.METHOD) then
 				local receiver = store:nonNil(baseValue)
@@ -2259,6 +2281,22 @@ local function evalSetmetatable(state, node)
 	return result
 end
 
+--- What a class operand's `---@operator` answers for an expression, or 0. Lua asks the left
+--- operand first and the right one only when the left has none.
+---@param ws lye.sig.Workspace
+---@param op string
+---@param left integer
+---@param right integer
+---@return integer
+local function declaredOperator(ws, op, left, right)
+	local operators = signatureState.get("operators")
+	local name = operators.BINARY[op]
+	if name == nil then return 0 end
+	local result = operators.resolve(ws, ws.store, left, name, right)
+	if result == 0 then result = operators.resolve(ws, ws.store, right, name, left) end
+	return result
+end
+
 ---@param state lye.sig.SoftState
 ---@param node integer
 ---@return integer
@@ -2272,12 +2310,17 @@ local function evalBinary(state, node)
 	local leftType = left ~= 0 and value[left] or store:anyType()
 	local rightType = right ~= 0 and value[right] or store:anyType()
 	if op == "+" or op == "-" or op == "*" or op == "%" or op == "^" or op == "/" or op == "|" or op == "&" or op == "~" or op == "<<" or op == ">>" then
+		local declared = declaredOperator(ws, op, leftType, rightType)
+		if declared ~= 0 then return declared end
 		if store:kindOf(leftType) == types.KIND.integer and store:kindOf(rightType) == types.KIND.integer and op ~= "/" and op ~= "^" then
 			return store:integerType()
 		end
 		return store:numberType()
 	end
-	if op == ".." then return store:stringType() end
+	if op == ".." then
+		local declared = declaredOperator(ws, op, leftType, rightType)
+		return declared ~= 0 and declared or store:stringType()
+	end
 	if op == "==" or op == "~=" or op == "<" or op == "<=" or op == ">" or op == ">=" then
 		return store:booleanType()
 	end
@@ -2307,6 +2350,11 @@ local function evalUnary(state, node)
 	local op = textAt(skeleton, root, node) or ""
 	local operand = childAt(skeleton, root, node, "a")
 	if op == "not" then return store:booleanType() end
+	local operators = signatureState.get("operators")
+	local name = operators.UNARY[op]
+	local declared = operand ~= 0 and name ~= nil
+		and operators.resolve(ws, store, value[operand] or store:anyType(), name, 0) or 0
+	if declared ~= 0 then return declared end
 	if op == "#" then return store:integerType() end
 	if operand ~= 0 and store:kindOf(value[operand] or store:anyType()) == types.KIND.integer then
 		return store:integerType()
@@ -2365,6 +2413,28 @@ local EVAL = {
 	[EXPR.vararg] = evalVararg,
 }
 
+--- The last node of the subtree under `node`. Ids are pre-order, so the subtree is the range from
+--- `node` to here, and its last node is reached through the last child of each node on the way.
+---@param skeleton lye.skeleton.Skeleton
+---@param root integer
+---@param node integer
+---@return integer
+local function subtreeEnd(skeleton, root, node)
+	if node == 1 then return skeleton.pool.rootCount[root] end
+	while true do
+		local last = 0
+		if kindAt(skeleton, root, node) ~= EXPR.functionLiteral then
+			last = math.max(childAt(skeleton, root, node, "a"), childAt(skeleton, root, node, "b"),
+				childAt(skeleton, root, node, "c"))
+		end
+		for index = 1, listLength(skeleton, root, node) do
+			last = math.max(last, listAt(skeleton, root, node, index))
+		end
+		if last <= node then return node end
+		node = last
+	end
+end
+
 ---@param ws lye.sig.Workspace
 ---@param file integer
 ---@param fn integer
@@ -2375,8 +2445,6 @@ local EVAL = {
 ---@return integer
 local function evalRoot(ws, file, fn, root, guardStart, guardCount, wanted)
 	if not root or root == 0 then return ws.store:anyType() end
-	local outerWork = ws.softWork
-	if outerWork == nil then ws.softWork = 0 end
 	-- The nesting limit spans one evaluation plus the queries it enters. A query computation
 	-- opens its own budget (`query.lua` sets `base` to the current depth), so an answer memoized
 	-- inside one query is not cut by how many evaluations its caller had open. Cycles between
@@ -2389,8 +2457,8 @@ local function evalRoot(ws, file, fn, root, guardStart, guardCount, wanted)
 	nest.depth = depth
 	if depth - nest.base > MAX_NESTED or depth > MAX_TOTAL_NESTED then
 		nest.limited = (nest.limited or 0) + 1
+		if depth > MAX_TOTAL_NESTED then deep.cuts = deep.cuts + 1 end
 		nest.depth = depth - 1
-		if outerWork == nil then ws.softWork = nil end
 		return ws.store:anyType()
 	end
 	local skeleton = (ws.files[file] --[[@as lye.sig.File]]).skeleton
@@ -2418,8 +2486,9 @@ local function evalRoot(ws, file, fn, root, guardStart, guardCount, wanted)
 		state.guardCount = guardCount
 		state.depth = depth
 	end
-	local count = skeleton.pool.rootCount[poolIndex(skeleton.pool, root, "rootCount")]
-	for node = 1, count do
+	local first = wanted or 1
+	local count = subtreeEnd(skeleton, root, first)
+	for node = first, count do
 		local nodeKind = kindAt(skeleton, root, node)
 		if nodeKind == EXPR.setmetatable then
 			-- `setmetatable(t, C)` answers the class row; evaluating `C` as a value would ask for
@@ -2451,14 +2520,7 @@ local function evalRoot(ws, file, fn, root, guardStart, guardCount, wanted)
 			end
 		end
 	end
-	local capped = false
-	for node = count, 1, -1 do
-		local work = (ws.softWork or 0) + 1
-		ws.softWork = work
-		if work > MAX_WORK then
-			capped = true
-			break
-		end
+	for node = count, first, -1 do
 		local kind = kindAt(skeleton, root, node)
 		local handler = EVAL[kind]
 		local result = ws.store:anyType()
@@ -2476,10 +2538,8 @@ local function evalRoot(ws, file, fn, root, guardStart, guardCount, wanted)
 			value[node] = result
 		end
 	end
-	local result = capped and ws.held[ws.errorCapped] or (value[wanted or 1] or ws.store:anyType())
 	nest.depth = depth - 1
-	if outerWork == nil then ws.softWork = nil end
-	return result
+	return value[first] or ws.store:anyType()
 end
 
 --- Evaluate one expression root, or one node of it.
@@ -2585,7 +2645,7 @@ end
 ---@param declaring integer
 ---@param refIndex integer
 ---@return integer
-function soft.localSummaryType(ws, file, declaring, refIndex)
+local function localSummary(ws, file, declaring, refIndex)
 	local result
 	-- A module-scope reference encoded as a function-local one (a packed dependency skeleton has
 	-- no function body for the module) is still the module local: answer it from Q_LOCAL, whose
@@ -2623,14 +2683,12 @@ function soft.localSummaryType(ws, file, declaring, refIndex)
 		return never
 	end
 	local summaryCount = record and columns.localCount(record) or 0
-	-- A summary is memoized, so its own evaluation work and nesting belong to it alone: sharing
-	-- the caller's budgets made a first answer cost or cut differently from the cached one.
-	local savedWork = ws.softWork
+	-- A summary is memoized, so its own nesting belongs to it alone: sharing the caller's budget
+	-- made a first answer cut differently from the cached one.
 	local savedBase = nest.base or 0
 	local limitedBefore = nest.limited or 0
 	if summaryCount > 0 and refIndex >= 1 and refIndex <= summaryCount then
 		activeLocal[key] = true
-		ws.softWork = nil
 		nest.base = nest.depth
 		local annotationType = columns.localAnnotation(record, refIndex)
 		local init = columns.localInit(record, refIndex)
@@ -2747,20 +2805,64 @@ function soft.localSummaryType(ws, file, declaring, refIndex)
 		result = ws.store:anyType()
 	end
 	nest.base = savedBase
-	ws.softWork = savedWork
 	local limited = (nest.limited or 0) ~= limitedBefore
 	activeLocal[key] = nil
 	if result ~= nil and ws.revision == startRevision and not limited then
 		if unit == nil and ws.unitValues == nil then
 			-- A summary that met its own declaration before the enclosing query settled can
-			-- answer `unknown`, and a cut or work cap can answer `error`; keeping either would
-			-- outlive the query that resolves it and feed a later cycle unit a non-bottom seed.
+			-- answer `unknown`, and a cut can answer `error`; keeping either would outlive the
+			-- query that resolves it and feed a later cycle unit a non-bottom seed.
 			local resultKind = ws.store:kindOf(result)
 			if resultKind ~= types.KIND.unknown and resultKind ~= types.KIND.error then settled[key] = result end
 		elseif provisionalCache ~= nil and ws.unitValues == unit then
 			provisionalCache[key] = result
 		end
 	end
+	return result
+end
+
+--- The type of a function's local, read through its declaration and its writes. A chain of locals
+--- longer than the evaluator may nest is settled from its far end, so its length decides neither
+--- the answer nor the time.
+---@param ws lye.sig.Workspace
+---@param file integer
+---@param declaring integer
+---@param refIndex integer
+---@return integer
+function soft.localSummaryType(ws, file, declaring, refIndex)
+	local key = ((file * 65536) + declaring) * 65536 + refIndex
+	local depth, cuts = deep.depth, deep.cuts
+	local held = depth > 0 and deep.held[key] or nil
+	if held ~= nil then
+		nest.limited = (nest.limited or 0) + 1
+		deep.cuts = cuts + 1
+		return held
+	end
+	deep.depth = depth + 1
+	local result = localSummary(ws, file, declaring, refIndex)
+	deep.depth = depth
+	if deep.cuts == cuts then return result end
+	if depth > 0 then
+		deep.held[key] = result
+		local count = #deep.pending
+		deep.pending[count + 1], deep.pending[count + 2], deep.pending[count + 3] = file, declaring, refIndex
+		return result
+	end
+	local pending = deep.pending
+	deep.held, deep.pending = {}, {}
+	if #pending == 0 or deep.rounds >= MAX_SETTLE_ROUNDS then return result end
+	deep.rounds = deep.rounds + 1
+	for index = 1, #pending, 3 do
+		cuts = deep.cuts
+		soft.localSummaryType(ws, pending[index] --[[@as integer]], pending[index + 1] --[[@as integer]],
+			pending[index + 2] --[[@as integer]])
+		if deep.cuts ~= cuts then break end
+	end
+	deep.rounds = deep.rounds - 1
+	deep.depth = 1
+	result = localSummary(ws, file, declaring, refIndex)
+	deep.depth = 0
+	deep.held, deep.pending = {}, {}
 	return result
 end
 
@@ -2933,8 +3035,8 @@ local function computeLocal(ws, file, subKey)
 	if init and kindAt(skeleton, init, 1) == EXPR.functionLiteral then
 		-- A local bound only to one function literal has exactly one answer: that function's
 		-- signature. Reading it through the expression evaluator made the answer depend on the
-		-- evaluator's work budget and nesting, which a body check can exhaust even though the
-		-- signature itself is known.
+		-- evaluator's nesting, which a body check can exhaust even though the signature itself
+		-- is known.
 		local functionIndex = soft.functionIndexOf(ws, file, init)
 		local sameFunction = functionIndex ~= 0
 		for writeIndex = 1, writeCount do
@@ -3367,8 +3469,6 @@ local function computeReturns(ws, file, fn)
 		end
 		return 0
 	end
-	local outerWork = ws.softWork
-	if outerWork == nil then ws.softWork = 0 end
 	local values = {}
 	for position = 1, fixed do
 		values[position] = returnAt(ws, file, fn, record, position, fixed, variadic)
@@ -3403,10 +3503,6 @@ local function computeReturns(ws, file, fn)
 			end
 		end
 	end
-	if (ws.softWork or 0) > 256 then
-		for position = 1, fixed do values[position] = ws.held[ws.errorCapped] end
-	end
-	if outerWork == nil then ws.softWork = nil end
 	if entry then
 		local tailFn = 0
 		if variadic and longestTail then

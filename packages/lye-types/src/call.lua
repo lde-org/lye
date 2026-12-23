@@ -288,5 +288,6 @@ call.callSignatureOf = callSignatureOf
 Methods.callSignatureOf = callSignatureOf
 call.stripReceiver = stripReceiver
 Methods.stripReceiver = stripReceiver
+Methods.overloaded = overloaded
 
 return call

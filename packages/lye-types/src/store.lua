@@ -31,6 +31,7 @@ local kind = require("lye-types.kind")
 local layout = require("lye-types.layout")
 local names = require("lye-types.names")
 local buffer = require("string.buffer")
+local rapidhash = require("rapidhash")
 local alloc = require("lye-lexer.alloc")
 
 local TEST_SETUP = package.loaded["lye-lexer.testing.setup"] --[[@as { checkIds: boolean? }?]]
@@ -340,6 +341,8 @@ local globalCount = 0
 ---@field stringValue fun(self: lye.types.Store, text: string): integer
 ---@field stringValueOf fun(self: lye.types.Store, id: integer): string?
 ---@field stripReceiver fun(self: lye.types.Store, id: integer, owner: integer): integer
+---@field overloaded fun(self: lye.types.Store, primary: integer, overloads: integer[]): integer
+---@field unalias fun(self: lye.types.Store, id: integer, depth: integer?): integer
 ---@field structuralKey fun(self: lye.types.Store, id: integer, depth: integer?): number
 ---@field substitute fun(self: lye.types.Store, id: integer, bindings: table<string, integer>?): integer
 ---@field tableType fun(self: lye.types.Store): lye.TypeId
@@ -2270,6 +2273,16 @@ local function putText(buf, text)
 	buf:put(text)
 end
 
+-- A shape that holds one type twice spells it twice, so nesting doubles the bytes at each level.
+-- A longer spelling is held as its digest, and the key of a type stays as short as its own row.
+local CANON_INLINE = 128
+
+---@param bytes string
+---@return string
+local function canonicalDigest(bytes)
+	return "\255" .. rapidhash.hex(bytes) .. rapidhash.hex(bytes, 1)
+end
+
 ---@param st lye.types.Store
 ---@param id integer
 ---@param buf string.buffer
@@ -2354,7 +2367,10 @@ local function canonicalInto(st, id, buf, depth)
 	end
 	canonActive[id] = nil
 	local bytes = out:tostring()
-	if not hasCycle then owner.canonicalStrings[id] = bytes end
+	if not hasCycle then
+		if #bytes > CANON_INLINE then bytes = canonicalDigest(bytes) end
+		owner.canonicalStrings[id] = bytes
+	end
 	buf:put(bytes)
 	return hasCycle
 end

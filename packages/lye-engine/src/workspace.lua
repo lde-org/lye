@@ -1969,6 +1969,7 @@ end
 ---@param fn integer
 ---@return integer[]?
 ---@return boolean blocked true when a check in progress owned the answer and none was recorded yet
+---@return integer? open a bit for each parameter whose type the call learned from its arguments
 contextualParams = function(file, workspace, fn)
 	local record = file.skeleton.functions[fn]
 	if record == nil then return nil, false end
@@ -1985,7 +1986,8 @@ contextualParams = function(file, workspace, fn)
 		if list == nil then return nil, true end
 		local copy = {}
 		for index = 1, #list do copy[index] = list[index] end
-		return copy, false
+		local open = parentBody.result.openParams
+		return copy, false, open and open[fn]
 	end
 	local parentBody
 	if parentFn == 0 then
@@ -2000,7 +2002,8 @@ contextualParams = function(file, workspace, fn)
 	if list == nil then return nil, false end
 	local copy = {}
 	for index = 1, #list do copy[index] = list[index] end
-	return copy, false
+	local open = parentBody.result.openParams
+	return copy, false, open and open[fn]
 end
 
 --- The callable signature an inline function literal is checked against (a `ffi.cast` callback),
@@ -2041,7 +2044,7 @@ ensureFunction = function(file, workspace, fn)
 	if pending ~= nil then pending[fn] = nil end
 	local record = file.skeleton.functions[fn]
 	if not record then return nil end
-	local override, overrideBlocked = contextualParams(file, workspace, fn)
+	local override, overrideBlocked, openParams = contextualParams(file, workspace, fn)
 	local signatureOverride = contextualSignature(file, workspace, fn)
 	local parentPass
 	local blockedScratch
@@ -2172,7 +2175,7 @@ ensureFunction = function(file, workspace, fn)
 			ws = workspace.sig, file = file.sigFile.index, fn = fn, ir = ir,
 			store = file.store, options = workspace.checkOptions, tree = file.tree,
 			upvalueTypes = upvalueTypes, positivePaths = positivePaths, paramOverride = override,
-			signatureOverride = signatureOverride, resume = resumeRequest,
+			openParams = openParams, signatureOverride = signatureOverride, resume = resumeRequest,
 			checkpoints = true,
 		})
 	end)

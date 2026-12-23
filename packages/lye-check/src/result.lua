@@ -42,6 +42,7 @@ local diag = require("lye-check.diag")
 ---@field children lye.check.Result[]?
 ---@field blockReached ffi.array<ffi.uint8_t>? uint8 arrival of each lowered block
 ---@field overrideParams table<integer, integer[]>? contextual parameter types per inline literal function
+---@field openParams table<integer, integer>? per inline literal function, a bit for each contextual parameter whose type the call learned from its arguments
 ---@field overrideSignature table<integer, integer[]>? callable signature an inline literal is checked against
 ---@field overrideRevision integer? signature workspace revision the overrides were recorded from
 ---@field noescapeClosures table<integer, boolean>?

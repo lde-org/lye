@@ -227,6 +227,73 @@ local function exactClaim(st, held, actual, state, name)
 	return st:combine(held, actual)
 end
 
+--- Record what one occurrence of a generic name says it holds, beside what earlier ones said.
+---@param st lye.types.Store
+---@param name string
+---@param actual integer
+---@param bindings table<string, integer>
+---@param exact boolean?
+---@param state lye.types.BindState
+---@return nil
+local function claim(st, name, actual, bindings, exact, state)
+	local held = bindings[name]
+	if held == nil then
+		bindings[name] = actual
+	elseif not st:equal(held, actual) then
+		-- A pack's first claim stands: two lists of types do not merge position by
+		-- position, and the call checks every other claim against the one that stands.
+		if isPack(st, held) or isPack(st, actual) then return end
+		if exact or state.exact[name] then
+			bindings[name] = exactClaim(st, held, actual, state, name)
+		else
+			bindings[name] = st:combine(held, actual)
+		end
+	end
+	if exact then state.exact[name] = true end
+end
+
+---@type fun(st: lye.types.Store, pattern: integer, actual: integer, names: table<string, boolean>, bindings: table<string, integer>, seen: table<integer, boolean>, exact: boolean?, state: lye.types.BindState)
+local bind
+
+--- A value of `A & B` is each of its parts at once, so a pattern is met by the parts that have its
+--- shape. The first part that says what a name holds decides it: `Type<number> & Type<string>` is
+--- a `Type<number>`, which is all a `Type<T>` asks.
+---@param st lye.types.Store
+---@param pattern integer
+---@param actual integer
+---@param names table<string, boolean>
+---@param bindings table<string, integer>
+---@param exact boolean?
+---@param state lye.types.BindState
+---@return nil
+local function bindParts(st, pattern, actual, names, bindings, exact, state)
+	---@type table<string, boolean>
+	local decided = {}
+	for index = 1, vecCount(st, 1, actual) do
+		---@type table<string, integer>
+		local found = {}
+		---@type lye.types.BindState
+		local part = { exact = {}, conflict = {} }
+		bind(st, pattern, vecAt(st, 1, actual, index), names, found, {}, exact, part)
+		for name, value in pairs(found) do
+			if not decided[name] then
+				decided[name] = true
+				if part.conflict[name] then state.conflict[name] = true end
+				claim(st, name, value, bindings, part.exact[name], state)
+			end
+		end
+	end
+end
+
+---@param st lye.types.Store
+---@param id integer
+---@param names table<string, boolean>
+---@return boolean
+local function isVariable(st, id, names)
+	local typeKind = kindOf(st, id)
+	return (typeKind == KIND.extern or typeKind == KIND.generic) and names[textOf(st, id) or ""] == true
+end
+
 ---@param st lye.types.Store
 ---@param pattern integer
 ---@param actual integer
@@ -236,14 +303,27 @@ end
 ---@param exact boolean?
 ---@param state lye.types.BindState
 ---@return nil
-local function bind(st, pattern, actual, names, bindings, seen, exact, state)
+bind = function(st, pattern, actual, names, bindings, seen, exact, state)
 	if not pattern or not actual then return end
-	if kindOf(st, actual) == KIND.any then
+	-- A structure is matched against what a name stands for; a bare variable keeps the name.
+	local structure = unalias(st, actual, 0)
+	local structureKind = kindOf(st, structure)
+	if structureKind == KIND.any then
 		bindAny(st, pattern, names, bindings, {})
 		return
 	end
+	if isVariable(st, pattern, names) then
+		return claim(st, assert(textOf(st, pattern)), actual, bindings, exact, state)
+	end
 	local patternKind = kindOf(st, pattern)
+	if patternKind == KIND.intersection then
+		for index = 1, vecCount(st, 1, pattern) do
+			bind(st, vecAt(st, 1, pattern, index), actual, names, bindings, seen, exact, state)
+		end
+		return
+	end
 	if patternKind == KIND.union then
+		if structureKind == KIND.union then actual = structure end
 		local variables, concrete = {}, {}
 		for index = 1, vecCount(st, 1, pattern) do
 			local member = vecAt(st, 1, pattern, index)
@@ -266,7 +346,15 @@ local function bind(st, pattern, actual, names, bindings, seen, exact, state)
 		elseif acceptedByConcrete(st, actual, concrete, #concrete) then
 			matchedConcrete = true
 		end
-		local remainingKind = kindOf(st, remaining)
+		local shape = unalias(st, remaining, 0)
+		local remainingKind = kindOf(st, shape)
+		if remainingKind == KIND.intersection then
+			local hasBare = false
+			for index = 1, #variables do
+				if isVariable(st, variables[index], names) then hasBare = true; break end
+			end
+			if not hasBare then return bindParts(st, pattern, shape, names, bindings, exact, state) end
+		end
 		-- A member of the same shape as the argument binds it: two class patterns of the same
 		-- kind may still be different classes, so compare the written class name as well. This
 		-- is what lets `ffi.ptr<T>|ffi.array<T>|ffi.cdata*` bind T from a typed array and leave
@@ -283,14 +371,14 @@ local function bind(st, pattern, actual, names, bindings, seen, exact, state)
 						break
 					end
 					local wanted = textOf(st, member)
-					if wanted == textOf(st, remaining) then
+					if wanted == textOf(st, shape) then
 						chosen = member
 						break
 					end
 					-- An array is a pointer, and a subclass is its base: select the member whose
 					-- class names an ancestor of the argument before settling for a concrete
 					-- member such as `ffi.cdata*`.
-					local pending, depthSeen = { remaining }, 0
+					local pending, depthSeen = { shape }, 0
 					while #pending > 0 and depthSeen < 32 and chosen == nil do
 						local nextPending = {}
 						for at = 1, #pending do
@@ -331,25 +419,9 @@ local function bind(st, pattern, actual, names, bindings, seen, exact, state)
 		bind(st, (chosen or variables[1]) --[[@as integer]], remaining, names, bindings, seen, exact, state)
 		return
 	end
-	if patternKind == KIND.extern or patternKind == KIND.generic then
-		local name = textOf(st, pattern)
-		if name and names[name] then
-			local held = bindings[name]
-			if held == nil then
-				bindings[name] = actual
-			elseif not st:equal(held, actual) then
-				-- A pack's first claim stands: two lists of types do not merge position by
-				-- position, and the call checks every other claim against the one that stands.
-				if isPack(st, held) or isPack(st, actual) then return end
-				if exact or state.exact[name] then
-					bindings[name] = exactClaim(st, held, actual, state, name)
-				else
-					bindings[name] = st:combine(held, actual)
-				end
-			end
-			if exact then state.exact[name] = true end
-			return
-		end
+	actual = structure
+	if structureKind == KIND.intersection then
+		return bindParts(st, pattern, actual, names, bindings, exact, state)
 	end
 	if patternKind == KIND.array then
 		local actualKind = kindOf(st, actual)

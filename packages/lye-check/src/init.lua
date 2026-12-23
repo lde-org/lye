@@ -28,6 +28,7 @@ require("lye-lexer.jit")
 ---@field upvalueTypes integer[]? enclosing body's type per upvalue at the closure
 ---@field positivePaths table<integer, boolean>? positive-length paths inherited from the parent, keyed by path key
 ---@field paramOverride integer[]? contextual parameter types the call site handed an inline literal
+---@field openParams integer? a bit for each contextual parameter whose type the call learned from its arguments
 ---@field signatureOverride integer? callable signature an inline literal is checked against
 ---@field checkpoints boolean? allow the checker to record resumable snapshots
 ---@field resume lye.check.Resume? resume from a checkpoint when the prefix matches

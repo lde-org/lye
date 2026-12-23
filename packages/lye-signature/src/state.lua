@@ -31,6 +31,7 @@ local moduleNames = {
 	fields = "fields",
 	lint = "lint",
 	module = "module",
+	operators = "operators",
 	pattern = "pattern",
 	persist = "persist",
 	prelude = "prelude",
@@ -60,6 +61,7 @@ end
 ---@overload fun(name: "fields"): lye.sig.FieldsApi
 ---@overload fun(name: "lint"): lye.sig.LintApi
 ---@overload fun(name: "module"): lye.sig.ModuleApi
+---@overload fun(name: "operators"): lye.sig.OperatorsApi
 ---@overload fun(name: "pattern"): lye.sig.PatternApi
 ---@overload fun(name: "persist"): lye.sig.PersistApi
 ---@overload fun(name: "prelude"): lye.sig.PreludeApi

@@ -2468,7 +2468,7 @@ local function computeField(ws, file, subKey)
 				else
 					inherited = ws.store:fieldOf(parent, name) or 0
 				end
-				if inherited ~= 0 then return inherited end
+				if inherited ~= 0 then return fields.instanceField(ws, parent, inherited, ws.store) end
 			end
 		end
 		return 0
@@ -2657,6 +2657,44 @@ local function mergedField(ws, file, classIndex, name)
 	if count == 0 then return fields.learnedFieldOf(ws, file, classIndex, name) end
 	if count == 1 then return assert(synthesized[1]) end
 	return ws.store:union(synthesized, count)
+end
+
+--- A field of a class application: `Box<T>` read as `Box<2>` holds its written arguments where the
+--- declaration names its parameters, so a method's `---@return T` is the instance's argument.
+---@param ws lye.sig.Workspace
+---@param base integer the class application the field is read from
+---@param id integer the field's type as the declaration writes it
+---@param store lye.types.Store the store `base` was read through
+---@return integer
+function fields.instanceField(ws, base, id, store)
+	if id == 0 then return id end
+	local declaration = store:declOf(base)
+	local params = declaration ~= 0 and store:declParamsOf(declaration) or nil
+	if not params or #params == 0 then return id end
+	local argCount = store:vecCount(1, base)
+	local sourceFile, classIndex = fields.sourceOf(ws, base, store)
+	local record = sourceFile ~= 0 and ws.files[sourceFile] or nil
+	local classRecord = record and record.skeleton and record.skeleton.classes[classIndex] or nil
+	local genericRecords = classRecord and classRecord.generics or nil
+	local bindings
+	for index = 1, #params do
+		local argument = index <= argCount and store:vecAt(1, base, index) or 0
+		if argument == 0 and genericRecords ~= nil and genericRecords[index] ~= nil then
+			local generic = genericRecords[index]
+			local text = generic.defaultText or generic.constraintText
+			if text ~= nil and text ~= "" then
+				argument = signatureState.get("init").parseTypeTextQuiet(ws, sourceFile, text, 0) or 0
+			end
+		end
+		-- An unconstrained parameter with no default stays the written generic: substituting
+		-- `unknown` for it made a bare `Registration` reject a concrete Service value.
+		if argument ~= 0 then
+			bindings = bindings or {}
+			bindings[store:nameText(params[index])] = argument
+		end
+	end
+	if not bindings then return id end
+	return store:substitute(id, bindings)
 end
 
 --- A class member read through a declaration index. `file` and `classIndex` name a class in a

@@ -265,7 +265,11 @@ local function indexedAccess(st, object, key)
 	end
 	-- `any` is compatible with every value, so a read through it is any, not the poison
 	-- `unknown` a strictly unknown operand gives.
-	if objectKind == KIND.any or keyKind == KIND.any then return st:anyType() end
+	if objectKind == KIND.any then
+		-- A type that names no metatable does not say there is none.
+		return stringValueOf(st, key) == "__metatable" and st:mutableUnknown() or object
+	end
+	if keyKind == KIND.any then return st:anyType() end
 	if objectKind == KIND.unknown or keyKind == KIND.unknown then
 		return st:mutableUnknown()
 	end
@@ -301,14 +305,16 @@ local function indexedAccess(st, object, key)
 	end
 	local name = stringValueOf(st, key)
 	if name then
-		if objectKind == KIND.indexed or objectKind == KIND.extern or objectKind == KIND.keyof
-			or objectKind == KIND.mapped or objectKind == KIND.conditional then
+		-- A type variable has no fields to read yet; substitution answers `T["value"]`.
+		if objectKind == KIND.indexed or objectKind == KIND.extern or objectKind == KIND.generic
+			or objectKind == KIND.keyof or objectKind == KIND.mapped or objectKind == KIND.conditional then
 			return internIndexed(st, object, key)
 		end
 		local missingTotal = totalOpaqueRead(st, objectKind, object, key)
 		if missingTotal ~= 0 and not (objectKind == KIND.object and fieldFind(st, object, name)) then
 			return missingTotal
 		end
+		if name == "__metatable" and st:fieldOf(object, name) == nil then return st:mutableUnknown() end
 		return st:indexResult(object, name)
 	end
 	local missingTotal = totalOpaqueRead(st, objectKind, object, key)
@@ -475,6 +481,7 @@ end
 access.unalias = unalias
 
 Methods.containsNil = containsNil
+Methods.unalias = unalias
 Methods.length = length
 Methods.keyof = keyof
 Methods.indexedAccess = indexedAccess

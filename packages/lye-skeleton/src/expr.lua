@@ -8,8 +8,8 @@
 
 	Encoding is iterative. A work stack assigns local ids in pre-order and a fill pass reads the
 	tree's raw columns back, so an edit never recurses over an AST and never calls a node
-	accessor. Every kind is evaluable without the source, and the budget turns anything past
-	`MAX_NODES` into `other`.
+	accessor. Every kind is evaluable without the source. A root holds every node of its
+	expression, whatever its size, so a long table literal is summarized like a short one.
 
 	Name nodes carry the binding kind and index that the caller's binder resolved; a function
 	local's summary index is assigned lazily by the encoding context, so only locals that a
@@ -38,8 +38,6 @@ local EXPR = {
 	cast = 19,
 }
 local REF = { param = 1, moduleLocal = 2, functionLocal = 3, global = 4, self = 5 }
-local MAX_NODES = 32
-local LIMIT = MAX_NODES - 1
 -- Marks the stack entry that encodes the expression a cast wrapper wraps; tree node ids stay
 -- far below it, so one positive integer carries both.
 local CAST_INNER = 0x40000000
@@ -49,21 +47,21 @@ local INITIAL_CAPACITY = 256
 local SHRINK_MIN = 16
 
 -- Slot columns whose encoded range fits a byte are stored as one, so a slot pays 4 bytes only
--- for the absolute operand/string/list indices. The serialized form already packs kind and ref
--- into one byte, and list lengths are node counts bounded by MAX_NODES.
+-- for the absolute operand/string/list indices and the lengths. The serialized form already
+-- packs kind and ref into one byte.
 local SLOT_COLUMNS = { "kind", "a", "b", "c", "text", "ref", "refIndex", "refFunc", "listStart",
 	"listLen", "namesStart", "namesLen", "rootCount", "safe" }
 ---@type table<string, string>
 local SLOT_TYPE = {
 	kind = "uint8_t[?]", a = "int32_t[?]", b = "int32_t[?]", c = "int32_t[?]",
 	text = "int32_t[?]", ref = "uint8_t[?]", refIndex = "int32_t[?]", refFunc = "int32_t[?]",
-	listStart = "int32_t[?]", listLen = "uint8_t[?]", namesStart = "int32_t[?]",
-	namesLen = "uint8_t[?]", rootCount = "uint8_t[?]", safe = "uint8_t[?]",
+	listStart = "int32_t[?]", listLen = "int32_t[?]", namesStart = "int32_t[?]",
+	namesLen = "int32_t[?]", rootCount = "int32_t[?]", safe = "uint8_t[?]",
 }
 ---@type table<string, integer>
 local SLOT_SIZE = {
 	kind = 1, a = 4, b = 4, c = 4, text = 4, ref = 1, refIndex = 4, refFunc = 4,
-	listStart = 4, listLen = 1, namesStart = 4, namesLen = 1, rootCount = 1, safe = 1,
+	listStart = 4, listLen = 4, namesStart = 4, namesLen = 4, rootCount = 4, safe = 1,
 }
 
 ---@class lye.skeleton.ExprPool
@@ -76,10 +74,10 @@ local SLOT_SIZE = {
 ---@field refIndex ffi.array<ffi.int32_t>
 ---@field refFunc ffi.array<ffi.int32_t> declaring function index for a `REF.param` or `REF.functionLocal`, 0 otherwise; an index into this skeleton's `functions` and invalid across skeletons
 ---@field listStart ffi.array<ffi.int32_t>
----@field listLen ffi.array<ffi.uint8_t>
+---@field listLen ffi.array<ffi.int32_t>
 ---@field namesStart ffi.array<ffi.int32_t>
----@field namesLen ffi.array<ffi.uint8_t>
----@field rootCount ffi.array<ffi.uint8_t>
+---@field namesLen ffi.array<ffi.int32_t>
+---@field rootCount ffi.array<ffi.int32_t>
 ---@field safe ffi.array<ffi.uint8_t> 1 when the node is part of a safe-navigation chain (`?.`)
 ---@field count integer slots in use
 ---@field capacity integer
@@ -110,7 +108,6 @@ local SLOT_SIZE = {
 local expr = {}
 expr.EXPR = EXPR
 expr.REF = REF
-expr.MAX_NODES = MAX_NODES
 
 ---@return lye.skeleton.ExprPool
 function expr.newPool()
@@ -321,7 +318,7 @@ end
 
 ---@param needed integer
 local function reserveStack(needed)
-	if needed <= stackCapacity then return end
+	if needed < stackCapacity then return end
 	local capacity = stackCapacity
 	while capacity <= needed do capacity = capacity + math.floor(capacity / 2) + 1 end
 	local grown = ffi.new("int32_t[?]", capacity + 64)
@@ -606,13 +603,52 @@ local function childSlot(state, base, node)
 	return base + localId
 end
 
+--- The integer a constructor entry's key is written as (`[0] = v`), as a shape's field name, or
+--- nil for another entry.
+---@param state lye.skeleton.State
+---@param entry integer a record of the table's own entry list
+---@return string?
+local function integerKey(state, entry)
+	local columns = state.columns
+	local key, sign = state.fields[entry].key, 1
+	if key ~= 0 and columns[key * STRIDE + C_KIND] == KIND.unary
+		and state.treeStrings[columns[key * STRIDE + C_A]] == "-" then
+		key, sign = columns[key * STRIDE + C_B], -1
+	end
+	if key == 0 or columns[key * STRIDE + C_KIND] ~= KIND.number then return nil end
+	local value = tonumber(state.treeStrings[columns[key * STRIDE + C_A]])
+	if value == nil or value % 1 ~= 0 then return nil end
+	return tostring(sign * value)
+end
+
+--- How many entries of a constructor are written with an integer key. One with a computed key
+--- answers 0: what such a table holds under a number is not all in the literal.
+---@param state lye.skeleton.State
+---@param node integer
+---@return integer
+local function integerKeyCount(state, node)
+	local columns = state.columns
+	local entrySlice = columns[node * STRIDE + C_A]
+	local entryCount = entrySlice == 0 and 0 or state.sliceLengths[entrySlice]
+	local named = columns[node * STRIDE + C_B]
+	local positions = columns[node * STRIDE + C_C]
+	-- Every entry is a name, a position or a bracketed key; most literals have none of the last.
+	local bracketed = entryCount - (named == 0 and 0 or state.sliceLengths[named])
+		- (positions == 0 and 0 or state.sliceLengths[positions])
+	if bracketed <= 0 then return 0 end
+	local count = 0
+	for at = 1, entryCount do
+		if integerKey(state, state.ids[state.sliceHeads[entrySlice] + at - 1]) then count = count + 1 end
+	end
+	return count == bracketed and count or 0
+end
+
 ---@param state lye.skeleton.State
 ---@param top integer
 ---@param node integer
----@param count integer
 ---@return integer
-local function pushNode(state, top, node, count)
-	if node ~= 0 and count < LIMIT then
+local function pushNode(state, top, node)
+	if node ~= 0 then
 		reserveStack(top + 1)
 		top = top + 1
 		stack[top] = node
@@ -640,79 +676,85 @@ end
 ---@param top integer
 ---@param node integer
 ---@param kind integer
----@param count integer
 ---@return integer
-local function pushChildren(state, top, node, kind, count)
+local function pushChildren(state, top, node, kind)
 	local columns = state.columns
 	if kind == EXPR.table then
 		local mapSlice = columns[node * STRIDE + C_B]
 		local mapCount = sliceLength(state, mapSlice)
 		if mapCount > 4 then
 			for at = mapCount, 5, -1 do
-				top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, at)].value, count)
+				top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, at)].value)
 			end
 		end
 		if mapCount >= 4 then
-			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 4)].value, count)
+			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 4)].value)
 		end
 		if mapCount >= 3 then
-			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 3)].value, count)
+			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 3)].value)
 		end
 		if mapCount >= 2 then
-			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 2)].value, count)
+			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 2)].value)
 		end
 		if mapCount >= 1 then
-			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 1)].value, count)
+			top = pushNode(state, top, state.mapEntries[sliceValue(state, mapSlice, 1)].value)
 		end
 		local elementSlice = columns[node * STRIDE + C_C]
 		local elementCount = sliceLength(state, elementSlice)
 		if elementCount > 4 then
 			for at = elementCount, 5, -1 do
-				top = pushNode(state, top, sliceValue(state, elementSlice, at), count)
+				top = pushNode(state, top, sliceValue(state, elementSlice, at))
 			end
 		end
-		if elementCount >= 4 then top = pushNode(state, top, sliceValue(state, elementSlice, 4), count) end
-		if elementCount >= 3 then top = pushNode(state, top, sliceValue(state, elementSlice, 3), count) end
-		if elementCount >= 2 then top = pushNode(state, top, sliceValue(state, elementSlice, 2), count) end
-		if elementCount >= 1 then top = pushNode(state, top, sliceValue(state, elementSlice, 1), count) end
+		if elementCount >= 4 then top = pushNode(state, top, sliceValue(state, elementSlice, 4)) end
+		if elementCount >= 3 then top = pushNode(state, top, sliceValue(state, elementSlice, 3)) end
+		if elementCount >= 2 then top = pushNode(state, top, sliceValue(state, elementSlice, 2)) end
+		if elementCount >= 1 then top = pushNode(state, top, sliceValue(state, elementSlice, 1)) end
+		if integerKeyCount(state, node) > 0 then
+			local entrySlice = columns[node * STRIDE + C_A]
+			for at = sliceLength(state, entrySlice), 1, -1 do
+				local entry = sliceValue(state, entrySlice, at)
+				if integerKey(state, entry) then top = pushNode(state, top, state.fields[entry].value) end
+			end
+		end
 	elseif kind == EXPR.field then
-		top = pushNode(state, top, columns[node * STRIDE + C_A], count)
+		top = pushNode(state, top, columns[node * STRIDE + C_A])
 	elseif kind == EXPR.index then
-		top = pushNode(state, top, columns[node * STRIDE + C_A], count)
-		top = pushNode(state, top, columns[node * STRIDE + C_C], count)
+		top = pushNode(state, top, columns[node * STRIDE + C_A])
+		top = pushNode(state, top, columns[node * STRIDE + C_C])
 	elseif kind == EXPR.call or kind == EXPR.methodCall then
 		local argSlice = columns[node * STRIDE + C_D]
 		local argCount = sliceLength(state, argSlice)
 		if argCount > 4 then
 			for at = argCount, 5, -1 do
-				top = pushNode(state, top, sliceValue(state, argSlice, at), count)
+				top = pushNode(state, top, sliceValue(state, argSlice, at))
 			end
 		end
-		if argCount >= 4 then top = pushNode(state, top, sliceValue(state, argSlice, 4), count) end
-		if argCount >= 3 then top = pushNode(state, top, sliceValue(state, argSlice, 3), count) end
-		if argCount >= 2 then top = pushNode(state, top, sliceValue(state, argSlice, 2), count) end
-		if argCount >= 1 then top = pushNode(state, top, sliceValue(state, argSlice, 1), count) end
+		if argCount >= 4 then top = pushNode(state, top, sliceValue(state, argSlice, 4)) end
+		if argCount >= 3 then top = pushNode(state, top, sliceValue(state, argSlice, 3)) end
+		if argCount >= 2 then top = pushNode(state, top, sliceValue(state, argSlice, 2)) end
+		if argCount >= 1 then top = pushNode(state, top, sliceValue(state, argSlice, 1)) end
 		if kind == EXPR.methodCall then
-			top = pushNode(state, top, columns[node * STRIDE + C_A], count)
+			top = pushNode(state, top, columns[node * STRIDE + C_A])
 		elseif columns[node * STRIDE + C_B] == 0 then
-			top = pushNode(state, top, columns[node * STRIDE + C_A], count)
+			top = pushNode(state, top, columns[node * STRIDE + C_A])
 		else
-			top = pushNode(state, top, -node, count)
+			top = pushNode(state, top, -node)
 		end
 	elseif kind == EXPR.setmetatable then
 		local argSlice = columns[node * STRIDE + C_D]
 		local argCount = sliceLength(state, argSlice)
-		if argCount >= 2 then top = pushNode(state, top, sliceValue(state, argSlice, 2), count) end
-		if argCount >= 1 then top = pushNode(state, top, sliceValue(state, argSlice, 1), count) end
+		if argCount >= 2 then top = pushNode(state, top, sliceValue(state, argSlice, 2)) end
+		if argCount >= 1 then top = pushNode(state, top, sliceValue(state, argSlice, 1)) end
 	elseif kind == EXPR.binary then
-		top = pushNode(state, top, columns[node * STRIDE + C_C], count)
-		top = pushNode(state, top, columns[node * STRIDE + C_B], count)
+		top = pushNode(state, top, columns[node * STRIDE + C_C])
+		top = pushNode(state, top, columns[node * STRIDE + C_B])
 	elseif kind == EXPR.unary then
-		top = pushNode(state, top, columns[node * STRIDE + C_B], count)
+		top = pushNode(state, top, columns[node * STRIDE + C_B])
 	elseif kind == EXPR.conditional then
-		top = pushNode(state, top, columns[node * STRIDE + C_C], count)
-		top = pushNode(state, top, columns[node * STRIDE + C_B], count)
-		top = pushNode(state, top, columns[node * STRIDE + C_A], count)
+		top = pushNode(state, top, columns[node * STRIDE + C_C])
+		top = pushNode(state, top, columns[node * STRIDE + C_B])
+		top = pushNode(state, top, columns[node * STRIDE + C_A])
 	end
 	return top
 end
@@ -801,31 +843,42 @@ local function fill(state, pool, slot, base, node, kind)
 		local mapCount = sliceLength(state, mapSlice)
 		local elementSlice = columns[node * STRIDE + C_C]
 		local elementCount = sliceLength(state, elementSlice)
-		local total = mapCount + elementCount
-		if total > MAX_NODES then total = MAX_NODES end
+		local keyedCount = integerKeyCount(state, node)
+		local total = keyedCount + mapCount + elementCount
 		reserveListValues(pool, valueStart + total - 1)
 		reserveListNames(pool, nameStart + total - 1)
-		for at = 1, mapCount do
-			if at > MAX_NODES then break end
-			local record = state.mapEntries[sliceValue(state, mapSlice, at)]
-			pool.listValues[valueStart + at - 1] = childSlot(state, base, record.value)
-			pool.listNames[nameStart + at - 1] = internTreeText(state, record.name)
-
+		-- Integer keys come first and `refIndex` counts them: their names are digits, which a
+		-- string key can spell too.
+		if keyedCount > 0 then
+			local entrySlice = columns[node * STRIDE + C_A]
+			local written = 0
+			for at = 1, sliceLength(state, entrySlice) do
+				local entry = sliceValue(state, entrySlice, at)
+				local name = integerKey(state, entry)
+				if name then
+					pool.listValues[valueStart + written] = childSlot(state, base, state.fields[entry].value)
+					pool.listNames[nameStart + written] = internText(state, name)
+					written = written + 1
+				end
+			end
+			pool.refIndex[slot] = keyedCount
 		end
-		local written = mapCount
-		if written > MAX_NODES then written = MAX_NODES end
+		for at = 1, mapCount do
+			local record = state.mapEntries[sliceValue(state, mapSlice, at)]
+			pool.listValues[valueStart + keyedCount + at - 1] = childSlot(state, base, record.value)
+			pool.listNames[nameStart + keyedCount + at - 1] = internTreeText(state, record.name)
+		end
 		for at = 1, elementCount do
-			if written >= MAX_NODES then break end
-			pool.listValues[valueStart + written] = childSlot(state, base, sliceValue(state, elementSlice, at))
-			pool.listNames[nameStart + written] = 0
-			written = written + 1
+			local position = keyedCount + mapCount + at - 1
+			pool.listValues[valueStart + position] = childSlot(state, base, sliceValue(state, elementSlice, at))
+			pool.listNames[nameStart + position] = 0
 		end
 		pool.listStart[slot] = valueStart
-		pool.listLen[slot] = written
+		pool.listLen[slot] = total
 		pool.namesStart[slot] = nameStart
-		pool.namesLen[slot] = written
-		pool.listCount = valueStart + written - 1
-		pool.listNameCount = nameStart + written - 1
+		pool.namesLen[slot] = total
+		pool.listCount = valueStart + total - 1
+		pool.listNameCount = nameStart + total - 1
 	elseif kind == EXPR.name then
 		pool.text[slot] = internTreeText(state, columns[node * STRIDE + C_A])
 		local ref, refIndex, refFunc = refOf(state, node, columns[node * STRIDE + C_A])
@@ -853,7 +906,6 @@ local function fill(state, pool, slot, base, node, kind)
 	elseif kind == EXPR.call or kind == EXPR.methodCall then
 		local argSlice = columns[node * STRIDE + C_D]
 		local argCount = sliceLength(state, argSlice)
-		if argCount > MAX_NODES then argCount = MAX_NODES end
 		local start = pool.listCount + 1
 		reserveListValues(pool, start + argCount - 1)
 		if argCount > 0 then
@@ -913,7 +965,6 @@ end
 function expr.encode(state, node, context)
 	local pool = state.pool
 	reserveMaps(state.tree.count)
-	reserveWork(MAX_NODES)
 	state.context = context
 	touchedCount, calleeTouchedCount = 0, 0
 	local castMap = state.inlineCastByNode
@@ -921,7 +972,7 @@ function expr.encode(state, node, context)
 	local calleeMap = calleeLocal
 	local touchedList = touched
 	local calleeTouchedList = calleeTouched
-	local top, count, overflow = 1, 0, 0
+	local top, count = 1, 0
 	stack[1] = node
 	while top > 0 do
 		local astNode = stack[top]
@@ -930,75 +981,51 @@ function expr.encode(state, node, context)
 		-- emitted in the wrapper's place: the wrapper is the value every parent refers to.
 		local fromCast = astNode > CAST_INNER
 		if fromCast then astNode = astNode - CAST_INNER end
-		if count >= LIMIT then
-			if overflow == 0 then overflow = MAX_NODES end
+		local castType = not fromCast and astNode > 0 and castMap ~= nil and castMap[astNode] or nil
+		count = count + 1
+		reserveWork(count)
+		if castType ~= nil and castType ~= "" and nodeMap[astNode] == 0 then
+			-- `expr --[[@as T]]`: the wrapper is encoded where the expression stands, and
+			-- the expression itself follows it so pre-order keeps children below parents.
+			nodeOf[count] = 0
+			kindOf[count] = EXPR.cast
+			castInner[count] = 0
+			castText[count] = internText(state, castType)
+			nodeMap[astNode] = count
+			touchedCount = touchedCount + 1
+			touchedList[touchedCount] = astNode
+			reserveStack(top + 1)
+			top = top + 1
+			stack[top] = CAST_INNER + astNode
+		else
+			nodeOf[count] = astNode
 			if fromCast then
-				-- The wrapper keeps child 0: the budget dropped the expression it wraps.
+				castInner[nodeMap[astNode]] = count
+				kindOf[count] = kindOfNode(state, astNode)
+				top = pushChildren(state, top, astNode, kindOf[count])
 			elseif astNode > 0 then
-				if nodeMap[astNode] == 0 and nodeMap[astNode] ~= overflow then
-					nodeMap[astNode] = overflow
+				if nodeMap[astNode] == 0 then
 					touchedCount = touchedCount + 1
 					touchedList[touchedCount] = astNode
 				end
-			elseif calleeMap[-astNode] == 0 then
-				calleeMap[-astNode] = overflow
-				calleeTouchedCount = calleeTouchedCount + 1
-				calleeTouchedList[calleeTouchedCount] = -astNode
-			end
-		else
-			local castType = not fromCast and astNode > 0 and castMap ~= nil and castMap[astNode] or nil
-			if castType ~= nil and castType ~= "" and nodeMap[astNode] == 0 then
-				-- `expr --[[@as T]]`: the wrapper is encoded where the expression stands, and
-				-- the expression itself follows it so pre-order keeps children below parents.
-				count = count + 1
-				reserveWork(count)
-				nodeOf[count] = 0
-				kindOf[count] = EXPR.cast
-				castInner[count] = 0
-				castText[count] = internText(state, castType)
 				nodeMap[astNode] = count
-				touchedCount = touchedCount + 1
-				touchedList[touchedCount] = astNode
-				reserveStack(top + 1)
-				top = top + 1
-				stack[top] = CAST_INNER + astNode
+				kindOf[count] = kindOfNode(state, astNode)
+				top = pushChildren(state, top, astNode, kindOf[count])
 			else
-				count = count + 1
-				reserveWork(count)
-				nodeOf[count] = astNode
-				if fromCast then
-					castInner[nodeMap[astNode]] = count
-					kindOf[count] = kindOfNode(state, astNode)
-					top = pushChildren(state, top, astNode, kindOf[count], count)
-				elseif astNode > 0 then
-					if nodeMap[astNode] == 0 then
-						touchedCount = touchedCount + 1
-						touchedList[touchedCount] = astNode
-					end
-					nodeMap[astNode] = count
-					kindOf[count] = kindOfNode(state, astNode)
-					top = pushChildren(state, top, astNode, kindOf[count], count)
-				else
-					if calleeMap[-astNode] == 0 then
-						calleeTouchedCount = calleeTouchedCount + 1
-						calleeTouchedList[calleeTouchedCount] = -astNode
-					end
-					calleeMap[-astNode] = count
-					kindOf[count] = EXPR.name
+				if calleeMap[-astNode] == 0 then
+					calleeTouchedCount = calleeTouchedCount + 1
+					calleeTouchedList[calleeTouchedCount] = -astNode
 				end
+				calleeMap[-astNode] = count
+				kindOf[count] = EXPR.name
 			end
 		end
 	end
-	if overflow == 0 and count == 0 then
+	if count == 0 then
 		-- an empty root still needs one node so its slot range is non-empty
 		count = 1
 		kindOf[1] = EXPR.other
 		nodeOf[1] = 0
-	end
-	if overflow ~= 0 then
-		count = MAX_NODES
-		kindOf[MAX_NODES] = EXPR.other
-		nodeOf[MAX_NODES] = 0
 	end
 	local base = pool.count
 	reserveSlots(pool, base + count)

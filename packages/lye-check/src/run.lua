@@ -20,6 +20,7 @@ local compareTypes = require("lye-types.compare")
 local sig = require("lye-signature")
 local sigFfi = require("lye-signature.ffi")
 local sigFields = require("lye-signature.fields")
+local operators = require("lye-signature.operators")
 local columns = require("lye-skeleton.columns")
 local sigQuery = require("lye-signature.query")
 local env = require("lye-check.env")
@@ -99,11 +100,6 @@ local TYPE_NAMES = {
 local ARITH_META = {
 	["+"] = "__add", ["-"] = "__sub", ["*"] = "__mul", ["/"] = "__div", ["%"] = "__mod",
 	["^"] = "__pow", ["//"] = "__idiv",
-}
-local OPERATOR_NAMES = {
-	["+"] = "add", ["-"] = "sub", ["*"] = "mul", ["/"] = "div", ["%"] = "mod",
-	["^"] = "pow", ["//"] = "idiv", [".."] = "concat", ["<"] = "lt", ["<="] = "le",
-	[">"] = "lt", [">="] = "le", ["unm"] = "unm", ["len"] = "len", ["bnot"] = "bnot",
 }
 
 ---@class lye.check.ReturnGroup
@@ -337,7 +333,7 @@ local OPERATOR_NAMES = {
 ---@field saveIter ffi.array<ffi.uint8_t>
 ---@field fieldWriteValueCap integer?
 ---@field tuplePosPoolCap integer?
----@field signatureFromCast integer?
+---@field signatureGiven integer?
 ---@field selfDeclStart integer?
 ---@field functionRevision number?
 ---@field currentBlock integer?
@@ -353,6 +349,7 @@ local OPERATOR_NAMES = {
 ---@field bindPools table<integer, { result: table<string, integer>, names: table<string, boolean>, preferred: table<string, boolean>, conflicts: table<integer, boolean>, exact: table<string, boolean>, omitted: table<string, boolean>, members: integer[] }>?
 ---@field inCallArg boolean?
 ---@field paramOverrideCount integer?
+---@field openParams integer? a bit for each contextual parameter whose type the call learned from its arguments
 ---@field stopInstr integer
 ---@field tuplePosUsed integer
 ---@field implicitReturn boolean
@@ -779,46 +776,6 @@ local function annotationType(ctx, text, fn, start, stop)
 	return sig.typeOfText(ctx.ws, ctx.file, text, fn, start, stop)
 end
 
---- A class written with generic arguments (`Box<T>` read as `Box<2>`) substitutes them into the
---- field a class declaration answers, so a method's `---@return T` is the instance's argument.
----@param ctx lye.check.Context
----@param base integer
----@param id integer
----@return integer
-local function classFieldType(ctx, base, id)
-	local store = ctx.store
-	if id == 0 then return id end
-	local declaration = store:declOf(base)
-	local params = declaration ~= 0 and store:declParamsOf(declaration) or nil
-	if not params or #params == 0 then return id end
-	local argCount = store:vecCount(1, base)
-	local sourceFile, classIndex = sigFields.sourceOf(ctx.ws, base, store)
-	local record = sourceFile ~= 0 and ctx.ws.files[sourceFile] ~= nil
-		and ctx.ws.files[sourceFile].skeleton or nil
-	local classRecord = record and record.classes[classIndex] or nil
-	local genericRecords = classRecord and classRecord.generics or nil
-	local bindings = {}
-	local substituted = false
-	for index = 1, #params do
-		local argument = index <= argCount and store:vecAt(1, base, index) or 0
-		if argument == 0 and genericRecords ~= nil and genericRecords[index] ~= nil then
-			local generic = genericRecords[index]
-			local text = generic.defaultText or generic.constraintText
-			if text ~= nil and text ~= "" and sourceFile ~= 0 then
-				argument = sig.parseTypeTextQuiet(ctx.ws, sourceFile, text, 0) or 0
-			end
-		end
-		-- An unconstrained parameter with no default stays the written generic: substituting
-		-- `unknown` for it made a bare `Registration` reject a concrete Service value.
-		if argument ~= 0 then
-			bindings[store:nameText(params[index])] = argument
-			substituted = true
-		end
-	end
-	if not substituted then return id end
-	return store:substitute(id, bindings)
-end
-
 ---@param ctx lye.check.Context
 ---@param base integer
 ---@param name string
@@ -830,7 +787,7 @@ local function fieldOfType(ctx, base, name)
 		if sourceFile ~= 0 then
 			local found = sigFields.fieldOf(ctx.ws, sourceFile, classIndex, name)
 			if found and found ~= 0 then
-				return classFieldType(ctx, base, found)
+				return sigFields.instanceField(ctx.ws, base, found, ctx.store)
 			end
 		end
 	end
@@ -1275,6 +1232,62 @@ local function stringKeyOnNumericIndex(ctx, base, key, node)
 	return stringFieldOnNumericIndex(ctx, base, text or "", node)
 end
 
+---@type fun(ctx: lye.check.Context, base: integer, nameId: integer, node: integer, allowOpen: boolean, knownName: string?, silent: boolean?, isWritten: boolean?): integer
+local writableField
+---@type fun(ctx: lye.check.Context, declaration: integer): integer
+local parameterDeclType
+
+--- Whether a declared shape is all a value of it holds: written fields and no index signature. A
+--- shape the solver read from a constructor grows with its writes.
+---@param store lye.types.Store
+---@param id integer
+---@return boolean
+local function closedShape(store, id)
+	return store:kindOf(id) == KIND.object and store:fieldCount(id) > 0
+		and not store:hasFlag(id, FLAG.INFERRED) and store:indexOf(id) == nil
+end
+
+--- Whether a value's type is one the program wrote: an annotated local, parameter or capture, or a
+--- declared field of one. A type read from the value itself (a returned table, a list's element)
+--- describes what the program has put in it so far, and a table may be given more.
+---@param ctx lye.check.Context
+---@param slot integer
+---@param depth integer?
+---@return boolean
+local function hasWrittenType(ctx, slot, depth)
+	local level = depth or 0
+	if slot == 0 or level > 16 then return false end
+	local owner, field = ctx.nameOwner[slot], ctx.nameField[slot]
+	if owner ~= 0 and field ~= 0 then
+		local held = ctx.cur[owner]
+		if held ~= 0 then held = ctx.store:unalias(ctx.store:nonNil(held) or held) end
+		if held ~= 0 and ctx.store:kindOf(held) == KIND.class then
+			-- The class of a module's own table takes its fields from the values written to it.
+			local sourceFile, classIndex = sigFields.sourceOf(ctx.ws, held, ctx.store)
+			local source = sourceFile ~= 0 and ctx.ws.files[sourceFile] or nil
+			local class = source and source.skeleton.classes[classIndex]
+			if class and class.declaredBy ~= "annotation" then return false end
+			return indexOps.declaresField(ctx, held, nameOf(ctx, field))
+		end
+		return hasWrittenType(ctx, owner, level + 1)
+	end
+	local up = ctx.localUp[slot]
+	if up ~= 0 then
+		if ctx.upAnnot[up] ~= 0 then return true end
+		local id = parameterDeclType(ctx, ctx.ir.upvalues[up].decl)
+		return id ~= 0 and not calls.isImplicitAny(ctx, id)
+	end
+	local root = ctx.localOrigin[slot]
+	if root == 0 then root = slot end
+	if ctx.declared[root] ~= 0 then return true end
+	if ctx.fn == 0 or ctx.ir.slots[root].flags & ops.SLOT_PARAM == 0 then return false end
+	local signature = sig.signatureOf(ctx.ws, ctx.file, ctx.fn)
+	if signature ~= 0 and root <= ctx.store:vecCount(1, signature)
+		and not calls.isImplicitAny(ctx, ctx.store:vecAt(1, signature, root)) then return true end
+	return root <= (ctx.paramOverrideCount or 0) and root <= 31
+		and (ctx.openParams or 0) & bit.lshift(1, root - 1) == 0
+end
+
 ---@param ctx lye.check.Context
 ---@param base integer
 ---@param nameId integer
@@ -1282,8 +1295,9 @@ end
 ---@param allowOpen boolean
 ---@param knownName string?
 ---@param silent boolean? probe a union member without emitting its missing-field finding
+---@param isWritten boolean? the program wrote the value's type, so a plain shape is closed
 ---@return integer type 0 means open
-local function writableField(ctx, base, nameId, node, allowOpen, knownName, silent)
+writableField = function(ctx, base, nameId, node, allowOpen, knownName, silent, isWritten)
 	local store = ctx.store
 	base = constraintBase(store, base)
 	local typeKind = store:kindOf(base)
@@ -1298,19 +1312,43 @@ local function writableField(ctx, base, nameId, node, allowOpen, knownName, sile
 		local found = 0
 		for index = 1, count do
 			local member = store:vecAt(1, base, index)
-			local one = writableField(ctx, member, nameId, node, allowOpen, knownName, true)
+			local one = writableField(ctx, member, nameId, node, allowOpen, knownName, true, isWritten)
 			if one == 0 then return 0 end
-			found = found == 0 and one or store:combine(found, one)
+			-- A member that lacks the field is given it; only a name no member has is missing.
+			if found == 0 or store:kindOf(found) == KIND.error then
+				found = one
+			elseif store:kindOf(one) ~= KIND.error then
+				found = store:combine(found, one)
+			end
 		end
-		if silent then return found ~= 0 and found or store:errorType() end
-		found = 0
-		for index = 1, count do
-			local member = store:vecAt(1, base, index)
-			local one = writableField(ctx, member, nameId, node, allowOpen, knownName, false)
-			if one == 0 then return 0 end
-			found = found == 0 and one or store:combine(found, one)
+		if not silent and store:kindOf(found) == KIND.error then
+			diag.emit(ctx, CODE["missing-field"], node, 0, nameId, base)
 		end
 		return found
+	end
+	if typeKind == KIND.alias then
+		local body = store:unalias(base)
+		if body == base then return 0 end
+		return writableField(ctx, body, nameId, node, allowOpen, knownName, silent, isWritten)
+	end
+	if typeKind == KIND.intersection then
+		-- A value of `A & B` is both at once, so what is written has to fit every part that names
+		-- the field. A part that is open takes a name none of them declares.
+		local found, count, isOpen = {}, 0, false
+		for index = 1, store:memberCount(base) do
+			local one = writableField(ctx, store:memberAt(base, index), nameId, node, allowOpen, knownName, true,
+				isWritten)
+			if one == 0 then
+				isOpen = true
+			elseif store:kindOf(one) ~= KIND.error then
+				count = count + 1
+				found[count] = one
+			end
+		end
+		if count > 0 then return count == 1 and found[1] or store:intersection(found, count) end
+		if isOpen then return 0 end
+		if not silent then diag.emit(ctx, CODE["missing-field"], node, 0, nameId, base) end
+		return store:errorType()
 	end
 	if typeKind == KIND.class and store:textOf(base) == "ffi.dynamic*" then
 		-- A dynamic cdata's concrete C layout was only named at run time; its fields accept
@@ -1358,7 +1396,7 @@ local function writableField(ctx, base, nameId, node, allowOpen, knownName, sile
 				-- given. The write is kept in this body's flow, never in the signature.
 				if not classRecord or #classRecord.fields == 0 then return 0 end
 			end
-		elseif allowOpen and typeKind == KIND.object then
+		elseif (allowOpen and not isWritten) or not closedShape(store, base) then
 			return 0
 		end
 		if silent then return store:errorType() end
@@ -1438,28 +1476,10 @@ local function withIndex(ctx, base, keyType, value)
 	if index and keyType ~= 0 and keyId ~= 0 and not store:equal(keyType, keyId) then
 		keyId = store:combine(keyId, keyType)
 	end
+	-- So is its value: `{ [0] = 1, [1] = "b" }` holds both, not the last one written.
+	if index then value = store:combine(index.type, value) end
 	return store:object(fields, { key = keyName, keyType = keyId, type = value },
 		FLAG.INFERRED)
-end
-
----@param ctx lye.check.Context
----@param owner integer
----@param name string
----@return integer
-local function operatorType(ctx, owner, name)
-	if owner == 0 then return 0 end
-	local kind = ctx.store:kindOf(owner)
-	if kind ~= KIND.class and kind ~= KIND.alias then return 0 end
-	local declared = sig.classOperatorOf(ctx.ws, ctx.file, owner, name) or 0
-	if declared == 0 then
-		-- A class may spell its metamethod as a method field instead of `---@operator`; the
-		-- operator's value is that method's result.
-		local method = fieldOfType(ctx, owner, name)
-		if method ~= 0 and ctx.store:kindOf(method) == KIND.fn then
-			return ctx.store:returnsOf(method) or 0
-		end
-	end
-	return declared
 end
 
 --- The metamethod a value's metatable carries. Only a shape, class, table or a union can have
@@ -1523,6 +1543,35 @@ end
 ---@return integer
 local function metamethodOf(ctx, base, name)
 	return explicitMetamethod(ctx, base, name)
+end
+
+--- The result of an operator a class operand declares with `---@operator`, or 0 when neither side
+--- declares it. Lua asks the left operand's metamethod and reads the right one's only when the
+--- left has none, so the side that answers is the one whose declarations the other must fit.
+---@param ctx lye.check.Context
+---@param instruction integer
+---@param left integer
+---@param right integer
+---@return integer
+local function declaredOperator(ctx, instruction, left, right)
+	local op = nameOf(ctx, ctx.ir.a[instruction])
+	local name = operators.BINARY[op]
+	if name == nil then return 0 end
+	-- `a > b` is `b < a`: the right operand is asked first.
+	local isSwapped = op == ">" or op == ">="
+	if isSwapped then left, right = right, left end
+	local result, expected = operators.resolve(ctx.ws, ctx.store, left, name, right)
+	local operand, isRight = right, not isSwapped
+	if result == 0 then
+		if metamethodOf(ctx, left, "__" .. name) ~= 0 then return 0 end
+		result, expected = operators.resolve(ctx.ws, ctx.store, right, name, left)
+		operand, isRight = left, isSwapped
+	end
+	if result ~= 0 and expected ~= 0 then
+		diag.emit(ctx, CODE.operator, ctx.ir.node[instruction], isRight and 8 or 9, ctx.ir.a[instruction],
+			operand, expected)
+	end
+	return result
 end
 
 ---@param ctx lye.check.Context
@@ -2692,17 +2741,49 @@ local function isOpenType(store, id, depth)
 	return false
 end
 
+--- Whether a parent of a class declares a field.
+---@param ctx lye.check.Context
+---@param classType integer
+---@param name string
+---@param depth integer
+---@return boolean
+local function inheritsDeclared(ctx, classType, name, depth)
+	local def = depth <= 16 and ctx.store:classDef(classType) or nil
+	if def == nil then return false end
+	for _, parent in ipairs(def.parentIds) do
+		if indexOps.declaresField(ctx, parent, name) or inheritsDeclared(ctx, parent, name, depth + 1) then
+			return true
+		end
+	end
+	return false
+end
+
+--- Whether the checked file is one that declares the class.
+---@param ctx lye.check.Context
+---@param className string
+---@return boolean
+local function writtenByClass(ctx, className)
+	for _, source in ipairs(sigFields.classSet(ctx.ws, className)) do
+		if source.file == ctx.file then return true end
+	end
+	return false
+end
+
 --- Whether an assignment to an undeclared field of a class value is data the class's own code
 --- gives it (`self.cache = x`) rather than a missing declaration. The signature answers such a
 --- field from the class's candidate writes (`Q_LEARNED`); this decides only the diagnostic, and
---- the write itself joins this body's flow. Declared and inherited fields belong to the
---- declaration. `__newindex` computes the assignment, so nothing is written through the shape.
+--- the write itself joins this body's flow. A class that is only a declaration (`---@class` and
+--- its fields, no table) has no code outside of its file: an undeclared field written elsewhere is
+--- a mistake, as reading it there is. A function statement (`function value.extra()`) declares
+--- what it adds. Declared and inherited fields belong to the declaration. `__newindex` computes
+--- the assignment, so nothing is written through the shape.
 ---@param ctx lye.check.Context
 ---@param classType integer
 ---@param nameId integer
 ---@param value integer
+---@param isStatement boolean whether a function statement writes the field
 ---@return boolean
-local function classDataWrite(ctx, classType, nameId, value)
+local function classDataWrite(ctx, classType, nameId, value, isStatement)
 	local store = ctx.store
 	if classType == 0 or store:kindOf(classType) ~= KIND.class then return false end
 	if store:kindOf(value) == KIND["nil"] then return false end
@@ -2721,11 +2802,17 @@ local function classDataWrite(ctx, classType, nameId, value)
 	local class = record.skeleton.classes[classIndex]
 	if class == nil then return false end
 	-- A declared `---@field` is the contract the write is checked against.
-	local declaredField = false
-	for index = 1, #class.fields do
-		if class.fields[index].name == name then declaredField = true; break end
+	local isDeclared = false
+	for _, declared in ipairs(class.fields) do
+		if declared.name == name then isDeclared = true; break end
 	end
-	if declaredField and fieldOfType(ctx, classType, name) ~= 0 then return false end
+	if (isDeclared or inheritsDeclared(ctx, classType, name, 0)) and fieldOfType(ctx, classType, name) ~= 0 then
+		return false
+	end
+	if not isStatement and class.annotatedLocal == nil and class.annotatedStart == nil
+		and closedClass(ctx, classType) and not writtenByClass(ctx, class.name) then
+		return false
+	end
 	local newindex = fieldOfType(ctx, classType, "__newindex")
 	return newindex == 0 or store:kindOf(newindex) ~= KIND.fn
 end
@@ -2776,6 +2863,7 @@ local function transferSetField(ctx, instruction)
 	local nameId = ir.b[instruction]
 	local node = ir.node[instruction]
 	local baseNode = diag.valueNode(ctx, ir.a[instruction], node)
+	local isStatement = ctx.tree ~= nil and node ~= 0 and ctx.tree:is(node, ast.FLAG.FUNCTION_STATEMENT)
 	if ctx.localObject[ir.c[instruction]] ~= 0 then markEscaped(ctx, ir.c[instruction]) end
 	if store:kindOf(base) == KIND.error then
 		ctx.typeOf[instruction] = base
@@ -2841,7 +2929,7 @@ local function transferSetField(ctx, instruction)
 		local classBase = store:kindOf(declared) == KIND.class and declared or 0
 		local wanted = 0
 		if classBase ~= 0 and fieldOfType(ctx, classBase, name) == 0
-			and classDataWrite(ctx, classBase, nameId, value) then
+			and classDataWrite(ctx, classBase, nameId, value, isStatement) then
 			-- An undeclared field of a class value is data the class's own code gives it, not a
 			-- missing declaration. The write joins this body's flow below.
 		else
@@ -2888,7 +2976,7 @@ local function transferSetField(ctx, instruction)
 		return
 	end
 	if declared == 0 and store:kindOf(base) == KIND.class then
-		if classDataWrite(ctx, base, nameId, value) then
+		if classDataWrite(ctx, base, nameId, value, isStatement) then
 			local root = ctx.localOrigin[baseSlot]
 			if root == 0 then root = baseSlot end
 			invalidateField(ctx, root, nameId)
@@ -3011,7 +3099,7 @@ local function transferSetField(ctx, instruction)
 			end
 		end
 	end
-	local wanted = writableField(ctx, base, nameId, node, ctx.localObject[ir.a[instruction]] == 0)
+	local wanted = writableField(ctx, base, nameId, node, true, nil, nil, hasWrittenType(ctx, baseSlot))
 	if wanted == 0 then
 		if baseKind == KIND.class or baseKind == KIND.object then
 			-- Adding a field to a class value or a shape is legal Lua: record it for the rest of
@@ -3089,6 +3177,24 @@ local function guardedLiteral(ctx, slot)
 	return 0
 end
 
+--- The shape a constructor wrote, ready to take one more key: a list becomes the positions it
+--- wrote, so a key beside them (`{ "a", x = 1 }`) does not drop them.
+---@param ctx lye.check.Context
+---@param root integer
+---@return integer
+local function keyedLiteral(ctx, root)
+	local store = ctx.store
+	local literal = ctx.literalShape[root]
+	if literal == 0 then return ctx.emptyObject end
+	if store:kindOf(literal) ~= KIND.array then return literal end
+	local fields = {}
+	local start = ctx.tuplePosStart[root]
+	for index = 1, ctx.tuplePosCount[root] do
+		fields[tostring(index)] = ctx.tuplePosPool[start + index - 1]
+	end
+	return store:object(fields, nil, FLAG.INFERRED)
+end
+
 ---@param ctx lye.check.Context
 ---@param instruction integer
 local function transferTableName(ctx, instruction)
@@ -3119,15 +3225,7 @@ local function transferTableName(ctx, instruction)
 		if ctx.arrayCount[baseSlot] > 0 then ctx.hasArrayCount = true end
 		local inner = ctx.literalShape[valueSlot]
 		local literalValue = inner ~= 0 and inner or value
-		local literal = ctx.literalShape[root]
-		if literal == 0 then
-			local fields = {}
-			fields[name] = literalValue
-			literal = store:object(fields, nil, FLAG.INFERRED)
-		else
-			literal = withField(ctx, literal, nameId, literalValue, 0)
-		end
-		ctx.literalShape[root] = literal
+		ctx.literalShape[root] = withField(ctx, keyedLiteral(ctx, root), nameId, literalValue)
 	end
 end
 
@@ -3178,8 +3276,15 @@ local function transferTableElem(ctx, instruction)
 	-- The constructor's declared target is checked against the literals the writer typed, so
 	-- keep the un-widened shape beside the widened one.
 	local literal = ctx.literalShape[root]
-	if literal == 0 then literal = store:array(positional)
-	else literal = store:array(store:combine(store:aOf(literal), positional)) end
+	if literal == 0 then
+		literal = store:array(positional)
+	elseif store:kindOf(literal) == KIND.array then
+		literal = store:array(store:combine(store:aOf(literal), positional))
+	elseif ir.c[instruction] >= ops.ENTRY_MULTI then
+		literal = withIndex(ctx, literal, store:integerType(), positional)
+	else
+		literal = withFieldName(ctx, literal, tostring(ctx.tuplePosCount[root] + 1), positional)
+	end
 	ctx.literalShape[root] = literal
 	-- Keep the written positions in the body's flat pool: a constructor handed to a tuple
 	-- target is checked position by position instead of against its joined element type.
@@ -3301,21 +3406,22 @@ local function transferTableKey(ctx, instruction)
 		evolved = withIndex(ctx, base, keyType ~= 0 and keyType or store:anyType(), value)
 	end
 	-- The constructor's declared target is checked against the literal written here.
-	local literal = ctx.literalShape[root]
 	local literalRaw = raw
 	local innerLiteral = ctx.literalShape[ir.c[instruction]]
 	if innerLiteral ~= 0 then literalRaw = innerLiteral end
 	if literalRaw ~= 0 then
 		local keyKind = keyType ~= 0 and store:kindOf(keyType) or 0
-		if keyKind == KIND.stringLiteral or keyKind == KIND.numberLiteral then
-			local text = store:textOf(keyType) or ""
-			literal = withFieldName(ctx, literal ~= 0 and literal or ctx.emptyObject, text, literalRaw, 0)
+		local literal = keyedLiteral(ctx, root)
+		if keyKind == KIND.stringLiteral then
+			literal = withFieldName(ctx, literal, store:textOf(keyType) or "", literalRaw)
+		elseif keyKind == KIND.numberLiteral then
+			-- The value names the key, not its spelling: `[0x10]` and `[16]` are one.
+			literal = withFieldName(ctx, literal, tostring(store:valueOf(keyType)), literalRaw)
 		else
-			literal = withIndex(ctx, literal ~= 0 and literal or ctx.emptyObject,
-				store:integerType(), literalRaw)
+			literal = withIndex(ctx, literal, store:integerType(), literalRaw)
 		end
+		ctx.literalShape[root] = literal
 	end
-	if literal ~= 0 then ctx.literalShape[root] = literal end
 	ctx.cur[root] = evolved
 	ctx.cur[baseSlot] = evolved
 end
@@ -3736,6 +3842,8 @@ local function transferIndex(ctx, instruction)
 		if keyKind == KIND.numberLiteral then
 			local exact = store:fieldOf(base, tostring(store:valueOf(key) or 0))
 			if exact then resultType = exact end
+		elseif keyKind == KIND.union then
+			resultType = indexOps.exactPositions(store, base, key)
 		end
 		if resultType == nil and (keyKind == KIND.numberLiteral or keyKind == KIND.number
 			or keyKind == KIND.integer) then
@@ -3978,8 +4086,7 @@ local function transferArith(ctx, instruction)
 			setResult(ctx, instruction, store:stringType())
 			return
 		end
-		local declared = operatorType(ctx, left, "concat")
-		if declared == 0 then declared = operatorType(ctx, right, "concat") end
+		local declared = declaredOperator(ctx, instruction, left, right)
 		if declared ~= 0 then
 			setResult(ctx, instruction, declared)
 			return
@@ -4012,31 +4119,10 @@ local function transferArith(ctx, instruction)
 		setResult(ctx, instruction, resultKind == KIND.integer and types.INTEGER or types.NUMBER)
 		return
 	end
-	local operatorName = OPERATOR_NAMES[op]
-	if operatorName then
-		local declared = operatorType(ctx, left, operatorName)
-		local rightDeclared = operatorType(ctx, right, operatorName)
-		if declared == 0 then declared = rightDeclared end
-		if declared ~= 0 then
-			-- Check the operand the other side of the expression supplies against the operator's
-			-- first declared parameter. When both sides are the operator's own type there is no
-			-- second operand to read the annotation for.
-			local leftOwns = declared == operatorType(ctx, left, operatorName)
-			local rightOwns = rightDeclared ~= 0
-			if leftOwns ~= rightOwns then
-				local param = sig.classOperatorParamOf(ctx.ws, ctx.file,
-					leftOwns and left or right, operatorName)
-				if param ~= 0 then
-					local operand = leftOwns and right or left
-					if operand ~= 0 and not store:isAssignable(operand, param) then
-						diag.emit(ctx, CODE.operator, node, leftOwns and 9 or 8, ir.a[instruction],
-							operand, param)
-					end
-				end
-			end
-			setResult(ctx, instruction, declared)
-			return
-		end
+	local declared = declaredOperator(ctx, instruction, left, right)
+	if declared ~= 0 then
+		setResult(ctx, instruction, declared)
+		return
 	end
 	-- LuaJIT pointer and cdata arithmetic: pointer + integer/pointer-sized number stays the
 	-- same pointer; pointer - pointer is a ptrdiff; a cnum keeps its C class through +/-.
@@ -4250,14 +4336,9 @@ local function transferCompare(ctx, instruction)
 		setResult(ctx, instruction, types.BOOLEAN)
 		return
 	end
-	local operatorName = OPERATOR_NAMES[op]
-	if operatorName then
-		local declared = operatorType(ctx, left, operatorName)
-		if declared == 0 then declared = operatorType(ctx, right, operatorName) end
-		if declared ~= 0 then
-			setResult(ctx, instruction, types.BOOLEAN)
-			return
-		end
+	if declaredOperator(ctx, instruction, left, right) ~= 0 then
+		setResult(ctx, instruction, types.BOOLEAN)
+		return
 	end
 	diag.emit(ctx, CODE.operator, node, 3, ir.a[instruction], left, right)
 	setResult(ctx, instruction, store:errorType())
@@ -4313,7 +4394,7 @@ local function transferUnary(ctx, instruction)
 			setResult(ctx, instruction, types.NUMBER)
 			return
 		end
-		local declared = operatorType(ctx, operand, "unm")
+		local declared = operators.resolve(ctx.ws, store, operand, assert(operators.UNARY[op]), 0)
 		if declared ~= 0 then setResult(ctx, instruction, declared); return end
 		local meta = metamethodOf(ctx, operand, "__unm")
 		if meta ~= 0 then setResult(ctx, instruction, store:returnsOf(meta)); return end
@@ -4351,7 +4432,7 @@ local function transferUnary(ctx, instruction)
 		if kind == KIND.string or kind == KIND.stringLiteral or kind == KIND.table
 			or kind == KIND.object or kind == KIND.class then
 			if kind == KIND.class or kind == KIND.object then
-				local declared = operatorType(ctx, operand, "len")
+				local declared = operators.resolve(ctx.ws, store, operand, "len", 0)
 				if declared ~= 0 then setResult(ctx, instruction, declared); return end
 				local meta = metamethodOf(ctx, operand, "__len")
 				if meta ~= 0 then setResult(ctx, instruction, store:returnsOf(meta)); return end
@@ -4602,7 +4683,7 @@ end
 ---@param ctx lye.check.Context
 ---@param declaration integer
 ---@return integer
-local function parameterDeclType(ctx, declaration)
+parameterDeclType = function(ctx, declaration)
 	local tree = ctx.tree
 	if not tree or declaration == 0 then return 0 end
 	local row = tree.declarations[declaration]
@@ -4805,10 +4886,9 @@ local function transferReturn(ctx, instruction)
 	if count > ctx.retMax then ctx.retMax = count end
 	local record = ctx.fn ~= 0 and (ctx.ws.files[ctx.file]).skeleton.functions[ctx.fn] or nil
 	local annotationReturns = record ~= nil and columns.annotationReturnCount(record) or 0
-	if ctx.signatureFromCast == 1 and annotationReturns == 0 and ctx.signature ~= 0 then
-		annotationReturns = 1
-	end
-	if annotationReturns > 0 then
+	-- The context's promise stands in for a written `---@return`.
+	local isGiven = ctx.signatureGiven == 1 and annotationReturns == 0 and ctx.signature ~= 0
+	if annotationReturns > 0 or isGiven then
 		local declaredSig = ctx.signature
 		local declaredCount = store:vecCount(2, declaredSig)
 		local declaredFirst = declaredCount > 0 and store:vecAt(2, declaredSig, 1) or store:nilType()
@@ -4902,10 +4982,11 @@ local function transferReturn(ctx, instruction)
 				and (settledUnknown or classShapeBad or not store:isAssignable(promised, wanted))
 				and not calls.tupleFits(ctx, retSlots[index] or 0, wanted)
 				and not (ctx.store:containsNil(assigned) and ctx.store:containsNil(wanted))
-			local excess = reason ~= nil and reason.kind == types.REASON.excess
+			-- A callback may hand back more than its caller reads.
+			local excess = not isGiven and reason ~= nil and reason.kind == types.REASON.excess
 			if bad or excess then
 				-- A function field is an annotated result, not a numbered return of a local function.
-				local member = ctx.signatureFromCast == 1 or (record ~= nil and (record.className ~= nil
+				local member = ctx.signatureGiven == 1 or (record ~= nil and (record.className ~= nil
 					or (record.name ~= nil and record.name:find("[.:]") ~= nil)))
 				local label = diag.pushString(ctx, member and "return value" or ("return value " .. index))
 				if reason ~= nil then
@@ -5250,6 +5331,10 @@ local function transferSetIndex(ctx, instruction)
 				local baseKind = store:kindOf(base)
 				local tableLike = baseKind == KIND.object or baseKind == KIND.array
 					or baseKind == KIND.table
+				if closedShape(store, base) and hasWrittenType(ctx, ir.a[instruction]) then
+					diag.emit(ctx, CODE["missing-field"], node, 0, diag.pushString(ctx, text), base)
+					return
+				end
 				-- A restarted pass can lose the temporary's marker; the root local slot is still
 				-- the table's identity when it is a real declaration, never a field-ref pseudo-slot.
 				if (ctx.localObject[ir.a[instruction]] == 0 and not rootLocal) or not tableLike then
@@ -6407,41 +6492,31 @@ local function execute(ctx, req)
 	local params = 0
 	local fnStart = 0
 	ctx.signature = 0
-	ctx.signatureFromCast = 0
+	ctx.signatureGiven = 0
 	if ctx.signatureOverride and ctx.signatureOverride ~= 0 then
-		-- A callable handed to C answers the header's signature: the cast callback's returns are
-		-- checked against it even though the Lua closure writes no `---@return`. Its parameters
-		-- are the header's too (a `size_t` arrives as `ffi.size_t`, not an implicit any).
+		-- A callable handed to C answers the header's signature, and one written where a callable is
+		-- expected answers that callable's: the returns are checked against it even though the Lua
+		-- closure writes no `---@return`. Its parameters are the signature's too (a `size_t`
+		-- arrives as `ffi.size_t`, not an implicit any).
 		signature = ctx.signatureOverride
-		ctx.signature = signature
-			ctx.signatureFromCast = 1
-			params = store:vecCount(1, signature)
-			for index = 1, params do
-				local id = store:vecAt(1, signature, index)
-				local override = ctx.paramOverride
-				if override and index <= (ctx.paramOverrideCount or 0)
-					and override[index] ~= 0 and calls.isImplicitAny(ctx, id) then
-					id = override[index]
-				end
-			ctx.cur[index] = id
-		end
+		ctx.signatureGiven = 1
 	elseif ctx.fn ~= 0 then
 		signature = sig.signatureOf(ctx.ws, ctx.file, ctx.fn)
-		ctx.signature = signature
-			if signature == 0 then signature = 0 end
-			params = store:vecCount(1, signature)
-			for index = 1, params do
-				local id = store:vecAt(1, signature, index)
-				local override = ctx.paramOverride
-				if override and index <= (ctx.paramOverrideCount or 0)
-					and override[index] ~= 0
-					and calls.isImplicitAny(ctx, id) then
-					id = override[index]
-				end
-			ctx.cur[index] = id
+	end
+	ctx.signature = signature
+	params = signature ~= 0 and store:vecCount(1, signature) or 0
+	for index = 1, params do
+		local id = store:vecAt(1, signature, index)
+		local override = ctx.paramOverride
+		if override and index <= (ctx.paramOverrideCount or 0)
+			and override[index] ~= 0 and calls.isImplicitAny(ctx, id) then
+			id = override[index]
 		end
-			local skeletonTable = (ctx.ws.files[ctx.file]).skeleton
-			local record = skeletonTable.functions[ctx.fn] --[[@as lye.skeleton.Function]]
+		ctx.cur[index] = id
+	end
+	if ctx.fn ~= 0 then
+		local skeletonTable = (ctx.ws.files[ctx.file]).skeleton
+		local record = skeletonTable.functions[ctx.fn] --[[@as lye.skeleton.Function]]
 		if record then fnStart = record.start end
 		-- A written `@param self T` is the receiver's contract, but the value in the slot is
 		-- still the actual receiver: `---@return Self` promises it. When T is the implicit Self
@@ -7196,7 +7271,7 @@ local function execute(ctx, req)
 	local annotationReturns = record ~= nil and columns.annotationReturnCount(record) or 0
 	local requiresValue = false
 	-- `---@return T...` can give no values; a body ending without `return` does not miss it.
-	if annotationReturns > 0 and ctx.signature ~= 0
+	if (annotationReturns > 0 or ctx.signatureGiven == 1) and ctx.signature ~= 0
 		and not store:hasFlag(ctx.signature, FLAG.SPREAD) then
 		for index = 1, store:vecCount(2, ctx.signature) do
 			if isRequiredType(store, store:vecAt(2, ctx.signature, index)) then
@@ -7288,6 +7363,7 @@ function run.checkChild(parent, closureInstr, childFn, overrideParams, signature
 	-- A Lua table knows its written positions; the closure scratch is an FFI column, so its
 	-- provider records how many entries it filled.
 	child.paramOverrideCount = overrideCount
+	child.openParams = parent.res.openParams ~= nil and parent.res.openParams[childFn] or nil
 	child.upvalueOverride = nil
 	sizeColumns(child, "upvalue", childIr.upvalueCount)
 	-- Upvalue snapshot before the environment is replaced.
@@ -7379,6 +7455,7 @@ local function applyRequestParams(ctx, req)
 	ctx.parent = nil
 	ctx.paramOverride = req.paramOverride
 	ctx.paramOverrideCount = req.paramOverride ~= nil and #req.paramOverride or 0
+	ctx.openParams = req.openParams
 	ctx.signatureOverride = req.signatureOverride
 end
 

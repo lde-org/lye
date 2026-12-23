@@ -356,7 +356,6 @@ local function bodyImpl(tree, fnNode)
 	end
 	liveness.compute(body)
 	body.text = names.text
-	body.intern = names.id
 	return body
 end
 

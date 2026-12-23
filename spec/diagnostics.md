@@ -36,12 +36,12 @@ lde run -C packages/lye src/main.lua -- check spec/fixtures/diagnostics --no-col
 | `call` | 1 | ``cannot call value of type `T` ``; ``cannot call `nil` `` |
 | `index` | 1 | ``cannot index value of type `T` ``; ``cannot index `nil` ``; ``cannot index `T` with a number``; ``cannot index `T` with a string``; ``cannot index `T`: pointee type is `void` `` |
 | `index-out-of-bounds` | 2 | ``index 5 is out of bounds for `[number, number]` `` |
-| `missing-field` | 1 | ``no field `x` on `T` ``; ``no field `x` on `A|B` `` + ``note: `B` has no field `x` `` |
+| `missing-field` | 1 | ``no field `x` on `T` `` (a read, or a write to a closed type); ``no field `x` on `A|B` `` + ``note: `B` has no field `x` `` |
 | `unknown-param` | 1 | ``no parameter named `x` `` |
 | `unused-local` | 2 | ``unused local `a` `` + ``help: prefix it with `_` if it is intentional`` |
 | `undefined-global` | 2 | ``undefined global `x` `` |
 | `nil-read` | 1 | ``` `x` is possibly nil ``` / ``value is possibly nil``; ``` `x` is nil ``` / ``value is nil`` |
-| `operator` | 1 | ``operator `+` cannot be applied to `T` ``; ``operator `<` cannot be applied to `A` and `B` ``; ``right operand of `+`: expected `T`, found `U` `` |
+| `operator` | 1 | ``operator `+` cannot be applied to `T` ``; ``operator `<` cannot be applied to `A` and `B` ``; ``right operand of `+`: expected `T`, found `U` ``; ``left operand of `+`: expected `T`, found `U` `` (only the right operand declares the operator) |
 | `missing-argument` | 2 | ``missing argument `x` in call to `f` `` |
 | `too-many-arguments` | 2 | ``too many arguments to `f`: expected 3, found 4`` |
 | `missing-return` | 1 | ``missing return value of type `T` ``; ``not all paths return a value of type `T` ``; ``wrong number of return values: expected `T, U`, found 1`` |

@@ -2149,8 +2149,6 @@ local function resolveClassCall(st, id)
 	if decl == 0 then return nil end
 	local ws = declWorkspace(st, decl)
 	if ws == nil then return nil end
-	local file, class = signatureState.get("fields").sourceOf(ws, id, st)
-	if file == 0 then return nil end
 	local resolving = classCallResolving[ws]
 	if resolving == nil then
 		resolving = {}
@@ -2158,12 +2156,9 @@ local function resolveClassCall(st, id)
 	end
 	if resolving[decl] then return nil end
 	resolving[decl] = true
-	local ok, signature = pcall(function()
-		return signatureState.get("init").classCallSignatureOf(ws, file, class)
-	end)
+	local ok, signature = pcall(signatureState.get("operators").callSignature, ws, st, id)
 	resolving[decl] = nil
-	if not ok or signature == nil or signature == 0 then return nil end
-	if ws.store:kindOf(signature) ~= KIND.fn then return nil end
+	if not ok or signature == 0 then return nil end
 	return signature
 end
 

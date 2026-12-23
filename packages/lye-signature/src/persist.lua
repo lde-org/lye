@@ -34,7 +34,7 @@ local sharedEntries = {}
 --- Files parsed from source in a workspace, encoded when it has finished preparing its closure.
 ---@type table<table, { path: string, index: integer, contentHash: number }[]>
 local pendingShare = setmetatable({}, { __mode = "k" })
-local VERSION = 35
+local VERSION = 36
 local KERNEL = 9
 local MISSING = 0xFFFFFFFF
 local PACK_MAGIC = "LYPK"

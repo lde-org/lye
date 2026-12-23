@@ -85,6 +85,7 @@ local ANNOTATION_BYTES_PER_BYTE = 64
 ---@field spans table<string, { from: integer, prefix: integer, suffix: integer }> where the current text first differs from the parsed one
 ---@field epochs table<string, integer> the change count each held analysis was made under
 ---@field current string? the document whose analysis, parse and predecessor are never evicted
+---@field hot table<string, boolean>? the documents whose analyses stay while others are evicted
 ---@field maxBytes integer the byte budget, 32 MiB unless a test forces it
 ---@field maxEntries integer the most analyses held, 4 unless a test forces it
 ---@field traceGarbage boolean? something was dropped that compiled traces may still reach
