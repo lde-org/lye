@@ -657,6 +657,72 @@ function semantic.declarationVariableOf(result, idx)
 	end
 end
 
+--- The function a call calls: a method's field, or the value the callee expression holds.
+---@param result lye.engine.Result
+---@param call integer
+---@param offset integer
+---@return integer?
+local function calledFunction(result, call, offset)
+	local tree = result.parser
+	local callee = semantic.fieldTypeOf(result, call, offset)
+		or semantic.typeOfExpression(result, tree:target(call), offset)
+	if callee and not analyzer.isFn(callee) then callee = analyzer.narrowTruthy(callee) end
+	return callee and analyzer.isFn(callee) and callee or nil
+end
+
+--- The type one function shape gives the argument written at `position` of a call.
+---@param result lye.engine.Result
+---@param shape integer
+---@param call integer
+---@param position integer
+---@param offset integer
+---@return integer?
+local function parameterFor(result, shape, call, position, offset)
+	local tree = result.parser
+	-- A method call's first written argument is the second parameter: the receiver is
+	-- parameter 1 when it is assignable to it, the same alignment the checker uses.
+	local at = position
+	if tree:is(call, AST_FLAG.METHOD) then
+		local receiver = semantic.typeOfExpression(result, tree:target(call), offset)
+		local first = analyzer.paramAt(shape, 1)
+		if first ~= nil and first ~= 0 and receiver and analyzer.isAssignable(receiver, first) then
+			at = position + 1
+		end
+	end
+	if at <= analyzer.paramCount(shape) then return analyzer.paramAt(shape, at) end
+	return analyzer.isVariadic(shape) and analyzer.variadicType(shape) or nil
+end
+
+--- The types a call accepts at `position`, one for each overload the arguments before it leave
+--- possible.
+---@param result lye.engine.Result
+---@param call integer
+---@param position integer
+---@param offset integer
+---@return integer[]
+function semantic.expectedArguments(result, call, position, offset)
+	local tree = result.parser
+	---@type integer[]
+	local expected = {}
+	local callee = calledFunction(result, call, offset)
+	if not callee then return expected end
+	for index = 0, analyzer.overloadCount(callee) do
+		local shape = index == 0 and callee or analyzer.overloadAt(callee, index)
+		local isPossible = true
+		for before = 1, position - 1 do
+			local wanted = parameterFor(result, shape, call, before, offset)
+			local actual = semantic.typeOfExpression(result, tree:argAt(call, before), offset)
+			if wanted and actual and not analyzer.isAssignable(actual, wanted) then
+				isPossible = false
+				break
+			end
+		end
+		local wanted = isPossible and parameterFor(result, shape, call, position, offset) or nil
+		if wanted then expected[#expected + 1] = wanted end
+	end
+	return expected
+end
+
 --- The type a value is written to become. A table handed to a call takes the parameter's type, a
 --- table written as a result takes the return's, and one assigned to a typed name is that type:
 --- this is what the fields a writer leaves out are checked against, read here for the hover.
@@ -713,30 +779,8 @@ function semantic.expectedTypeOf(result, idx, offset, seen)
 		if not position then return nil end
 		-- The checker keeps no contextual table per node; the parameter's declared type is
 		-- what the call expects, and the field a table literal leaves out is read from it.
-		local callee = semantic.fieldTypeOf(result, parent, offset)
-		if not callee then
-			local target = tree:target(parent)
-			local name = target and tree:kind(target) == AST_KIND.prefix and tree:callee(target) or nil
-			local variable = name and analyzer.lookupAt(result, name, offset) or nil
-			callee = variable and analyzer.typeAt(result, variable, offset) or nil
-		end
-		if not callee or not analyzer.isFn(callee) then return nil end
-		-- A method call's first written argument is the second parameter: the receiver is
-		-- parameter 1 when it is assignable to it, the same alignment the checker uses.
-		local shift = 0
-		if tree:is(parent, AST_FLAG.METHOD) then
-			local receiver = semantic.typeOfExpression(result, tree:target(parent), offset)
-			local first = analyzer.paramAt(callee, 1)
-			if first ~= nil and first ~= 0 and receiver and analyzer.isAssignable(receiver, first) then
-				shift = 1
-			end
-		end
-		local wanted = analyzer.paramAt(callee, position + shift)
-		if not wanted and analyzer.isVariadic(callee)
-		and position + shift > analyzer.paramCount(callee) then
-			wanted = analyzer.variadicType and analyzer.variadicType(callee) or nil
-		end
-		return wanted
+		local callee = calledFunction(result, parent, offset)
+		return callee and parameterFor(result, callee, parent, position, offset)
 	end
 
 	if parentKind == AST_KIND.assignment then

@@ -128,9 +128,12 @@
 ---@field detail string?
 ---@field documentation string|lye.lsp.MarkupContent?
 ---@field textEdit lye.lsp.TextEdit?
+---@field sortText string?
+---@field filterText string?
 
 ---@class lye.lsp.Context
 ---@field includeDeclaration boolean?
+---@field triggerCharacter string?
 ---@field diagnostics lye.lsp.Diagnostic[]?
 
 --- One place a name is written, as a document highlight answers it.

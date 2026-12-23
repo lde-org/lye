@@ -335,7 +335,7 @@ local function capabilities(server)
 		legend = tokensLegend.TOKEN_LEGEND, full = { delta = true }, range = true,
 	})
 	server:capability("completionProvider", {
-		triggerCharacters = { ".", ":", "[", '"', "'" }, resolveProvider = true,
+		triggerCharacters = { ".", ":", "[", '"', "'", "(", "," }, resolveProvider = true,
 	})
 	server:capability("signatureHelpProvider", { triggerCharacters = { "(", "," } })
 end

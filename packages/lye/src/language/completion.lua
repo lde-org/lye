@@ -3,6 +3,7 @@
 ]]
 
 local json = require("lye-json")
+local position = require("lye-framework.position")
 local doc = require("lye-doc")
 local analyzer = require("lye-engine")
 local Parser = require("lye-parser")
@@ -14,6 +15,7 @@ local KIND = require("lye-lexer").KIND
 local syntax = require("lye.language.semantic_map")
 local sigText = require("lye.language.sig_text")
 local completionFields = require("lye.language.completion_fields")
+local completionLiterals = require("lye.language.completion_literals")
 local views = require("lye.language.views")
 local packages = require("lye.language.packages")
 local positions = require("lye.language.positions")
@@ -257,6 +259,20 @@ function completion.onCompletion(server, params)
 	local source = views.textOf(server, uri)
 	local offset = positions.offsetAt(server, uri, where.line, where.character)
 	if not source or not offset then return { isIncomplete = false, items = json.array() } end
+	-- An offset stops at the last byte, so a cursor after it is told apart by its written position.
+	local cursor = offset
+	if offset == #source and position.toOffset(document.text, document.lineIndex, where.line,
+		where.character, server.server.encoding) > #document.text then
+		cursor = offset + 1
+	end
+	local literals, atArgument = completionLiterals.at(server, names, source, document.lineIndex, cursor)
+	local trigger = params.context?.triggerCharacter
+	if trigger == "(" or trigger == "," then
+		-- These open an argument list, and also much else: only an argument with values to choose
+		-- from is worth a list nobody asked for. The names join it on the next keystroke.
+		return { isIncomplete = #literals > 0, items = literals }
+	end
+	if #literals > 0 and not atArgument then return { isIncomplete = false, items = literals } end
 
 	-- Inside `require("...")` what is wanted is a module name, and the files of the workspace are
 	-- the list of them. The item replaces the text inside the quotes.
@@ -333,7 +349,8 @@ function completion.onCompletion(server, params)
 		accessOffset = offset + 1
 	end
 	local target, prefix, isMethod, keyFrom, quote = completionFields.accessAt(names, source, accessOffset)
-	if target then
+	-- Just after `t.f(` the access is finished: an argument starts there, not the rest of `f`.
+	if target and not atArgument then
 		local items = json.array()
 		local base = syntax.typeOfExpression(names, target, accessOffset)
 		if base then
@@ -400,7 +417,7 @@ function completion.onCompletion(server, params)
 		return { isIncomplete = false, items = json.array() }
 	end
 
-	local items, seen = json.array(), {}
+	local items, seen = literals, {}
 	-- A deferred pass still owes this document body checks. While it does, a completion reads
 	-- the declared type instead of forcing a body check per visible name; the idle tick finishes
 	-- the checks, and typing a keystroke no longer waits for the whole file.
