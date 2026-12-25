@@ -437,7 +437,7 @@ package as a dependency and drive the same check `lye check` runs:
 ```lua
 local lye = require("lye")
 local reporter = lye.report.collect()
-local isOk, err = lye.check.file("src/main.lua", nil, nil, reporter)
+local isOk, err = lye.check.file("src/main.lua", reporter)
 
 for _, finding in ipairs(reporter.collect) do
 	print(string.format("%s:%d:%d: %s", finding.path, finding.line, finding.column, finding.message))
