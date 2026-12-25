@@ -1,7 +1,7 @@
 {
 	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json",
 	"name": "lye",
-	"version": "0.2.2",
+	"version": "0.2.3",
 	"description": "A language server for LuaJIT",
 	"bin": "main.lua",
 	"dependencies": {

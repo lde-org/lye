@@ -2,7 +2,7 @@
 	"name": "lye",
 	"displayName": "lye - LuaJIT Language Server",
 	"description": "Types, narrowing, diagnostics and completion for LuaJIT, from the lye language server with first class lde support.",
-	"version": "0.2.2",
+	"version": "0.2.3",
 	"publisher": "lde-org",
 	"icon": "icon.png",
 	"galleryBanner": {
