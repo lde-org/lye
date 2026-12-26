@@ -10,6 +10,7 @@
 local bit = require("bit")
 local kind = require("lye-types.kind")
 local store = require("lye-types.store")
+local template = require("lye-types.template")
 
 local KIND = kind.KIND
 local FLAG = kind.FLAG
@@ -398,47 +399,7 @@ local function matchPattern(st, pattern, actual, bindings)
 		if stringValueOf == nil then return false end
 		local text = stringValueOf(st, actual)
 		if not text then return false end
-		local parts = store.templatePartsOf(st, pattern)
-		local at, index = 1, 1
-		while index <= #parts do
-			local part = parts[index]
-			if type(part) == "string" then
-				if part ~= "" then
-					if text:sub(at, at + #part - 1) ~= part then return false end
-					at = at + #part
-				end
-				index = index + 1
-			elseif kindOf(st, part) == KIND.infer then
-				local nextPart = parts[index + 1]
-				local capture
-				if type(nextPart) == "string" and nextPart ~= "" then
-					local found = text:find(nextPart, at, true)
-					if not found then return false end
-					capture = text:sub(at, found - 1)
-					at = found + #nextPart
-					index = index + 2
-				else
-					if index == #parts then
-						capture = text:sub(at)
-						at = #text + 1
-					else
-						capture = text:sub(at, at)
-						at = at + 1
-					end
-					index = index + 1
-				end
-				local name = store.textOf(st, part)
-				local held = bindings[name]
-				if held then
-					if held ~= st:stringLiteral(capture) then return false end
-				else
-					bindings[name] = st:stringLiteral(capture)
-				end
-			else
-				return false
-			end
-		end
-		return at > #text
+		return template.match(st, pattern, text, bindings)
 	end
 	return st:isAssignable(actual, pattern)
 end

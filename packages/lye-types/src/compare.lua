@@ -9,6 +9,7 @@
 local bit = require("bit")
 local kind = require("lye-types.kind")
 local store = require("lye-types.store")
+local template = require("lye-types.template")
 local Methods = store.Methods
 local access = require("lye-types.access")
 
@@ -1417,10 +1418,15 @@ local function compare(st, source, target, depth, seen)
 		if targetKind == KIND.mapped then return fits(st, source, expanded, depth + 1, seen) end
 		return fits(st, expanded, target, depth + 1, seen)
 	end
-	if targetKind == KIND.template or sourceKind == KIND.template then
-		return sourceKind == KIND.string or sourceKind == KIND.template or sourceKind == KIND.stringLiteral
-			or targetKind == KIND.string or targetKind == KIND.template or targetKind == KIND.stringLiteral
+	if targetKind == KIND.template then
+		if Methods.isSymbolic(st, target) or Methods.isSymbolic(st, source) then return true end
+		-- As for a literal: a value typed as any string may not be one of these.
+		if sourceKind == KIND.stringLiteral then
+			return template.match(st, target, textOf(st, source) --[[@as string]])
+		end
+		return sourceKind == KIND.template and template.fits(st, source, target)
 	end
+	if sourceKind == KIND.template and targetKind == KIND.string then return true end
 
 	local handler = TARGET[targetKind]
 	if handler ~= nil then

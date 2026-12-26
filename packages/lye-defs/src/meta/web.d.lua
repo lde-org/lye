@@ -92,7 +92,7 @@ function web.new(class: web.Object, ...: unknown): web.Object end
 ---@param source S
 ---@param params P # What it takes
 ---@param returns R
----@return S extends `.${infer Name}` ? web.Method<P, R> : web.Function<P, R>
+---@return S extends `.${string}` ? web.Method<P, R> : web.Function<P, R>
 function web.define(source, params, returns) end
 
 ---Waits for the next frame. The browser only draws and reacts to input in between.
