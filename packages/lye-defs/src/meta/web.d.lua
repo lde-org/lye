@@ -52,7 +52,10 @@ function web.new(class: web.Object, ...: unknown): web.Object end
 ---local add = web.define("(a, b) => a + b", { "int", "int" }, "int")
 ---```
 ---JavaScript also finds `memory` there. `memory.u8`, `i16`, `i32`, `f32` and `f64` are arrays of all
----memory of the app, and `memory.string(pointer, size)` reads a string.
+---memory of the app, `memory.string(pointer, size)` reads a string and `memory.alloc(size)` is new memory,
+---freed with `ffi.C.free`. For libraries there is also `host`: `host.isWorker`, `host.page(source, args,
+---transfer)` runs a function on the page, also from a worker, `host.awake(f)` keeps frames coming in a hidden
+---tab while `f` returns true, and `host.mount(path, files)` lets Lua read `File` objects.
 ---@overload fun(source: string, params: web.Kind[], returns: "void"): fun(...: unknown)
 ---@overload fun(source: string, params: web.Kind[], returns: "bool"): fun(...: unknown): boolean
 ---@overload fun(source: string, params: web.Kind[], returns: "int"|"uint"|"float"|"double"): fun(...: unknown): number
