@@ -104,6 +104,30 @@ test.it("resolves a module the definitions ship", function()
 	writeInput('local test = require("lde-test")\ntest.it("works", function() end)\n')
 	test.equal(check.files({ INPUT }), true)
 end)
+test.it("types what web.define declares by its kinds", function()
+	writeInput(table.concat({
+		'local web = require("web")\n',
+		'local add = web.define("(a, b) => a.b + b", { "int", "double" }, "double")\n',
+		'local sum = add(1, 2) + 1\n',
+		'local getContext = web.define(".getContext", { "string" }, "object")\n',
+		'local context = getContext(web.window, "2d") ---@type web.Object?\n',
+		'add("a", 2)\n',
+		'add(1)\n',
+		'getContext("2d", "2d")\n',
+		'getContext(web.window, 5)\n',
+		'local wrong = add(1, 2) ---@type string\n',
+		'web.define("x", { "integer" }, "int")\n',
+		'return sum, context, wrong\n',
+	}, ""))
+	local output = cli({ "check", INPUT, "--cold", "--no-color" })
+	for line = 1, 5 do test.falsy(output:find("lua:" .. line .. ":", 1, true), output) end
+	test.includes(output, 'argument to `add`: expected `number`, found `"a"`')
+	test.includes(output, "missing argument `argument 2` in call to `add`")
+	test.includes(output, 'argument to `getContext`: expected `function|nil|table|web.Object`, found `"2d"`')
+	test.includes(output, "argument to `getContext`: expected `string?`, found `5`")
+	test.includes(output, "expected `string`, found `number`")
+	test.includes(output, "argument to `web.define`: expected `web.Kind[]`")
+end)
 test.it("resolves a feature dependency installed in the target", function()
 	local dir = SCRATCH .. "/feature-dependency"
 	-- The flag guarding the dependency must be one the host does not turn on by itself.

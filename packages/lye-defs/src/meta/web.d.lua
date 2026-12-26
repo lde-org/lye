@@ -39,9 +39,41 @@ function object:await(): any end
 ---```
 function web.new(class: web.Object, ...: unknown): web.Object end
 
----What a function declared with `web.define` takes. `object` and `function` take an object of the page, a
----table or a function. `int64` is a `BigInt`.
+---What a function declared with `web.define` takes and returns.
 ---@alias web.Kind "bool"|"int"|"uint"|"int64"|"float"|"double"|"string"|"object"|"function"|"pointer"
+
+---What it accepts for each kind.
+---@class web.Takes
+---@field bool boolean
+---@field int number
+---@field uint number
+---@field int64 number|ffi.int64_t|ffi.uint64_t # A `BigInt`
+---@field float number
+---@field double number
+---@field string string? # `nil` is an empty one
+---@field object (web.Object|table|function)? # `nil` is `undefined`
+---@field function (web.Object|function)?
+---@field pointer (ffi.ptr<unknown>|ffi.cdata*|string)? # JavaScript has its address
+
+---And what comes back for each kind it returns.
+---@class web.Gives
+---@field void nil
+---@field bool boolean
+---@field int number
+---@field uint number
+---@field int64 ffi.int64_t # A `BigInt`
+---@field float number
+---@field double number
+---@field string string? # `nil` if it was `null` or `undefined`
+---@field object web.Object?
+---@field function web.Object?
+---@field pointer ffi.ptr<unknown>?
+
+---A declared function: it takes what each kind of `P` stands for.
+---@alias web.Function<P, R> #P extends 0 ? (fun(): web.Gives[R]) : #P extends 1 ? (fun(a1: web.Takes[P[1]]): web.Gives[R]) : #P extends 2 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]]): web.Gives[R]) : #P extends 3 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]]): web.Gives[R]) : #P extends 4 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]]): web.Gives[R]) : #P extends 5 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]]): web.Gives[R]) : #P extends 6 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]], a6: web.Takes[P[6]]): web.Gives[R]) : #P extends 7 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]], a6: web.Takes[P[6]], a7: web.Takes[P[7]]): web.Gives[R]) : #P extends 8 ? (fun(a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]], a6: web.Takes[P[6]], a7: web.Takes[P[7]], a8: web.Takes[P[8]]): web.Gives[R]) : (fun(...: unknown): web.Gives[R])
+
+---The same for a method, which takes its object first.
+---@alias web.Method<P, R> #P extends 0 ? (fun(object: (web.Object|table|function)?): web.Gives[R]) : #P extends 1 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]]): web.Gives[R]) : #P extends 2 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]]): web.Gives[R]) : #P extends 3 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]]): web.Gives[R]) : #P extends 4 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]]): web.Gives[R]) : #P extends 5 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]]): web.Gives[R]) : #P extends 6 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]], a6: web.Takes[P[6]]): web.Gives[R]) : #P extends 7 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]], a6: web.Takes[P[6]], a7: web.Takes[P[7]]): web.Gives[R]) : #P extends 8 ? (fun(object: (web.Object|table|function)?, a1: web.Takes[P[1]], a2: web.Takes[P[2]], a3: web.Takes[P[3]], a4: web.Takes[P[4]], a5: web.Takes[P[5]], a6: web.Takes[P[6]], a7: web.Takes[P[7]], a8: web.Takes[P[8]]): web.Gives[R]) : (fun(object: (web.Object|table|function)?, ...: unknown): web.Gives[R])
 
 ---Declares a function of the page, for one that is called often. It is as fast as one of C.
 ---
@@ -56,14 +88,12 @@ function web.new(class: web.Object, ...: unknown): web.Object end
 ---freed with `ffi.C.free`. For libraries there is also `host`: `host.isWorker`, `host.page(source, args,
 ---transfer)` runs a function on the page, also from a worker, `host.awake(f)` keeps frames coming in a hidden
 ---tab while `f` returns true, and `host.mount(path, files)` lets Lua read `File` objects.
----@overload fun(source: string, params: web.Kind[], returns: "void"): fun(...: unknown)
----@overload fun(source: string, params: web.Kind[], returns: "bool"): fun(...: unknown): boolean
----@overload fun(source: string, params: web.Kind[], returns: "int"|"uint"|"float"|"double"): fun(...: unknown): number
----@overload fun(source: string, params: web.Kind[], returns: "int64"): fun(...: unknown): ffi.int64_t
----@overload fun(source: string, params: web.Kind[], returns: "string"): fun(...: unknown): string?
----@overload fun(source: string, params: web.Kind[], returns: "object"|"function"): fun(...: unknown): web.Object?
----@overload fun(source: string, params: web.Kind[], returns: "pointer"): fun(...: unknown): ffi.cdata*
-function web.define(source: string, params: web.Kind[], returns: web.Kind|"void"): fun(...: unknown): any end
+---@generic const S: string, const P: web.Kind[], const R: web.Kind|"void"
+---@param source S
+---@param params P # What it takes
+---@param returns R
+---@return S extends `.${infer Name}` ? web.Method<P, R> : web.Function<P, R>
+function web.define(source, params, returns) end
 
 ---Waits for the next frame. The browser only draws and reacts to input in between.
 function web.poll() end
