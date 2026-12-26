@@ -1,6 +1,6 @@
 id = "lye"
 name = "lye"
-version = "0.2.3"
+version = "0.2.4"
 schema_version = 1
 authors = ["lye contributors"]
 description = "LuaJIT: the lye language server, and the Lua language it attaches to."
