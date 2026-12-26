@@ -28,7 +28,7 @@ local requirePlugin = {}
 -- `lye-defs`, because a plugin only needs the names and this package is not the type system.
 local BUILTIN = {
 	"bit", "coroutine", "debug", "ffi", "io", "jit", "jit.profile", "jit.util", "math", "os",
-	"package", "string", "string.buffer", "table", "table.clear", "table.new",
+	"package", "string", "string.buffer", "table", "table.clear", "table.new", "web",
 }
 
 --- A directory whose name starts with a dot is never a place a module lives.

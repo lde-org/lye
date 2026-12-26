@@ -48,6 +48,7 @@ local FILES = {
 	"table",
 	"table.clear",
 	"table.new",
+	"web",
 }
 
 ---@param text string

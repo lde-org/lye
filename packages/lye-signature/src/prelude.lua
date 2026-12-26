@@ -516,7 +516,7 @@ end
 -- The module list lye-defs/build.lua uses, in its order.
 local MODULES = {
 	"basic", "bit", "builtin", "coroutine", "debug", "ffi", "io", "jit", "jit.profile",
-	"jit.util", "lde-build", "math", "os", "package", "string", "string.buffer", "table", "table.clear", "table.new",
+	"jit.util", "lde-build", "math", "os", "package", "string", "string.buffer", "table", "table.clear", "table.new", "web",
 }
 
 
